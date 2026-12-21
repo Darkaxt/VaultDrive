@@ -7,7 +7,7 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 
 | Stage | Issue | Status |
 |---|---|---|
-| 0 Measure Drive for Desktop | #17 | ACTIVE |
+| 0 Measure Drive for Desktop | #17 | COMPLETE |
 | 1 vaultdrive-core | #18 | planned |
 | 2 vaultdrive-migrate | #19 | planned |
 | 3 Read-only mount | #20 | planned |
@@ -38,4 +38,7 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 - Results: spec section "Google Drive for Desktop: measured"; raw evidence in `docs/stage0/`. Throwaway data removed from My Drive (in Drive's trash for 30 days) and from local scratch.
 - Ruling: shortening threshold stays 220 - 261-char relative ciphertext paths work on the streaming drive - if wrong, deep paths fail to sync.
 - Ruling: temporary-name-then-rename create rule kept - rename during upload measured clean - if wrong, orphan uploads.
-- Blocker (owner decision): vault location and sync mode. Mirror mode does not fit the local disk; "Computers" sync breaks Cryptomator Android. Streaming mode works but changes the responsiveness baseline and the "fully local" unlock guard. Resolution: owner picks streaming or mirror-with-bigger-disk; the spec's Goal 3, Responsiveness and guard rules are then rewritten and Stage 0 closes.
+- Resolved (owner, 2026-12-21): streaming mode on the existing Drive for Desktop drive, leveraging the owner's cache-trim tool. Spec Goal 3, Responsiveness baseline, migration precondition and unlock guard rewritten (rules S1–S7).
+- Tracked deferral: S3 (survive storage vanishing) → Stage 3/4 host; S4 (trimmer skips while a vault is unlocked; host locks on workstation lock) → Stage 6, verified by a trimmer run with a vault unlocked; S7 (migration pauses on cache-disk reserve / pending uploads) → Stage 2.
+- Stage 0 acceptance met: results recorded, threshold (220), paths and placeholder/unlock guard rules fixed in the spec. COMPLETE.
+- Stage-closure assessment: no code produced; no design debt to schedule.

@@ -16,7 +16,7 @@ Android comes later (separate design). Until then the stock Cryptomator Android 
 
 1. Unlock an encrypted vault and expose it as a drive letter in Explorer; read/write like a normal disk, responsive (see Responsiveness).
 2. Vault on disk is **Cryptomator vault format 8**, compatible both ways (see Compatibility).
-3. Vault lives in a folder synced by **Google Drive for Desktop in mirror mode** (full local copy). VaultDrive never talks to Google; it only reads/writes the local encrypted folder.
+3. Vault lives in a folder inside My Drive on the owner's existing **Google Drive for Desktop streaming drive** (owner decision 2026-12-21, after Stage 0 ruled out mirror mode). Drive for Desktop's content cache, trimmed by the owner's existing cache-trim tool, is the only on-disk cache. VaultDrive never talks to Google; it only reads/writes the encrypted folder through the streaming drive.
 4. WPF tray app over a headless Rust host: create vault, unlock (password), lock, change password, show recovery key once at creation; auto-lock on sleep / idle timeout.
 5. A standalone migration helper copies the contents of an existing folder (the old provider's drive) into any mounted vault drive, verified.
 6. The Rust vault core is a separate library, reusable by the later Android app.
@@ -105,13 +105,13 @@ A `vaultdrive-host` process exclusion, and an exclusion for the decrypted vault 
 
 Risks to manage: kernel-to-user round trips per call, scrypt or key derivation on any hot path, decrypting names per directory listing, cold directory-ID lookups across deep paths, AV scanning, Drive for Desktop holding files open, shortened (`.c9s`) names needing an extra read, large-directory enumeration without paging.
 
-Thresholds (measured against the same tree in a plain local folder on the same disk, warm cache): listing a 500-entry directory ≤ 2× plain and ≤ 150 ms; opening a 1 MB document ≤ 2× plain; sequential read of a large file ≥ 50% of plain throughput; cold mount of the full migrated vault ≤ 5 s to a listable root. Stage 3 may revise the numbers once with measurements, recorded here.
+Thresholds (measured against the same tree in a plain folder on the same streaming drive, warm cache — see S5; first-open downloads reported separately): listing a 500-entry directory ≤ 2× plain and ≤ 150 ms; opening a 1 MB document ≤ 2× plain; sequential read of a large file ≥ 50% of plain throughput; cold mount of the full migrated vault ≤ 5 s to a listable root. Stage 3 may revise the numbers once with measurements, recorded here.
 
-## Google Drive for Desktop: measured (Stage 0, #17)
+## Google Drive for Desktop (Stage 0, #17)
 
 Measured on 2026-12-21 with Drive for Desktop 135.0.1 (Windows 11), throwaway Cryptomator-shaped data in My Drive; results in `docs/stage0/`.
 
-- **Mirror mode is not usable on the owner's machine.** Mirror mode copies all of My Drive locally; My Drive already holds ~1.3 TB and the PC's data disk has ~0.6 TB free. *(Stated earlier as an assumption in Goal 3; superseded pending the owner's decision below.)*
+- **Mirror mode is not usable on the owner's machine.** Mirror mode copies all of My Drive locally; My Drive already holds ~1.3 TB and the PC's data disk has ~0.6 TB free. *(Superseded the earlier mirror-mode assumption; see the decision below.)*
 - **"Folders from my computer" sync is not usable.** Such folders land under Drive's "Computers" section, which Cryptomator Android cannot open (cryptomator/android #363, open). The vault must live inside My Drive.
 - **Streaming mode (the owner's current setup)** exposes My Drive as a virtual drive with a local content cache. Measured against a plain local NTFS folder (500 × 4 KiB files, 64 MiB file in 32 KiB chunks):
 
@@ -131,14 +131,25 @@ Measured on 2026-12-21 with Drive for Desktop 135.0.1 (Windows 11), throwaway Cr
 - **Rename during upload:** a 256 MiB file renamed 1.5 s after writing ends in the cloud once, under the new name, full size, no orphan. The temporary-name-then-rename rule is safe with this client.
 - **Same-name files from the cloud (phone case):** a second file with the same name created in the cloud appears locally as `name (1).ext` while both keep the same name in the cloud. A local rename of the `(1)` entry is propagated to the cloud. So: the PC side sees a conflict copy whose suffix ` (1)` sits between the ciphertext base and `.c9r`, which is the shape `C9rConflictResolver` handles; the phone sees two identical names until a desktop client resolves the conflict.
 
-### Open: vault location and sync mode (owner decision)
+### Decision: streaming mode with the owner's cache trimmer (owner, 2026-12-21)
 
-Streaming mode works functionally but changes three spec rules: the responsiveness thresholds must be measured against the streaming drive's own baseline (a plain folder on the same Drive), not local NTFS; content not in Drive's cache downloads on first open; the "fully local" unlock guard is replaced by a cache-state-independent rule. The alternative is mirror mode, which needs a local disk with room for all of My Drive plus the vault.
+The vault lives in a folder inside My Drive on the streaming drive the owner already uses. Content not in Drive's cache downloads on first open; the cache is large (hundreds of GB) and the owner's cache-trim tool keeps it bounded.
+
+**The owner's cache-trim tool** (a separate tool on the same machine) runs on workstation lock, at most once per cooldown, only when Drive for Desktop is idle and has no pending operations. It evicts clean, unpinned cache files not used for N days (configurable), and to do so it **stops Drive for Desktop (process tree), edits the cache database and relaunches it; the streaming drive disappears for roughly 30 seconds**. Pinned ("available offline") files and items with pending uploads are never evicted.
+
+Rules that follow (replace the earlier mirror-mode assumptions):
+- **S1 Location.** The vault is a folder inside My Drive on the streaming drive. No local mirror; no VaultDrive disk cache.
+- **S2 Unlock guard.** The "fully local" guard is dropped (cache state is not observable through file attributes). At unlock the host checks that the vault root files (`vault.cryptomator`, `masterkey.cryptomator`, root `d/` folder) are readable and refuses otherwise.
+- **S3 Storage can vanish.** The host survives the streaming drive disappearing at any time (trimmer, Drive restart, sign-out): any I/O failure of the backing store triggers a forced lock — keys zeroized, all ciphertext handles closed, the open-for-writing list kept — and the tray tells the owner which files to check. No crash, no retry storm.
+- **S4 Coexistence with the trimmer.** While a vault is unlocked, the host holds a session-local named object `Local\VaultDrive.VaultUnlocked`. The trimmer is extended (Stage 6, in the trimmer's own folder) to skip its run while that object exists, logging the skip. On workstation lock the host locks the vault as soon as no write is pending, which releases the object so a later trimmer run can proceed.
+- **S5 Responsiveness baseline.** The thresholds in "Responsiveness" are measured against a plain folder on the same streaming drive with warm cache, not local NTFS. First-open downloads are measured and reported separately, not held to those thresholds.
+- **S6 Keep offline.** Folders the owner must have without a connection (e.g. travel documents) can be pinned "available offline" in Drive for Desktop, which the trimmer never evicts. v1 documents how to find the ciphertext folder for a cleartext folder; a tray action for it is a later feature.
+- **S7 Migration and the cache disk.** Uploads are staged in Drive's cache until sent. The migration helper pauses when free space on the cache disk falls below a reserve (default 50 GB) or pending uploads exceed a ceiling, and resumes when both recover; it never fills the disk.
 
 ## Migration helper (#2, #10, #11)
 
 - Copies only. It never deletes, moves or modifies anything in the source.
-- Preconditions: source fully present locally (no placeholders; every folder the old client excluded from sync is listed and resolved); file count and total size compared with the old provider's own totals; free space on the vault's disk ≥ 2× the data (mirror mode keeps a local copy and the sync client stages uploads); AV exclusions in place.
+- Preconditions: source fully present locally (no placeholders; every folder the old client excluded from sync is listed and resolved); file count and total size compared with the old provider's own totals; free space on Drive's cache disk kept above the reserve throughout (S7), with the upload paced accordingly; AV exclusions in place.
 - Dry run first: a report of detected projects, every exclusion and every source entry, reviewed by the owner before anything is written.
 - Projects: detected by markers (`.git`, `Cargo.toml`, `*.sln`/`*.csproj`, `package.json`, `build.gradle*`, …). The outermost marker folder is the project; nested markers do not create separate zips. A folder is excluded only if its matching marker sits in its parent folder (`node_modules` with `package.json`, `target` with `Cargo.toml`, `bin`/`obj` with a .NET project, `build`/`.gradle` with Gradle) **and** it contains no git-tracked file. When git cannot tell (git missing, repository refused or damaged), the folder is kept and listed for the owner's decision, never treated as "no tracked files" (#10).
 - Links/junctions are recorded, not followed. Modification times are preserved for plain files and inside zips, and verified.
