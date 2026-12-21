@@ -52,7 +52,7 @@ Rejected: forking Cryptomator desktop (Java/JavaFX, violates the Rust+WPF rule);
 - **`vaultdrive-core` (Rust library)** — based on the `cryptomator-core` crate of `rfoerthe/cryptomator-cli` (a file-by-file port of cryptofs/cryptolib with in-place chunk I/O, conflict resolver, synchronous std API, RustCrypto only). Chosen over `oxcrypt`, whose mount rewrites whole files from memory on release and has no conflict handling (#5). Work: port the Unix-only spots to Windows, bring it up to cryptofs 2.13 (including the per-open-file guard of cryptofs #377/#381/#382), keep an `UPSTREAM.md` per module recording the cryptofs/cryptolib version and fixes ported (#15).
 - **Storage boundary (#14):** the core reaches ciphertext only through a storage trait (local filesystem now; Drive API or Android SAF later). No Windows, WinFsp or async runtime code in the core.
 - **`vaultdrive-host` (Rust, headless process)** — owns the WinFsp mount (`winfsp-rs`), the keys, caches, watcher and auto-lock. A UI crash or update never drops a drive with open files; keys never enter the managed process.
-- **`VaultDrive` tray (WPF/.NET)** — talks to the host over a named pipe restricted to the current user. The password is passed as bytes in a pinned buffer, sent once and zeroed; never held in a managed `string` (#8).
+- **`VaultDrive` tray (WPF/.NET)** — talks to the host over a named pipe restricted to the current user; the host creates the pipe as its first instance and rejects remote clients, so no other program can answer under that name (A20). The password is passed as bytes in a pinned buffer, sent once and zeroed; never held in a managed `string` (#8).
 - **`vaultdrive-migrate` (standalone CLI)** — needs only a source folder and a target drive letter; works against VaultDrive's mount or official Cryptomator's (#11).
 
 ## Compatibility (#7, #9)
@@ -67,10 +67,12 @@ Rejected: forking Cryptomator desktop (Java/JavaFX, violates the Rust+WPF rule);
 
 VaultDrive cannot stop the sync client from reading a file between two chunk writes. Requirements are therefore stated as testable invariants:
 
-- Every chunk and header on disk is always complete and authenticated: a reader at any moment either fails authentication on the chunk being written or reads valid data; never a valid-looking wrong chunk.
-- File size and content are consistent and flushed (`FlushFileBuffers`) on the last close of a file; until then the file may be in a mixed state, which the sync client may upload and later replace.
-- New files are created by writing under a temporary ciphertext name that official clients ignore and renaming on first close, so a partially created file never appears under its real name.
-- Tests: kill the host mid-write and power-cut (VM hard reset) mid-write; after restart every file is either the old content, the new content, or (for the file being written) reported unreadable — never silently wrong; the vault passes the health check.
+- Headers are written once per file and never rewritten in place except on create; no header ever fails authentication.
+- Chunks are written whole; at most the chunk in flight at the moment of a crash fails authentication.
+- File size and content are consistent and flushed (`FlushFileBuffers`) on the last close of a file. Until then — and after a crash during writing — **the file open for writing may be a mix of old and new chunks or have the wrong length**; format 8 cannot detect this, exactly as in official Cryptomator (#16).
+- The host keeps a local list (no names in clear: ciphertext paths only, on the vault's disk) of files open for writing; after an unclean stop the tray names those files so the owner can check them.
+- New files are written under a temporary ciphertext name that official clients ignore and renamed to the real name on first close, so a partially created file never appears under its real name. Cases: if the real name appeared meanwhile (e.g. synced from the phone), the temporary file is never renamed over it but resolved like a sync conflict (conflict resolver naming); temporary files left by a crash are found at unlock, listed by the tray, and kept until the owner decides; how the sync client treats a rename during upload is measured in Stage 0.
+- Tests: kill the host mid-write and power-cut (VM hard reset) mid-write; after restart all other files and the directory structure are untouched, no header fails, at most the in-flight chunk fails, the file being written is listed for checking, and the vault passes the health check.
 
 ## Live changes and conflicts (#4)
 
@@ -95,10 +97,9 @@ Danger case: the sync client replaces a file that is open on the PC.
 
 ## Antivirus (owner instruction, 2026-12-21)
 
-Before the bulk copy, create the AV exclusions the copy needs, through the elevation gate, after naming each to the owner:
-- The ciphertext folder (Drive mirror vault folder) — scanning encrypted blobs finds nothing and slows every chunk write.
-- The `vaultdrive-host` process for its ciphertext I/O.
-The decrypted vault drive stays scanned unless Stage 3/4 measurements show the scan makes it unresponsive; then that exclusion is proposed separately.
+Before the bulk copy, create the AV exclusion the copy needs, through the elevation gate, after naming it to the owner:
+- The ciphertext vault folder — scanning encrypted blobs finds nothing and slows every chunk write. It already covers the host's ciphertext I/O.
+A `vaultdrive-host` process exclusion, and an exclusion for the decrypted vault drive, are added only if Stage 3/4 measurements show the scan makes the drive unresponsive; each is then proposed separately (A19). Note: an excluded vault folder is a place where any program could leave an unscanned file that then syncs; the vault folder holds only ciphertext written by Cryptomator-format clients.
 
 ## Responsiveness (#13)
 
@@ -115,16 +116,16 @@ Behaviour is assumed until measured. Stage 0, on a throwaway vault, before the r
 - Copies only. It never deletes, moves or modifies anything in the source.
 - Preconditions: source fully present locally (no placeholders; every folder the old client excluded from sync is listed and resolved); file count and total size compared with the old provider's own totals; free space on the vault's disk ≥ 2× the data (mirror mode keeps a local copy and the sync client stages uploads); AV exclusions in place.
 - Dry run first: a report of detected projects, every exclusion and every source entry, reviewed by the owner before anything is written.
-- Projects: detected by markers (`.git`, `Cargo.toml`, `*.sln`/`*.csproj`, `package.json`, `build.gradle*`, …). The outermost marker folder is the project; nested markers do not create separate zips. A folder is excluded only if its matching marker sits in its parent folder (`node_modules` with `package.json`, `target` with `Cargo.toml`, `bin`/`obj` with a .NET project, `build`/`.gradle` with Gradle) **and** it contains no git-tracked file.
+- Projects: detected by markers (`.git`, `Cargo.toml`, `*.sln`/`*.csproj`, `package.json`, `build.gradle*`, …). The outermost marker folder is the project; nested markers do not create separate zips. A folder is excluded only if its matching marker sits in its parent folder (`node_modules` with `package.json`, `target` with `Cargo.toml`, `bin`/`obj` with a .NET project, `build`/`.gradle` with Gradle) **and** it contains no git-tracked file. When git cannot tell (git missing, repository refused or damaged), the folder is kept and listed for the owner's decision, never treated as "no tracked files" (#10).
 - Links/junctions are recorded, not followed. Modification times are preserved for plain files and inside zips, and verified.
-- Zips: Zip64, UTF-8 names, built in a temp folder outside the vault, then copied in.
+- Zips: Zip64, UTF-8 names, streamed directly onto the target vault drive (no plaintext staging anywhere else); a zip left incomplete by a crash is detected by the manifest check and rewritten (#10).
 - Every source entry ends in exactly one bucket: copied, zipped, excluded (with reason) or failed. Source changes during the run are detected (size/mtime recheck) and reported.
 - Verification, all from ciphertext: after lock + unlock, every manifest entry is hash-checked through the mount (plain files directly, zipped files inside their zip); then the same manifest check through official Cryptomator's mount plus its health check; then upload confirmed by reading a sample (and the totals) from a second device through the cloud.
 - Upload: Google caps uploads at about 750 GB per user per day, so ~1 TB takes at least two days; plan accordingly.
 
 ## Stages (each a GitHub issue)
 
-0. Measure Drive for Desktop mirror mode on a throwaway vault; fix this spec (threshold, paths, placeholder guard).
+0. Measure Drive for Desktop on a throwaway vault (mode, paths, placeholders, I/O cost, rename during upload); fix this spec (threshold, paths, placeholder guard).
 1. `vaultdrive-core`: port to Windows, storage trait, cryptofs 2.11–2.13 fixes, read and write compatibility gates, conflict resolver.
 2. `vaultdrive-migrate`: dry run, owner review, copy/zip, manifest, verification through any mount.
 3. Read-only WinFsp mount in `vaultdrive-host`; responsiveness measurements.
