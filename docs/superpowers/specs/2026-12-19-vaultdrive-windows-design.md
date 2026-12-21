@@ -1,6 +1,6 @@
 # VaultDrive — Windows encrypted drive over a synced cloud folder (design)
 
-Date: 2026-12-19. Status: draft, under pre-implementation audit. "VaultDrive" is a working name.
+Date: 2026-12-19, revised 2026-12-21 after the pre-implementation audit (issues #1–#15). Status: draft, follow-up audit round. "VaultDrive" is a working name.
 
 ## Intent and why
 
@@ -14,90 +14,131 @@ Android comes later (separate design). Until then the stock Cryptomator Android 
 
 ## Goals
 
-1. Unlock an encrypted vault and expose it as a drive letter in Explorer; read/write like a normal disk, responsive (folder listing and opening files feel local).
-2. Vault on disk is **Cryptomator vault format 8**, compatible both ways: official Cryptomator (desktop and Android) opens any vault VaultDrive creates or modifies, and VaultDrive opens vaults made by official Cryptomator.
+1. Unlock an encrypted vault and expose it as a drive letter in Explorer; read/write like a normal disk, responsive (see Responsiveness).
+2. Vault on disk is **Cryptomator vault format 8**, compatible both ways (see Compatibility).
 3. Vault lives in a folder synced by **Google Drive for Desktop in mirror mode** (full local copy). VaultDrive never talks to Google; it only reads/writes the local encrypted folder.
-4. Small WPF tray app: create vault, unlock (password), lock, change password, show recovery key once at creation; auto-lock on sleep / idle timeout.
-5. One-time migration helper: moves the contents of an existing local folder (the old provider's sync drive) into the vault, verified.
-6. Rust vault core is a separate library so the later Android app can reuse it.
+4. WPF tray app over a headless Rust host: create vault, unlock (password), lock, change password, show recovery key once at creation; auto-lock on sleep / idle timeout.
+5. A standalone migration helper copies the contents of an existing folder (the old provider's drive) into any mounted vault drive, verified.
+6. The Rust vault core is a separate library, reusable by the later Android app.
 
 ## Non-goals (v1)
 
 - Talking to the Google Drive API, sharing links, version history UI, web access.
 - Android app (later; core must be reusable).
 - Windows Hello unlock (later).
-- Multiple concurrent vaults (nice to have, not required).
+- Multiple concurrent vaults (nice to have).
 - Scheduled backups (a plain folder copy of the encrypted vault works).
+- A recycle bin on the vault drive: deletes on the drive are permanent, as in official Cryptomator. Google Drive's own trash keeps the deleted ciphertext for 30 days (#A17).
 
 ## Anti-goals (failure even if it works)
 
-- A vault that official Cryptomator cannot open, or any custom/"improved" format or silent migration of an existing vault.
-- Password, master key or decrypted file contents written to disk by VaultDrive (no plaintext caches, no key files; zeroize keys on lock).
-- Data loss or corruption from sync interplay (e.g. torn encrypted files uploaded, conflict copies silently ignored).
-- A web-rendered UI (Electron/Tauri/WebView2).
-- A sluggish drive (the whole point is "responsive").
-
-## Constraints
-
-- Rust core + WinFsp mount (Windows user-mode filesystem driver) + WPF (.NET) UI.
-- WinFsp must be installed (one-time admin install).
-- No decrypted caches on disk.
-- Drive letters are configurable; neither VaultDrive's letter nor Drive for Desktop's may collide with existing drives.
+- A vault that official Cryptomator cannot open, any custom/"improved" format, or a silent migration of an existing vault.
+- Password, master key or decrypted file contents written to disk by VaultDrive.
+- Data loss or corruption from sync interplay.
+- Any migration step that deletes or modifies the source.
+- A web-rendered UI.
+- A sluggish drive.
 
 ## Approaches considered
 
-1. **Shared Rust core, WPF on Windows, Kotlin on Android calling the same core** — CHOSEN by owner. One crypto implementation, tested once against official reference vaults.
-2. Rust+WPF on Windows, fork the official Android app — faster phone path, but two crypto code bases and a Java fork to keep in sync.
-3. Rust+WPF on Windows only, stock Cryptomator on phone — least work, no tailored phone experience.
+1. **Shared Rust core, WPF on Windows, Kotlin on Android calling the same core** — CHOSEN by owner.
+2. Rust+WPF on Windows, fork the official Android app — two crypto code bases.
+3. Rust+WPF on Windows only, stock Cryptomator on the phone — no tailored phone experience.
 
-Rejected earlier: forking Cryptomator desktop (Java/JavaFX, violates the Rust+WPF rule); VeraCrypt-style single container (whole-container resync on the cloud, corruption risk with two writers, no Android).
+Rejected: forking Cryptomator desktop (Java/JavaFX, violates the Rust+WPF rule); VeraCrypt-style single container (whole-container resync, two-writer corruption, no Android).
 
-## Decided parts of the how
+## Architecture
 
-- Vault engine starts from an existing Rust format-8 implementation rather than from scratch. Candidates (builder evaluates and picks; port or vendor as needed, acknowledging the source):
-  - `agucova/oxcrypt` — `oxcrypt-core` crate, read/write format 8, MPL-2.0, Wycheproof/property/fuzz tests; no Windows mount backend (we add WinFsp).
-  - `rfoerthe/cryptomator-cli` — Rust port of Cryptomator's cryptolib/cryptofs; ships 12 reference vaults created by the official Java app — use these as compatibility fixtures regardless of which core is chosen.
-- Mount via WinFsp using `winfsp-rs` (SnowflakePowered) bindings.
-- Storage provider = Google Drive for Desktop, mirror mode.
-- UI = WPF tray app; Rust core exposed to .NET (FFI or a local process boundary — builder's call).
+- **`vaultdrive-core` (Rust library)** — based on the `cryptomator-core` crate of `rfoerthe/cryptomator-cli` (a file-by-file port of cryptofs/cryptolib with in-place chunk I/O, conflict resolver, synchronous std API, RustCrypto only). Chosen over `oxcrypt`, whose mount rewrites whole files from memory on release and has no conflict handling (#5). Work: port the Unix-only spots to Windows, bring it up to cryptofs 2.13 (including the per-open-file guard of cryptofs #377/#381/#382), keep an `UPSTREAM.md` per module recording the cryptofs/cryptolib version and fixes ported (#15).
+- **Storage boundary (#14):** the core reaches ciphertext only through a storage trait (local filesystem now; Drive API or Android SAF later). No Windows, WinFsp or async runtime code in the core.
+- **`vaultdrive-host` (Rust, headless process)** — owns the WinFsp mount (`winfsp-rs`), the keys, caches, watcher and auto-lock. A UI crash or update never drops a drive with open files; keys never enter the managed process.
+- **`VaultDrive` tray (WPF/.NET)** — talks to the host over a named pipe restricted to the current user. The password is passed as bytes in a pinned buffer, sent once and zeroed; never held in a managed `string` (#8).
+- **`vaultdrive-migrate` (standalone CLI)** — needs only a source folder and a target drive letter; works against VaultDrive's mount or official Cryptomator's (#11).
 
-## Responsiveness requirements
+## Compatibility (#7, #9)
 
-- Directory listings and file opens served from the local mirror; decrypted-name and directory-ID lookups cached **in memory** only.
-- Acceptance: on a vault holding the migrated set, browsing a folder of a few hundred entries in Explorer and opening a typical document feel indistinguishable from a plain local folder (builder proposes concrete timing thresholds and measures them against a plain local folder).
-- Writes must never let the sync client upload a torn or corrupt encrypted file, and must never corrupt the vault. Method is the builder's (Cryptomator itself writes encrypted chunks in place; whole-file temp+rename for multi-GB media is not required).
+- Creation parameters are pinned to official defaults: cipher combo `SIV_GCM`, JWT `HS256`, `kid` `masterkeyfile:masterkey.cryptomator`, scrypt cost 32768 / block size 8, shortening threshold decided by Stage 0 (default 220).
+- Read direction: the format-8 fixtures of cryptomator-cli (eight usable; generated with cryptofs 2.10.0) plus one vault created by Cryptomator Android.
+- Write direction (release gate): a VaultDrive-written vault, after a scripted workload, is opened by real cryptofs (Java) and every file hash-checked; Cryptomator's health check must report clean.
+- Names: encryption uses the exact NFC string. Lookups on the drive are case-insensitive through a per-directory in-memory index; case-only twins and names Windows cannot represent (created e.g. by the phone) are shown under a reversible display alias and never renamed on disk; a write to an aliased entry is refused with a clear error.
+- Sync conflicts: an exact port of cryptofs `C9rConflictResolver` (#3) — move onto the canonical name if it is free; drop identical directory/symlink conflict copies; otherwise rename on disk to base + the sync client's own conflict suffix (max half the available length) + extension, falling back to ` (1)`…` (9)`. One test per case, using the same inputs as the Java tests.
 
-## Live changes and conflicts
+## Write safety (#1)
 
-- The vault changes underneath an unlocked mount: the phone (stock Cryptomator Android, later our app) uploads camera captures into it, and Drive for Desktop pulls those in. The mount must watch the encrypted folder, invalidate its in-memory caches and show new files without a remount. A file changing under an open handle may fail that handle's I/O cleanly; it must not corrupt anything.
-- Sync conflict copies are handled the way official Cryptomator handles them (renamed to a visible "name (Conflict n)" entry), so both clients agree.
+VaultDrive cannot stop the sync client from reading a file between two chunk writes. Requirements are therefore stated as testable invariants:
 
-## Locking with open files
+- Every chunk and header on disk is always complete and authenticated: a reader at any moment either fails authentication on the chunk being written or reads valid data; never a valid-looking wrong chunk.
+- File size and content are consistent and flushed (`FlushFileBuffers`) on the last close of a file; until then the file may be in a mixed state, which the sync client may upload and later replace.
+- New files are created by writing under a temporary ciphertext name that official clients ignore and renaming on first close, so a partially created file never appears under its real name.
+- Tests: kill the host mid-write and power-cut (VM hard reset) mid-write; after restart every file is either the old content, the new content, or (for the file being written) reported unreadable — never silently wrong; the vault passes the health check.
 
-- Lock / auto-lock never force-unmounts over unsaved data. With open handles, the tray app warns and locks once they close; idle auto-lock is skipped while handles are open. On sleep: flush, and lock if no handles are open, otherwise lock on resume after warning.
+## Live changes and conflicts (#4)
 
-## Plaintext leakage scope
+Danger case: the sync client replaces a file that is open on the PC.
+- Per-open-file guard: each open handle records the ciphertext file identity and header; on every I/O it detects replacement and fails that handle's I/O cleanly instead of mixing old and new.
+- Directory watcher on the ciphertext tree invalidates the in-memory caches and sends WinFsp change notifications so Explorer refreshes. Watcher overflow triggers a full cache flush.
+- Caches also expire on their own (backstop), and WinFsp kernel info timeouts are finite.
+- A directory that arrives in pieces (missing `dir.c9r` or contents) is hidden and retried, never shown as empty or errored permanently.
 
-- VaultDrive itself writes no plaintext or keys to disk (hard rule).
-- On the mounted volume it suppresses what it can per volume without admin or machine-wide changes: no Windows Search indexing, no Explorer thumbnail cache for the vault drive. Leakage by other apps (Office autosave, %TEMP%, Recent lists) and by pagefile/hiberfil is out of scope for v1 and documented as such.
+## Locking (#12)
 
-## Migration helper (one-time)
+- Only open **write** handles or unflushed data block a lock. Read handles and Explorer windows do not.
+- With writes pending, the tray warns and locks when they finish; idle auto-lock waits for them, then fires. On sleep: flush and lock; if writes are pending, warn and lock on resume.
+- Changing the password re-wraps the same master key: old revisions of `masterkey.cryptomator` in the cloud (Drive keeps file versions) still open with the old password. The tray says so; rotating the key means a new vault (#8).
 
-- Source: a local folder (the old provider's sync drive). First check that its contents are fully present locally (none online-only / placeholder); fetch anything missing before migrating.
-- Old source-code projects: one zip per project, because thousands of tiny files are slow on cloud sync. Projects are detected by markers (`.git`, `Cargo.toml`, `*.sln`/`*.csproj`, `package.json`, `build.gradle*`, etc.). A dependency/build folder is excluded only when its matching marker is present (`node_modules` with `package.json`, `target` with `Cargo.toml`, `bin`/`obj` with a .NET project, `build`/`.gradle` with Gradle). The helper shows the detected project list and every exclusion for the owner to review before anything is written. Documentation and media are copied as plain files.
-- Verification: manifest of source hashes. Plain files must read back hash-identical through the mount. For zips, every non-excluded source file must appear hash-identical inside the zip, and a report lists every excluded file. Then open the vault once with official Cryptomator to prove compatibility.
-- Upload of ~1 TB to the cloud must finish before the migration counts as done; start early.
-- Build order: the mount's read/write path and the migration helper come first, because they decide whether VaultDrive or official Cryptomator (as a one-off filler; VaultDrive takes over the same vault later) performs the migration. That decision is the owner's, taken shortly before the old subscription renews.
+## Plaintext leakage scope (#8)
+
+- VaultDrive itself writes no plaintext or keys to disk (hard rule); keys are zeroized on lock.
+- Windows Search indexing is suppressed for the vault volume.
+- Explorer's thumbnail cache is central and per-user; there is no per-volume switch. v1 documents this; turning thumbnails off is a user-wide choice left to the owner.
+- Other apps' copies (Office autosave, %TEMP%, Recent lists) and pagefile/hiberfil are out of scope for v1 and documented.
+
+## Antivirus (owner instruction, 2026-12-21)
+
+Before the bulk copy, create the AV exclusions the copy needs, through the elevation gate, after naming each to the owner:
+- The ciphertext folder (Drive mirror vault folder) — scanning encrypted blobs finds nothing and slows every chunk write.
+- The `vaultdrive-host` process for its ciphertext I/O.
+The decrypted vault drive stays scanned unless Stage 3/4 measurements show the scan makes it unresponsive; then that exclusion is proposed separately.
+
+## Responsiveness (#13)
+
+Risks to manage: kernel-to-user round trips per call, scrypt or key derivation on any hot path, decrypting names per directory listing, cold directory-ID lookups across deep paths, AV scanning, Drive for Desktop holding files open, shortened (`.c9s`) names needing an extra read, large-directory enumeration without paging.
+
+Thresholds (measured against the same tree in a plain local folder on the same disk, warm cache): listing a 500-entry directory ≤ 2× plain and ≤ 150 ms; opening a 1 MB document ≤ 2× plain; sequential read of a large file ≥ 50% of plain throughput; cold mount of the full migrated vault ≤ 5 s to a listable root. Stage 3 may revise the numbers once with measurements, recorded here.
+
+## Drive for Desktop mirror mode (#6)
+
+Behaviour is assumed until measured. Stage 0, on a throwaway vault, before the real vault is created, measures and records here: how downloads are staged, whether open files are uploaded, sharing violations against the host, conflict-copy naming, maximum path length handled (ciphertext paths reach ~268 characters below the vault root at threshold 220), and whether the vault folder can be placeholder/online-only. The host refuses to unlock a vault that is not fully local.
+
+## Migration helper (#2, #10, #11)
+
+- Copies only. It never deletes, moves or modifies anything in the source.
+- Preconditions: source fully present locally (no placeholders; every folder the old client excluded from sync is listed and resolved); file count and total size compared with the old provider's own totals; free space on the vault's disk ≥ 2× the data (mirror mode keeps a local copy and the sync client stages uploads); AV exclusions in place.
+- Dry run first: a report of detected projects, every exclusion and every source entry, reviewed by the owner before anything is written.
+- Projects: detected by markers (`.git`, `Cargo.toml`, `*.sln`/`*.csproj`, `package.json`, `build.gradle*`, …). The outermost marker folder is the project; nested markers do not create separate zips. A folder is excluded only if its matching marker sits in its parent folder (`node_modules` with `package.json`, `target` with `Cargo.toml`, `bin`/`obj` with a .NET project, `build`/`.gradle` with Gradle) **and** it contains no git-tracked file.
+- Links/junctions are recorded, not followed. Modification times are preserved for plain files and inside zips, and verified.
+- Zips: Zip64, UTF-8 names, built in a temp folder outside the vault, then copied in.
+- Every source entry ends in exactly one bucket: copied, zipped, excluded (with reason) or failed. Source changes during the run are detected (size/mtime recheck) and reported.
+- Verification, all from ciphertext: after lock + unlock, every manifest entry is hash-checked through the mount (plain files directly, zipped files inside their zip); then the same manifest check through official Cryptomator's mount plus its health check; then upload confirmed by reading a sample (and the totals) from a second device through the cloud.
+- Upload: Google caps uploads at about 750 GB per user per day, so ~1 TB takes at least two days; plan accordingly.
+
+## Stages (each a GitHub issue)
+
+0. Measure Drive for Desktop mirror mode on a throwaway vault; fix this spec (threshold, paths, placeholder guard).
+1. `vaultdrive-core`: port to Windows, storage trait, cryptofs 2.11–2.13 fixes, read and write compatibility gates, conflict resolver.
+2. `vaultdrive-migrate`: dry run, owner review, copy/zip, manifest, verification through any mount.
+3. Read-only WinFsp mount in `vaultdrive-host`; responsiveness measurements.
+4. Read/write mount; write-safety tests (kill, power cut); write-direction interop gate.
+5. Live changes: guard, watcher, notifications, expiry, partial directories; tested with the real sync client and the phone.
+6. WPF tray + host pipe protocol: create, unlock, lock, change password, recovery key, auto-lock.
+7. Leak suppression, packaging, WinFsp prerequisite.
+8. Migration of the owner's data (writer chosen by the owner: VaultDrive or official Cryptomator), verified as above; source kept until the owner retires it.
 
 ## Left to the builder
 
-- Which Rust core to start from (oxcrypt-core vs cryptomator-cli port), and how it's integrated.
-- Rust↔.NET boundary design.
-- Cache design, timing thresholds and how they're measured.
-- Exact auto-lock timeout default, tray UX details, drive-letter selection UX.
+- Cache design details, exact auto-lock default, tray UX details, drive-letter UX.
 - Packaging/installation of the app and the WinFsp prerequisite.
-- How the migration helper is delivered (part of the app or a separate tool).
 
 ## Open points for the owner
 
-- Migration timing (VaultDrive vs official Cryptomator filler) — deferred by the owner to shortly before the old subscription renews.
+- Migration writer and timing — deferred by the owner to shortly before the old subscription renews.
