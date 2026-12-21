@@ -1,0 +1,4 @@
+20:13:16.860Z B wrote 256 MiB rename-src.c9r
+20:13:18.388Z B renamed to rename-dst.c9r
+20:13:18.756Z A wrote+flushed 32 MiB, holding handle 150 s
+20:15:49.167Z A wrote 32 MiB more and closed (final 64 MiB)

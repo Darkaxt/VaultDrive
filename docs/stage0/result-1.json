@@ -1,0 +1,36 @@
+[
+    {
+        "root":  "<local NTFS folder>",
+        "create_ms":  624,
+        "list_cold_ms":  5,
+        "listed":  500,
+        "list_warm_ms":  1,
+        "read4k_x50_ms":  3,
+        "long_rel_len":  261,
+        "long_abs_len":  292,
+        "long_plain":  "ok",
+        "long_prefixed":  "ok",
+        "write64m_ms":  60,
+        "read64m_ms":  15,
+        "inplace_ms":  4,
+        "exclusive_open":  "ok",
+        "attrs":  "Archive"
+    },
+    {
+        "root":  "<My Drive>/VaultDrive-stage0",
+        "create_ms":  6582,
+        "list_cold_ms":  18,
+        "listed":  500,
+        "list_warm_ms":  12,
+        "read4k_x50_ms":  85,
+        "long_rel_len":  261,
+        "long_abs_len":  290,
+        "long_plain":  "ok",
+        "long_prefixed":  "ok",
+        "write64m_ms":  692,
+        "read64m_ms":  475,
+        "inplace_ms":  4,
+        "exclusive_open":  "ok",
+        "attrs":  "Normal"
+    }
+]

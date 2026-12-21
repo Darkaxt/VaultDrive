@@ -107,9 +107,33 @@ Risks to manage: kernel-to-user round trips per call, scrypt or key derivation o
 
 Thresholds (measured against the same tree in a plain local folder on the same disk, warm cache): listing a 500-entry directory ≤ 2× plain and ≤ 150 ms; opening a 1 MB document ≤ 2× plain; sequential read of a large file ≥ 50% of plain throughput; cold mount of the full migrated vault ≤ 5 s to a listable root. Stage 3 may revise the numbers once with measurements, recorded here.
 
-## Drive for Desktop mirror mode (#6)
+## Google Drive for Desktop: measured (Stage 0, #17)
 
-Behaviour is assumed until measured. Stage 0, on a throwaway vault, before the real vault is created, measures and records here: how downloads are staged, whether open files are uploaded, sharing violations against the host, conflict-copy naming, maximum path length handled (ciphertext paths reach ~268 characters below the vault root at threshold 220), and whether the vault folder can be placeholder/online-only. The host refuses to unlock a vault that is not fully local.
+Measured on 2026-12-21 with Drive for Desktop 135.0.1 (Windows 11), throwaway Cryptomator-shaped data in My Drive; results in `docs/stage0/`.
+
+- **Mirror mode is not usable on the owner's machine.** Mirror mode copies all of My Drive locally; My Drive already holds ~1.3 TB and the PC's data disk has ~0.6 TB free. *(Stated earlier as an assumption in Goal 3; superseded pending the owner's decision below.)*
+- **"Folders from my computer" sync is not usable.** Such folders land under Drive's "Computers" section, which Cryptomator Android cannot open (cryptomator/android #363, open). The vault must live inside My Drive.
+- **Streaming mode (the owner's current setup)** exposes My Drive as a virtual drive with a local content cache. Measured against a plain local NTFS folder (500 × 4 KiB files, 64 MiB file in 32 KiB chunks):
+
+| Operation | Local NTFS | Drive (streaming) |
+|---|---|---|
+| create 500 files | 0.6 s | 6.6 s |
+| list 500 entries (cold / warm) | 5 / 1 ms | 18 / 12 ms |
+| 50 reads of a 4 KiB file | 3 ms | 85 ms |
+| write 64 MiB | 60 ms | 692 ms |
+| read 64 MiB (cached) | 15 ms | 475 ms |
+| in-place 32 KiB chunk overwrite | 4 ms | 4 ms |
+
+- **Paths:** ciphertext paths of 261 characters below the vault root (≈290 absolute) are created and uploaded intact, with and without the `\?\` prefix. The default shortening threshold 220 stays.
+- **Placeholders:** files on the streaming drive report plain `Normal` attributes; whether content is cached cannot be read from attributes. The "refuse to unlock a vault that is not fully local" rule cannot be implemented on a streaming drive (see decision below).
+- **Exclusive opens:** an exclusive (share-none) open of a just-written file succeeds; no sharing violation from the sync client observed.
+- **Files open for writing are uploaded mid-write:** a file flushed at 32 MiB and held open was uploaded at 32 MiB ~10 s later; after close, the final 64 MiB was uploaded ~8 s later as a new revision. Confirms the Write-safety rule that a file open for writing can reach the cloud in a mixed state; Drive keeps the earlier revision.
+- **Rename during upload:** a 256 MiB file renamed 1.5 s after writing ends in the cloud once, under the new name, full size, no orphan. The temporary-name-then-rename rule is safe with this client.
+- **Same-name files from the cloud (phone case):** a second file with the same name created in the cloud appears locally as `name (1).ext` while both keep the same name in the cloud. A local rename of the `(1)` entry is propagated to the cloud. So: the PC side sees a conflict copy whose suffix ` (1)` sits between the ciphertext base and `.c9r`, which is the shape `C9rConflictResolver` handles; the phone sees two identical names until a desktop client resolves the conflict.
+
+### Open: vault location and sync mode (owner decision)
+
+Streaming mode works functionally but changes three spec rules: the responsiveness thresholds must be measured against the streaming drive's own baseline (a plain folder on the same Drive), not local NTFS; content not in Drive's cache downloads on first open; the "fully local" unlock guard is replaced by a cache-state-independent rule. The alternative is mirror mode, which needs a local disk with room for all of My Drive plus the vault.
 
 ## Migration helper (#2, #10, #11)
 
