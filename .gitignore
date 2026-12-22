@@ -1,5 +1,5 @@
 /local/
-/target/
+target/
 bin/
 obj/
 *.user
