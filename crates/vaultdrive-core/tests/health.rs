@@ -775,8 +775,14 @@ fn a_healthy_vault_passes_all_three_checks() {
             .iter()
             .filter(|r| r.severity > Severity::Good)
             .collect();
-        assert!(bad.is_empty(), "{name}: {bad:#?}");
-        assert!(results.iter().all(|r| !r.fixable()), "{name}: {results:#?}");
+        if name == "android_3_2_0" {
+            // Cryptomator for Android creates the root without the backup of its ID.
+            let kinds: Vec<_> = bad.iter().map(|r| (r.kind, r.severity)).collect();
+            assert_eq!(kinds, [("MissingDirIdBackup", Severity::Info)], "{bad:#?}");
+        } else {
+            assert!(bad.is_empty(), "{name}: {bad:#?}");
+            assert!(results.iter().all(|r| !r.fixable()), "{name}: {results:#?}");
+        }
         // `dirid` always has something to say, so "no findings" is never the reason for the green
         // result. `type` needs a node *directory* (`sizes` holds nothing but plain files) and
         // `shortened` a `.c9s` node, so those two are counted over the whole set instead.

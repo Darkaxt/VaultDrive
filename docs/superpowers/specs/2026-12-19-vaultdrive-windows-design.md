@@ -58,9 +58,9 @@ Rejected: forking Cryptomator desktop (Java/JavaFX, violates the Rust+WPF rule);
 ## Compatibility (#7, #9)
 
 - Creation parameters are pinned to official defaults: cipher combo `SIV_GCM`, JWT `HS256`, `kid` `masterkeyfile:masterkey.cryptomator`, scrypt cost 32768 / block size 8, shortening threshold decided by Stage 0 (default 220).
-- Read direction: the format-8 fixtures of cryptomator-cli (eight usable; generated with cryptofs 2.10.0) plus one vault created by Cryptomator Android.
+- Read direction: the format-8 fixtures of cryptomator-cli (eight usable; generated with cryptofs 2.10.0) plus one vault written by a port of Cryptomator for Android's own write path (3.2.0; owner decision 2026-12-23: its source is the reference, no app download). One file uploaded by the real app is read before the Stage 8 bulk copy.
 - Write direction (release gate): a VaultDrive-written vault, after a scripted workload, is opened by real cryptofs (Java) and every file hash-checked; Cryptomator's health check must report clean.
-- Names: encryption uses the exact NFC string. Lookups on the drive are case-insensitive through a per-directory in-memory index; case-only twins and names Windows cannot represent (created e.g. by the phone) are shown under a reversible display alias and never renamed on disk; a write to an aliased entry is refused with a clear error.
+- Names: encryption uses the exact NFC string. Files stored under a name that is not NFC (the Android app does not normalise) are found through the per-directory index and stay openable. Lookups on the drive are case-insensitive through a per-directory in-memory index; case-only twins and names Windows cannot represent (created e.g. by the phone) are shown under a reversible display alias and never renamed on disk; a write to an aliased entry is refused with a clear error.
 - Sync conflicts: an exact port of cryptofs `C9rConflictResolver` (#3) — move onto the canonical name if it is free; drop identical directory/symlink conflict copies; otherwise rename on disk to base + the sync client's own conflict suffix (max half the available length) + extension, falling back to ` (1)`…` (9)`. One test per case, using the same inputs as the Java tests.
 
 ## Write safety (#1)

@@ -8,7 +8,7 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 | Stage | Issue | Status |
 |---|---|---|
 | 0 Measure Drive for Desktop | #17 | COMPLETE |
-| 1 vaultdrive-core | #18 | ACTIVE |
+| 1 vaultdrive-core | #18 | COMPLETE |
 | 2 vaultdrive-migrate | #19 | planned |
 | 3 Read-only mount | #20 | planned |
 | 4 Read/write + write safety | #21 | planned |
@@ -54,10 +54,13 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 - Ruling: conflict resolver differs from Java in four points (UPSTREAM.md): read-only vaults, duplicates listed once, UTF-8 length limit, no-replace rename - each avoids a lost or doubled entry.
 - Ruling: a rename or copy of a file never replaces a directory; replacing a file is one atomic rename - otherwise a node could hold both a directory and a file.
 - Ruling: the cost of the guard per write (one path ID query, header and edge reads) is accepted for now - measured in Stage 4 (tracked deferral: responsiveness numbers with the mount).
-- Finding: cryptolib's `EncryptingWritableByteChannel` (used by Cryptomator Android) ends files whose size is a multiple of 32 KiB with an empty chunk; cryptofs calls that size invalid and shows the file as empty. Ruling: VaultDrive accepts the empty chunk and shows the real size - otherwise about one in 32,768 phone uploads would look empty - no cost found. The Android-made vault must contain a 32 KiB file.
+- Finding: since cryptolib 2.2.1 its `EncryptingWritableByteChannel` ends files whose size is a multiple of 32 KiB with an empty chunk; cryptofs calls that size invalid and shows the file as empty. Ruling: VaultDrive accepts the empty chunk and shows the real size - no cost found. Correction (2026-12-23): an earlier version of this line said Cryptomator for Android writes such files. It does not: version 3.2.0 uses that class but pins cryptolib 2.2.0, which leaves the empty chunk out. It would start to if the app moved to a later cryptolib.
 - Tracked deferral: "new files appear under their real name only on first close" and the list of files open for writing → Stage 4 (write safety, #21), verified by its kill tests.
 - Tracked deferral: case-insensitive lookup and display aliases → Stage 3 (#20), verified by its listing tests.
 - Evidence (2026-12-23): `cargo test --workspace` 394 passed (all format 8 fixtures, 18 conflict resolver cases of the Java tests, write guard, storage); clippy clean with `-D warnings`; the 363 unit tests also pass with their files on the streaming drive.
 - Evidence, write direction: `Gen accept` with cryptofs 2.13.0 opened the three vaults written by `tests/interop.rs` (defaults, SIV_CTRMAC, threshold 36), every file equal, health checks all GOOD: ACCEPTED. Negative control: an altered hash and a missing `dirid.c9r` are both reported: REJECTED.
 - Stage-closure assessment: one owner for ciphertext access (`storage`), one size rule (`cleartext_size_of`), no obsolete path left; no consolidation stage needed.
-- Open (blocker for closing Stage 1): one vault made by Cryptomator Android read by `reads_a_foreign_vault`, including a file of exactly 32 KiB. Resolution: the owner's choice between his phone and an emulator with the official APK.
+- Owner decision (2026-12-23): no app download and no manual steps for the Android check; the app's open source is the reference. The fixture `android_3_2_0` is written by a port of the write path of Cryptomator for Android 3.2.0 (`tools/fixture-gen`, `Gen android`), including the 2.2.0 file writer. cryptofs 2.13.0 reads the same tree from it. Limit: it proves the format the source describes, not a run of the app itself. Tracked deferral: read one file uploaded by the real app → Stage 8 (#25), before the bulk copy.
+- Finding: the app encrypts names as they come, while cryptofs and VaultDrive look for the NFC name. A phone file with a decomposed name (`e` + combining accent) is listed but cannot be opened (seen with cryptofs 2.13.0; the same lookup rule is in `fs/path.rs`). Tracked deferral → Stage 3 (#20): its per-directory name index maps every listed name to the stored one; verified by opening a file with a decomposed name.
+- Evidence (2026-12-23): `cargo test --workspace` 394 passed with `android_3_2_0` in the clean fixtures (contents, unlock, file system and health tests; sizes 0 to 100,000 bytes including 32,768 and 65,536); clippy clean. The write direction was not rerun: library changes since are comments only.
+- Stage 1 acceptance met as revised by the owner. COMPLETE.

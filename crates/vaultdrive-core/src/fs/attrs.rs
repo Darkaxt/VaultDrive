@@ -35,9 +35,10 @@ impl FileAttributes {
 /// The cleartext size of a ciphertext file, or `None` if no file can have that size. An empty file
 /// is one whose header is still to be written.
 ///
-/// Beyond cryptofs, a trailing *empty* chunk is accepted. cryptolib's `EncryptingWritableByteChannel`,
-/// which Cryptomator for Android uploads with, ends every file whose size is a multiple of the chunk
-/// size with one, and cryptofs shows such files as empty.
+/// Beyond cryptofs, a trailing *empty* chunk is accepted. Since cryptolib 2.2.1 its
+/// `EncryptingWritableByteChannel` ends every file whose size is a multiple of the chunk size with
+/// one, and cryptofs shows such files as empty. Cryptomator for Android writes with that class but
+/// stays on cryptolib 2.2.0 (as of 3.2.0), which leaves the empty chunk out.
 pub(crate) fn cleartext_size_of(cryptor: &Cryptor, ciphertext_size: u64) -> Option<u64> {
     if ciphertext_size == 0 {
         return Some(0);

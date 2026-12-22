@@ -16,7 +16,8 @@ use vaultdrive_core::{
 
 /// The clean format-8 fixtures. Deliberately damaged (`kind` = `broken`) and pre-format-8
 /// (`kind` = `legacy`) fixtures do not decrypt to a full cleartext tree and stay out of this list.
-const FIXTURE_NAMES: [&str; 8] = [
+const FIXTURE_NAMES: [&str; 9] = [
+    "android_3_2_0",
     "long_names",
     "nested",
     "siv_ctrmac_basic",
@@ -78,12 +79,16 @@ fn walk(vault: &Path, cryptor: &Cryptor, dir_id: &str, prefix: &str, out: &mut V
     let hash = cryptor.file_name_cryptor().hash_directory_id(dir_id);
     let content_dir = vault.join(DATA_DIR_NAME).join(&hash[..2]).join(&hash[2..]);
     assert!(content_dir.is_dir(), "{} missing", content_dir.display());
-    assert_eq!(
-        decrypt_file(cryptor, &content_dir.join(DIR_ID_BACKUP_FILE_NAME)),
-        dir_id.as_bytes(),
-        "{}: dirid.c9r does not hold its own directory id",
-        content_dir.display()
-    );
+    // Cryptomator for Android creates the root without the backup of its ID.
+    let backup = content_dir.join(DIR_ID_BACKUP_FILE_NAME);
+    if !(dir_id == ROOT_DIR_ID && vault.ends_with("android_3_2_0")) {
+        assert_eq!(
+            decrypt_file(cryptor, &backup),
+            dir_id.as_bytes(),
+            "{}: dirid.c9r does not hold its own directory id",
+            content_dir.display()
+        );
+    }
 
     let mut children: Vec<PathBuf> = std::fs::read_dir(&content_dir)
         .unwrap()

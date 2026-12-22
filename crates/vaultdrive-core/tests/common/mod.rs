@@ -93,7 +93,8 @@ pub fn expected_entries(vault: &Path) -> Vec<ExpectedEntry> {
 
 /// The clean format-8 fixtures. Fixtures whose `fixture.json` carries a `kind` of `broken` or
 /// `legacy` are deliberately damaged or of an older vault format and are not part of this list.
-pub const FIXTURE_NAMES: [&str; 8] = [
+pub const FIXTURE_NAMES: [&str; 9] = [
+    "android_3_2_0",
     "long_names",
     "nested",
     "siv_ctrmac_basic",

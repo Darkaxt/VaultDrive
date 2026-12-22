@@ -1,0 +1,8 @@
+{
+  "name": "android_3_2_0",
+  "kind": "clean",
+  "cipherCombo": "SIV_GCM",
+  "shorteningThreshold": 220,
+  "passphrase": "test-password-123",
+  "masterkeyHex": "883f4a25844ab35280c06791492d49cb6328ce913c3ac6b236cefbb61df8bca547b052661535e7bced638598682fce6595cce4d95a2e461d97e7039d694a2e0b"
+}

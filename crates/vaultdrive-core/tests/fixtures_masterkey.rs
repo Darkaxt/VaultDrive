@@ -125,9 +125,11 @@ fn root_directory_of_every_fixture_exists_under_hashed_name() {
             meta.name,
             root.display()
         );
-        assert!(
+        // Cryptomator for Android creates the root without the backup of its ID.
+        assert_eq!(
             root.join("dirid.c9r").is_file(),
-            "{}: dirid.c9r missing",
+            meta.name != "android_3_2_0",
+            "{}: dirid.c9r",
             meta.name
         );
     }

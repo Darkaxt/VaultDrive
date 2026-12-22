@@ -31,8 +31,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Generates reference vaults with cryptofs and verifies foreign vaults with it.
- * From cryptomator-cli (https://github.com/rfoerthe/cryptomator-cli), which used cryptofs 2.10.0; `accept` is new.
- * Usage: Gen gen <outputDir> | Gen broken <outputDir> | Gen verify <vaultDir> <passphrase> | Gen accept <dir>
+ * From cryptomator-cli (https://github.com/rfoerthe/cryptomator-cli), which used cryptofs 2.10.0; `accept` and `android` are new.
+ * Usage: Gen gen <outputDir> | Gen broken <outputDir> | Gen android <outputDir> | Gen verify <vaultDir> <passphrase> | Gen accept <dir>
  * Each vault uses passphrase "test-password-123"; its masterkey is SHA-512(name) so regeneration only changes nonces.
  */
 public final class Gen {
@@ -67,12 +67,15 @@ public final class Gen {
             Files.createDirectories(out);
             broken(out);
             System.out.println("generated " + BROKEN_NAME);
+        } else if (argv.size() == 2 && argv.get(0).equals("android")) {
+            AndroidVault.generate(Path.of(argv.get(1)));
+            System.out.println("generated " + AndroidVault.NAME);
         } else if (argv.size() == 3 && argv.get(0).equals("verify")) {
             System.exit(verify(Path.of(argv.get(1)), argv.get(2)));
         } else if (argv.size() == 2 && argv.get(0).equals("accept")) {
             System.exit(accept(Path.of(argv.get(1))));
         } else {
-            System.err.println("usage: Gen gen <outputDir> | Gen broken <outputDir> | Gen verify <vaultDir> <passphrase> | Gen accept <dir>");
+            System.err.println("usage: Gen gen <outputDir> | Gen broken <outputDir> | Gen android <outputDir> | Gen verify <vaultDir> <passphrase> | Gen accept <dir>");
             System.exit(2);
         }
     }
