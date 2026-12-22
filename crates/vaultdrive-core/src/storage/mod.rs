@@ -270,6 +270,18 @@ impl Storage {
         write_all_at(&*file, bytes.as_ref(), 0)
     }
 
+    /// Creates or replaces a file in one step: there is the old or the new content at every moment,
+    /// never a part of it.
+    pub fn write_atomic(&self, path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+        let path = path.as_ref();
+        let staged = staged_path(path);
+        self.write_new_synced(&staged, bytes)
+            .and_then(|()| self.rename(&staged, path))
+            .inspect_err(|_| {
+                let _ = self.remove_file(&staged);
+            })
+    }
+
     /// Creates a file that must not exist yet.
     pub fn write_new(&self, path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Result<()> {
         self.create_new(path.as_ref(), bytes.as_ref()).map(|_| ())
@@ -294,6 +306,11 @@ impl Storage {
         write_all_at(&*file, bytes, 0)?;
         Ok(file)
     }
+}
+
+/// A temporary name next to `path`. It has no vault suffix, so no client takes it for a vault file.
+pub(crate) fn staged_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!(".{}.vdtmp", uuid::Uuid::new_v4()))
 }
 
 /// Reads until `buf` is full or the file ends; returns the number of bytes read.

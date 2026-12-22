@@ -3,8 +3,8 @@
 //! into place: backup copy → new file as `.tmp` → atomic rename.
 use crate::backup::{attempt_backup, BackupOutcome};
 use crate::crypto::rng::Rng;
-use crate::error::{CoreError, Result};
-use crate::masterkey_file::MasterkeyFileAccess;
+use crate::error::Result;
+use crate::masterkey_file::{replace_masterkey_file, MasterkeyFileAccess};
 use crate::storage::Storage;
 use crate::vault::open::read_vault_config;
 use std::path::Path;
@@ -27,24 +27,6 @@ pub fn change_password(
     let old_bytes = storage.read(&masterkey_path)?;
     let new_bytes = access.change_passphrase(&old_bytes, old_passphrase, new_passphrase, rng)?;
     let backup = attempt_backup(storage, &masterkey_path)?;
-    let tmp_path = vault_path.join(format!("{file_name}.tmp"));
-    // A leftover `.tmp` from an interrupted run would otherwise surface as a bare `AlreadyExists`
-    // I/O error that names no file at all.
-    storage
-        .write_new_synced(&tmp_path, &new_bytes)
-        .map_err(|e| {
-            CoreError::Io(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "cannot create temporary masterkey file {}: {e}",
-                    tmp_path.display()
-                ),
-            ))
-        })?;
-    // The same durability argument as in `MasterkeyFileAccess::persist`: the new key file's
-    // contents are synced above, and the directory entry that names them is synced here. A vault
-    // whose passphrase was just changed is the last place to lose a masterkey file to a power cut.
-    crate::durability::rename_durably(storage, &tmp_path, &masterkey_path)?
-        .warn_unconfirmed(masterkey_path.display());
+    replace_masterkey_file(storage, &masterkey_path, &new_bytes)?;
     Ok(backup)
 }

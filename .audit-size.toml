@@ -1,0 +1,2 @@
+# The recovery key word list is data.
+exclude = ["crates/vaultdrive-core/src/recovery/4096words_en.txt"]

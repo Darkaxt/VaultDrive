@@ -27,6 +27,8 @@ fn full_password_lifecycle() {
     )
     .unwrap();
     let old_file = fs::read(vault.join("masterkey.cryptomator")).unwrap();
+    // left behind by an interrupted change
+    fs::write(vault.join("masterkey.cryptomator.tmp"), b"half").unwrap();
 
     let outcome =
         change_password(&Storage::local(), &vault, &access, OLD, NEW, &mut OsRng).unwrap();

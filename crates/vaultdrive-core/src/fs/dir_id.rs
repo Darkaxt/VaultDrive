@@ -1,6 +1,7 @@
 //! `DirectoryIdLoader`/`DirectoryIdProvider` (dir.c9r → directory id, cached) and `DirectoryIdBackup`
 //! (`dirid.c9r`: the directory id encrypted like file content, inside its own content directory).
 use super::ciphertext_path::CiphertextDirectory;
+use super::claims::Claims;
 use super::events::{EventSink, FilesystemEvent};
 use super::expiring::ExpiringMap;
 use crate::constants::{DIR_ID_BACKUP_FILE_NAME, MAX_DIR_ID_LENGTH};
@@ -26,6 +27,7 @@ pub struct DirIdLoader {
     storage: Storage,
     events: EventSink,
     cache: Mutex<ExpiringMap<PathBuf, String>>,
+    claims: Claims,
 }
 
 impl std::fmt::Debug for DirIdLoader {
@@ -42,6 +44,7 @@ impl DirIdLoader {
             storage,
             events,
             cache: Mutex::new(ExpiringMap::new()),
+            claims: Claims::default(),
         }
     }
 
@@ -54,20 +57,28 @@ impl DirIdLoader {
     /// Reads `dir.c9r`. A missing file yields a fresh random UUID (which is cached, so a later
     /// `create_dir` writes exactly that id); empty or oversized files are broken.
     ///
-    /// The cache lock is held across the read, so a miss loads exactly once: two threads that race
-    /// on a *missing* `dir.c9r` would otherwise invent two different random UUIDs and one of them
-    /// would create the directory under an id nobody else can find. A `BrokenDirFile` event is
-    /// therefore emitted with the cache locked -- an event sink must not call back into the file
-    /// system (the daemon's only appends to a queue).
+    /// The path is claimed during the read, so a miss loads exactly once: two threads that race on a
+    /// *missing* `dir.c9r` would otherwise invent two different random UUIDs and one of them would
+    /// create the directory under an id nobody else can find. Other paths do not wait. A
+    /// `BrokenDirFile` event is emitted under the claim -- an event sink must not call back into the
+    /// file system.
     pub fn load(&self, dir_file: &Path) -> io::Result<String> {
-        let mut cache = super::lock(&self.cache);
-        if let Some(id) = cache.get(dir_file) {
-            return Ok(id.clone());
+        if let Some(id) = self.cached(dir_file) {
+            return Ok(id);
+        }
+        let _claim = self.claims.claim(&[dir_file]);
+        if let Some(id) = self.cached(dir_file) {
+            return Ok(id);
         }
         let id = self.load_uncached(dir_file)?;
+        let mut cache = super::lock(&self.cache);
         let now = cache.now();
         cache.insert(dir_file.to_path_buf(), id.clone(), now);
         Ok(id)
+    }
+
+    fn cached(&self, dir_file: &Path) -> Option<String> {
+        super::lock(&self.cache).get(dir_file).cloned()
     }
 
     fn load_uncached(&self, dir_file: &Path) -> io::Result<String> {
@@ -100,12 +111,14 @@ impl DirIdLoader {
     }
 
     pub fn delete(&self, dir_file: &Path) {
+        let _claim = self.claims.claim(&[dir_file]);
         super::lock(&self.cache).remove(dir_file);
     }
 
     /// `DirectoryIdProvider.move`: transfers a cached id to the new dir file path (with its load
     /// time, so a rename does not extend its life).
     pub fn move_id(&self, src: &Path, dst: &Path) {
+        let _claim = self.claims.claim(&[src, dst]);
         let mut cache = super::lock(&self.cache);
         if let Some((loaded, id)) = cache.remove(src) {
             cache.insert(dst.to_path_buf(), id, loaded);
@@ -234,7 +247,7 @@ mod tests {
         assert_eq!(loader.load(&missing).unwrap(), id);
     }
 
-    /// The cache lock is held across `load_uncached` (see the doc comment on `load`), so N threads
+    /// The path is claimed during `load_uncached` (see the doc comment on `load`), so N threads
     /// racing on the same missing `dir.c9r` must all observe one random UUID, never invent their
     /// own -- otherwise one of them creates the directory under an id nobody else can find.
     #[test]
@@ -265,6 +278,26 @@ mod tests {
         assert!(
             ids.iter().all(|id| id == first),
             "every thread must observe the same UUID: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn a_slow_directory_file_does_not_hold_up_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = std::sync::Arc::new(DirIdLoader::new(
+            Storage::local(),
+            crate::fs::discard_events(),
+        ));
+        let other = dir.path().join("other.c9r");
+        std::fs::write(&other, "id-other").unwrap();
+        let slow = dir.path().join("slow.c9r");
+        let _being_read = loader.claims.claim(&[&slow]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let theirs = loader.clone();
+        std::thread::spawn(move || tx.send(theirs.load(&other).unwrap()));
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
+            "id-other"
         );
     }
 

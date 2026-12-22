@@ -2,7 +2,9 @@
 //! handles; the last handle flushes and closes it. An entry whose file was replaced on disk is
 //! detached the next time somebody asks for the path, so new handles always get the current file.
 //!
-//! Lock order everywhere: registry first, then the file.
+//! Lock order everywhere: the claim on the path, then the file, then the map. The map is only ever
+//! locked for a moment and never while the storage is used, so a slow file holds up nobody else.
+use super::claims::Claims;
 use super::events::EventSink;
 use super::open_file::{OpenCryptoFile, OpenOptions};
 use super::stats::CryptoFsStats;
@@ -17,8 +19,14 @@ use std::time::SystemTime;
 
 pub type RngFactory = Arc<dyn Fn() -> Box<dyn Rng + Send> + Send + Sync>;
 type SharedFile = Arc<Mutex<OpenCryptoFile>>;
-type Files = HashMap<PathBuf, SharedFile>;
-type Registry = Arc<Mutex<Files>>;
+
+/// The open files by path. Opening, renaming, deleting and the last close of a path happen under a
+/// claim on it.
+#[derive(Default)]
+struct Registry {
+    files: Mutex<HashMap<PathBuf, SharedFile>>,
+    claims: Claims,
+}
 
 /// How often an open is tried again because the file was replaced meanwhile.
 const OPEN_ATTEMPTS: usize = 3;
@@ -29,7 +37,7 @@ pub struct OpenCryptoFiles {
     stats: Arc<CryptoFsStats>,
     events: EventSink,
     rng_factory: RngFactory,
-    files: Registry,
+    registry: Arc<Registry>,
 }
 
 impl std::fmt::Debug for OpenCryptoFiles {
@@ -46,21 +54,35 @@ fn normalize(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The open file at `key`, unless another file (or none) is there by now; then the entry goes.
-fn current(files: &mut Files, key: &Path) -> io::Result<Option<SharedFile>> {
-    let Some(file) = files.get(key).cloned() else {
-        return Ok(None);
-    };
-    {
-        let mut open = super::lock(&file);
-        if !open.is_replaced()? {
-            drop(open);
-            return Ok(Some(file));
+impl Registry {
+    /// The open file at `key`, unless another file (or none) is there by now; then the entry goes.
+    fn current(&self, key: &Path) -> io::Result<Option<SharedFile>> {
+        let found = super::lock(&self.files).get(key).cloned();
+        let Some(file) = found else {
+            return Ok(None);
+        };
+        {
+            let mut open = super::lock(&file);
+            // Without a claim the file may have been renamed or deleted since it was looked up.
+            if open.path() == Some(key) {
+                if !open.is_replaced()? {
+                    drop(open);
+                    return Ok(Some(file));
+                }
+                open.detach_replaced();
+            }
         }
-        open.detach_replaced();
+        self.forget(key, &file);
+        Ok(None)
     }
-    files.remove(key);
-    Ok(None)
+
+    /// Removes the entry at `key` if it is still `file`.
+    fn forget(&self, key: &Path, file: &SharedFile) {
+        let mut files = super::lock(&self.files);
+        if files.get(key).is_some_and(|f| Arc::ptr_eq(f, file)) {
+            files.remove(key);
+        }
+    }
 }
 
 impl OpenCryptoFiles {
@@ -77,12 +99,12 @@ impl OpenCryptoFiles {
             stats,
             events,
             rng_factory,
-            files: Arc::new(Mutex::new(HashMap::new())),
+            registry: Arc::default(),
         }
     }
 
     pub fn len(&self) -> usize {
-        super::lock(&self.files).len()
+        super::lock(&self.registry.files).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -91,15 +113,15 @@ impl OpenCryptoFiles {
 
     /// The open file for a ciphertext path, if any (without opening it).
     pub fn get(&self, ciphertext_path: &Path) -> io::Result<Option<SharedFile>> {
-        current(&mut super::lock(&self.files), &normalize(ciphertext_path))
+        self.registry.current(&normalize(ciphertext_path))
     }
 
     pub fn open(&self, ciphertext_path: &Path, options: OpenOptions) -> io::Result<FileHandle> {
         let options = options.normalized();
         let key = normalize(ciphertext_path);
-        let mut files = super::lock(&self.files);
+        let _claim = self.registry.claims.claim(&[&key]);
         for _ in 0..OPEN_ATTEMPTS {
-            let Some(existing) = current(&mut files, &key)? else {
+            let Some(existing) = self.registry.current(&key)? else {
                 let open = OpenCryptoFile::open(
                     self.storage.clone(),
                     self.cryptor.clone(),
@@ -110,16 +132,19 @@ impl OpenCryptoFiles {
                     options,
                 )?;
                 let file = Arc::new(Mutex::new(open));
-                files.insert(key, file.clone());
+                super::lock(&self.registry.files).insert(key, file.clone());
                 return Ok(self.handle(file, options));
             };
             if options.create_new {
                 return Err(super::already_exists(key.display()));
             }
             let mut open = super::lock(&existing);
+            if open.path().is_none() {
+                continue; // somebody else noticed that it was replaced
+            }
             if options.write && !open.reopen_writable()? {
                 open.detach_replaced(); // replaced since `current` looked
-                files.remove(&key);
+                self.registry.forget(&key, &existing);
                 continue;
             }
             if options.truncate {
@@ -142,7 +167,7 @@ impl OpenCryptoFiles {
     fn handle(&self, file: SharedFile, options: OpenOptions) -> FileHandle {
         FileHandle {
             file,
-            files: self.files.clone(),
+            registry: self.registry.clone(),
             readable: options.read,
             writable: options.write,
             released: false,
@@ -151,8 +176,9 @@ impl OpenCryptoFiles {
 
     /// Sets times through the open file if there is one, which then takes them for its own.
     pub fn set_times(&self, ciphertext_path: &Path, times: FileTimes) -> io::Result<()> {
-        let mut files = super::lock(&self.files);
-        match current(&mut files, &normalize(ciphertext_path))? {
+        let key = normalize(ciphertext_path);
+        let _claim = self.registry.claims.claim(&[&key]);
+        match self.registry.current(&key)? {
             Some(file) => {
                 let result = super::lock(&file).set_times(times);
                 result
@@ -169,14 +195,14 @@ impl OpenCryptoFiles {
         delete: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let key = normalize(ciphertext_path);
-        let mut files = super::lock(&self.files);
-        let file = files.get(&key).cloned();
+        let _claim = self.registry.claims.claim(&[&key]);
+        let file = super::lock(&self.registry.files).get(&key).cloned();
         let open = file.as_ref().map(|f| super::lock(f));
         delete()?;
         if let Some(mut open) = open {
             open.detach_deleted();
         }
-        files.remove(&key);
+        super::lock(&self.registry.files).remove(&key);
         Ok(())
     }
 
@@ -184,7 +210,7 @@ impl OpenCryptoFiles {
     /// open file at `dst` goes the way of the file it belongs to; without `replace_existing` it is
     /// refused. If `rename` fails nothing changes.
     ///
-    /// `rename` runs with the registry locked and must not use it.
+    /// `rename` runs with both paths claimed and must not use the registry for them.
     pub fn move_file(
         &self,
         src: &Path,
@@ -194,23 +220,30 @@ impl OpenCryptoFiles {
         rename: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let (src, dst) = (normalize(src), normalize(dst));
-        let mut files = super::lock(&self.files);
-        if current(&mut files, &dst)?.is_some() && !replace_existing {
+        let _claim = self.registry.claims.claim(&[&src, &dst]);
+        let overwritten = self.registry.current(&dst)?;
+        if overwritten.is_some() && !replace_existing {
             return Err(super::already_exists(cleartext_dst));
         }
-        let moved = current(&mut files, &src)?;
-        let open = moved.as_ref().map(|f| super::lock(f));
+        let moved = self.registry.current(&src)?;
+        // Both locks at once are safe: nobody else can hold one of them and wait for the other
+        // without the claims.
+        let moved_open = moved.as_ref().map(|f| super::lock(f));
+        let overwritten_open = overwritten.as_ref().map(|f| super::lock(f));
         rename()?;
-        if let Some(overwritten) = files.remove(&dst) {
-            super::lock(&overwritten).detach_deleted();
+        if let Some(mut open) = overwritten_open {
+            open.detach_deleted();
         }
-        if let Some(mut open) = open {
-            open.set_path(dst.clone());
-            open.set_cleartext_path(cleartext_dst.to_string());
-        }
+        let mut files = super::lock(&self.registry.files);
         files.remove(&src);
+        files.remove(&dst);
         if let Some(moved) = &moved {
-            files.insert(dst, moved.clone());
+            files.insert(dst.clone(), moved.clone());
+        }
+        drop(files);
+        if let Some(mut open) = moved_open {
+            open.set_path(dst);
+            open.set_cleartext_path(cleartext_dst.to_string());
         }
         Ok(())
     }
@@ -223,16 +256,20 @@ impl OpenCryptoFiles {
         dst: &Path,
         copy: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut files = super::lock(&self.files);
-        let source = current(&mut files, &normalize(src))?;
+        let (src, dst) = (normalize(src), normalize(dst));
+        let _claim = self.registry.claims.claim(&[&src, &dst]);
+        let source = self.registry.current(&src)?;
+        let overwritten = self.registry.current(&dst)?;
         let mut open = source.as_ref().map(|f| super::lock(f));
+        let overwritten_open = overwritten.as_ref().map(|f| super::lock(f));
         if let Some(open) = &mut open {
             open.flush()?;
         }
         copy()?;
-        if let Some(overwritten) = files.remove(&normalize(dst)) {
-            super::lock(&overwritten).detach_deleted();
+        if let Some(mut open) = overwritten_open {
+            open.detach_deleted();
         }
+        super::lock(&self.registry.files).remove(&dst);
         Ok(())
     }
 
@@ -244,7 +281,10 @@ impl OpenCryptoFiles {
     /// finds it empty and flushes nothing. [`CryptoFs::close`](crate::fs::CryptoFs::close) relies
     /// on that -- its `Drop` runs this again right after it.
     pub fn close_all(&self) -> io::Result<()> {
-        let files: Vec<SharedFile> = super::lock(&self.files).drain().map(|(_, f)| f).collect();
+        let files: Vec<SharedFile> = super::lock(&self.registry.files)
+            .drain()
+            .map(|(_, f)| f)
+            .collect();
         let mut first_error = None;
         for file in files {
             if let Err(e) = super::lock(&file).flush() {
@@ -258,7 +298,7 @@ impl OpenCryptoFiles {
 /// A cleartext view on a shared `OpenCryptoFile` (`CleartextFileChannel`).
 pub struct FileHandle {
     pub(crate) file: SharedFile,
-    files: Registry,
+    registry: Arc<Registry>,
     readable: bool,
     writable: bool,
     released: bool,
@@ -355,44 +395,40 @@ impl FileHandle {
         self.release()
     }
 
-    /// Flushing is the slow part -- it encrypts and writes every dirty chunk -- and it runs with
-    /// only this file locked, so a `close()` cannot stall every other `open`, `rename` or `delete`
-    /// on the registry. The lock order stays registry → file: the flush takes the file lock and
-    /// gives it back *before* the registry lock is taken for the bookkeeping.
-    ///
-    /// Between the two steps another thread may `open` the same path (the entry is still in the
-    /// registry) and write to it. That is why the handle count decides: while it is above zero the
-    /// entry stays, and when it reaches zero the dirty flag is re-checked under the file lock, so a
-    /// write that landed after the flush is written out rather than dropped with the entry.
+    /// The flush, the slow part, needs only the file itself. The bookkeeping that follows holds the
+    /// claim on the path, so nobody opens, renames or deletes the file in between, and it checks for
+    /// unsaved data once more: another handle may have written after the flush.
     fn release(&mut self) -> io::Result<()> {
         if self.released {
             return Ok(());
         }
         self.released = true;
-        // The lock order everywhere else is registry (`files`) before file, so this flush must not
-        // still be holding the file lock once `files` is locked below. An explicit block scope
-        // makes the guard's drop visible at the call site, instead of resting on it dying at the
-        // statement's `;` -- a refactor to a named binding could silently keep it alive and invert
-        // the order.
         let mut result = { super::lock(&self.file).flush() };
-        let mut files = super::lock(&self.files);
-        let mut file = super::lock(&self.file);
-        if file.release() == 0 {
+        loop {
+            let path = { super::lock(&self.file).path().map(Path::to_path_buf) };
+            let _claim = path.as_deref().map(|p| self.registry.claims.claim(&[p]));
+            let mut file = super::lock(&self.file);
+            if file.path() != path.as_deref() {
+                continue; // renamed, deleted or replaced before the claim was granted
+            }
+            if file.release() > 0 {
+                return result;
+            }
             if file.is_dirty() {
                 let late = file.flush();
                 if result.is_ok() {
                     result = late;
                 }
             }
-            files.retain(|_, f| !Arc::ptr_eq(f, &self.file));
-            // a deleted file has no times to write
-            if let Err(e) = file.persist_own_times() {
-                if e.kind() != io::ErrorKind::NotFound && result.is_ok() {
-                    return Err(e);
-                }
+            if let Some(path) = &path {
+                self.registry.forget(path, &self.file);
             }
+            // a deleted file has no times to write
+            return match file.persist_own_times() {
+                Err(e) if e.kind() != io::ErrorKind::NotFound && result.is_ok() => Err(e),
+                _ => result,
+            };
         }
-        result
     }
 }
 
@@ -706,5 +742,93 @@ mod tests {
             decrypt_all(&cryptor, &std::fs::read(&path).unwrap()).unwrap(),
             b"new"
         );
+    }
+
+    /// Runs `work` on its own thread and fails if it does not finish.
+    fn within_10s<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(work()));
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("it waited for another file")
+    }
+
+    #[test]
+    fn a_busy_file_does_not_hold_up_the_others() {
+        let (dir, cryptor, _) = testutil::new_vault(220);
+        let files = Arc::new(registry(cryptor));
+        let [busy, other, renamed] = ["busy", "other", "renamed"].map(|n| dir.path().join(n));
+        let handle = files.open(&busy, OpenOptions::write_new()).unwrap();
+        // what a long read or flush of the file looks like to everybody else
+        let in_use = super::super::lock(&handle.file);
+        let waiting: Vec<_> = [OpenOptions::read_only(), OpenOptions::read_write()]
+            .into_iter()
+            .map(|options| {
+                let (files, busy) = (files.clone(), busy.clone());
+                std::thread::spawn(move || {
+                    files.get(&busy).unwrap();
+                    files.open(&busy, options).unwrap().close().unwrap();
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100)); // let them reach the busy file
+        let others = files.clone();
+        within_10s(move || {
+            let h = others.open(&other, OpenOptions::write_new()).unwrap();
+            h.write_all_at(b"x", 0).unwrap();
+            assert!(others.get(&other).unwrap().is_some());
+            others
+                .move_file(&other, &renamed, "/renamed", false, || {
+                    std::fs::rename(&other, &renamed)
+                })
+                .unwrap();
+            h.close().unwrap();
+            others
+                .delete(&renamed, || std::fs::remove_file(&renamed))
+                .unwrap();
+        });
+        drop(in_use);
+        for thread in waiting {
+            thread.join().unwrap();
+        }
+        handle.close().unwrap();
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn renames_there_and_back_next_to_opens_and_closes_keep_the_data() {
+        let (dir, cryptor, _) = testutil::new_vault(220);
+        let files = Arc::new(registry(cryptor.clone()));
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let first = files.open(&a, OpenOptions::write_new()).unwrap();
+        first.write_all_at(b"0000", 0).unwrap();
+        first.close().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut workers = Vec::new();
+        let (w_files, w_a, w_b, w_tx) = (files.clone(), a.clone(), b.clone(), tx.clone());
+        workers.push(std::thread::spawn(move || {
+            for _ in 0..100 {
+                for (from, to) in [(&w_a, &w_b), (&w_b, &w_a)] {
+                    w_files
+                        .move_file(from, to, "/f", false, || std::fs::rename(from, to))
+                        .unwrap();
+                }
+            }
+            w_tx.send(()).unwrap();
+        }));
+        let (o_files, o_a) = (files.clone(), a.clone());
+        workers.push(std::thread::spawn(move || {
+            for round in 0..300u32 {
+                // the file may be under its other name right now
+                if let Ok(h) = o_files.open(&o_a, OpenOptions::read_write()) {
+                    h.write_all_at(format!("{round:04}").as_bytes(), 0).unwrap();
+                    h.close().unwrap();
+                }
+            }
+            tx.send(()).unwrap();
+        }));
+        join_within_10s(workers, rx);
+        assert!(files.is_empty());
+        let content = decrypt_all(&cryptor, &std::fs::read(&a).unwrap()).unwrap();
+        assert_eq!(content.len(), 4);
     }
 }

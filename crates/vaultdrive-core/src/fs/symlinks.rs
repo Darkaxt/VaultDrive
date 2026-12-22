@@ -37,7 +37,7 @@ impl Symlinks {
             return Err(super::read_only_fs());
         }
         self.mapper.assert_non_existing(cleartext)?;
-        if target.chars().count() > MAX_SYMLINK_LENGTH {
+        if target.len() > MAX_SYMLINK_LENGTH {
             return Err(super::invalid_input("path length limit exceeded."));
         }
         let ciphertext = self.mapper.ciphertext_file_path(cleartext)?;

@@ -10,6 +10,8 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::path::Path;
+use unicode_normalization::UnicodeNormalization;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_MASTERKEY_FILE_VERSION: u32 = 999;
 pub const DEFAULT_SCRYPT_SALT_LENGTH: usize = 8;
@@ -98,6 +100,46 @@ impl std::fmt::Debug for MasterkeyFileAccess {
     }
 }
 
+/// Writes `<path>.tmp` and renames it over `path`, so there is a complete masterkey file at every
+/// moment.
+pub(crate) fn replace_masterkey_file(storage: &Storage, path: &Path, bytes: &[u8]) -> Result<()> {
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        CoreError::InvalidArgument(format!("not a file path: {}", path.display()))
+    })?;
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
+    // An interrupted run leaves its `.tmp` behind. `path` was not touched then, so the leftover is of
+    // no use to anybody.
+    let cleared = match storage.remove_file(&tmp_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    cleared
+        .and_then(|()| storage.write_new_synced(&tmp_path, bytes))
+        .map_err(|e| {
+            CoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot create temporary masterkey file {}: {e}",
+                    tmp_path.display()
+                ),
+            ))
+        })?;
+    // Not a plain `rename`: the contents are on the platter by now, but the directory entry that names
+    // them is not until the directory itself is synced. A directory sync that fails *after* the rename
+    // leaves the key file where it belongs and only the promise that its name survives a power cut
+    // unkept: a warning, not a failure.
+    crate::durability::rename_durably(storage, &tmp_path, path)?.warn_unconfirmed(path.display());
+    Ok(())
+}
+
+/// NFC never needs more than three times the bytes, so the string does not grow and leaves no copy
+/// of the passphrase behind.
+fn nfc(passphrase: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(passphrase.len() * 3));
+    out.extend(passphrase.nfc());
+    out
+}
+
 impl MasterkeyFileAccess {
     pub fn new(pepper: Vec<u8>) -> Self {
         Self { pepper }
@@ -121,7 +163,21 @@ impl MasterkeyFileAccess {
     /// Note that `versionMac` is not checked here: cryptolib 2.x writes it for compatibility with
     /// pre-format-8 readers only and moved integrity protection of the vault version to the signed
     /// vault config, so an unlock succeeds regardless of the stored MAC.
+    ///
+    /// The passphrase counts in its NFC form, as in Cryptomator's apps, so it does not matter how a
+    /// keyboard composes accents. A file locked by a program that does not normalise opens with the
+    /// passphrase exactly as given.
     pub fn unlock(&self, file: &MasterkeyFile, passphrase: &str) -> Result<Masterkey> {
+        let normalized = nfc(passphrase);
+        match self.unlock_exact(file, &normalized) {
+            Err(CoreError::InvalidPassphrase) if normalized.as_str() != passphrase => {
+                self.unlock_exact(file, passphrase)
+            }
+            result => result,
+        }
+    }
+
+    fn unlock_exact(&self, file: &MasterkeyFile, passphrase: &str) -> Result<Masterkey> {
         let kek = scrypt_kek(
             passphrase,
             &file.scrypt_salt,
@@ -150,7 +206,7 @@ impl MasterkeyFileAccess {
         let mut salt = vec![0u8; DEFAULT_SCRYPT_SALT_LENGTH];
         rng.fill(&mut salt);
         let kek = scrypt_kek(
-            passphrase,
+            &nfc(passphrase),
             &salt,
             &self.pepper,
             cost_param,
@@ -185,7 +241,7 @@ impl MasterkeyFileAccess {
             .into_bytes())
     }
 
-    /// Writes `<path>.tmp` (must not exist) and atomically renames it over `path`.
+    /// Writes the masterkey file in one step, see [`replace_masterkey_file`].
     pub fn persist(
         &self,
         storage: &Storage,
@@ -202,19 +258,7 @@ impl MasterkeyFileAccess {
             DEFAULT_SCRYPT_COST_PARAM,
             rng,
         )?;
-        let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-            CoreError::InvalidArgument(format!("not a file path: {}", path.display()))
-        })?;
-        let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
-        storage.write_new_synced(&tmp_path, &bytes)?;
-        // Not a plain `rename`: the contents are on the platter by now, but the
-        // directory entry that names them is not until the directory itself is synced. A crash in
-        // between would leave the vault with no masterkey file at all.
-        // A directory sync that fails *after* the rename leaves the key file where it belongs and
-        // only the promise that its name survives a power cut unkept: a warning, not a failure.
-        crate::durability::rename_durably(storage, &tmp_path, path)?
-            .warn_unconfirmed(path.display());
-        Ok(())
+        replace_masterkey_file(storage, path, &bytes)
     }
 
     pub fn change_passphrase(
@@ -323,6 +367,38 @@ mod tests {
     }
 
     #[test]
+    fn a_passphrase_works_however_its_accents_are_composed() {
+        let access = MasterkeyFileAccess::new(Vec::new());
+        let (composed, decomposed) = ("contrase\u{f1}a", "contrasen\u{303}a");
+        for (lock, unlock) in [(composed, decomposed), (decomposed, composed)] {
+            let file = access
+                .lock(&sequential_key(), lock, 999, 1024, &mut DetRng::default())
+                .unwrap();
+            assert_eq!(
+                access.unlock(&file, unlock).unwrap().raw(),
+                sequential_key().raw()
+            );
+            // the form Cryptomator's apps use
+            access.unlock_exact(&file, composed).unwrap();
+        }
+        // locked by a program that does not normalise
+        let salt = [7u8; 8];
+        let kek = scrypt_kek(decomposed, &salt, b"", 1024, 8).unwrap();
+        let mut file = MasterkeyFile::parse(JAVA_FILE_N1024.as_bytes()).unwrap();
+        file.scrypt_salt = salt.to_vec();
+        file.primary_master_key = wrap_key(&kek, sequential_key().enc_key()).to_vec();
+        file.hmac_master_key = wrap_key(&kek, sequential_key().mac_key()).to_vec();
+        assert_eq!(
+            access.unlock(&file, decomposed).unwrap().raw(),
+            sequential_key().raw()
+        );
+        assert!(matches!(
+            access.unlock(&file, "contrasena"),
+            Err(CoreError::InvalidPassphrase)
+        ));
+    }
+
+    #[test]
     fn debug_does_not_print_the_pepper() {
         let rendered = format!("{:?}", MasterkeyFileAccess::new(b"s3cr3t-pepper".to_vec()));
         assert_eq!(rendered, "MasterkeyFileAccess { pepper: <redacted> }");
@@ -378,6 +454,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("masterkey.cryptomator");
         std::fs::write(&path, b"old").unwrap();
+        // left behind by an interrupted run
+        std::fs::write(dir.path().join("masterkey.cryptomator.tmp"), b"half").unwrap();
         let access = MasterkeyFileAccess::new(Vec::new());
         access
             .persist(

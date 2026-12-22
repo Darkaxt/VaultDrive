@@ -3,6 +3,7 @@
 pub mod attrs;
 pub mod capabilities;
 pub mod ciphertext_path;
+mod claims;
 mod conflict_resolver;
 pub mod crypto_fs;
 pub mod dir_id;

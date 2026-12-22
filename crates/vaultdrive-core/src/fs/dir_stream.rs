@@ -10,7 +10,7 @@ use crate::constants::{
     CRYPTOMATOR_FILE_SUFFIX, DEFLATED_FILE_SUFFIX, DIR_FILE_NAME, INUSE_FILE_SUFFIX,
     MIN_CIPHER_NAME_LENGTH,
 };
-use crate::storage::Storage;
+use crate::storage::{NodeType, Storage};
 use crate::Cryptor;
 use regex::Regex;
 use std::collections::HashSet;
@@ -71,17 +71,18 @@ impl DirectoryLister<'_> {
         cleartext_dir: &CleartextPath,
         dir: &CiphertextDirectory,
     ) -> io::Result<Vec<DirEntry>> {
-        let mut nodes: Vec<(String, PathBuf)> = self
+        let mut nodes: Vec<(String, PathBuf, NodeType)> = self
             .mapper
             .storage
             .read_dir(&dir.path)?
             .into_iter()
             .filter_map(|entry| {
                 let name = entry.file_name().to_str()?.to_owned();
-                matches_encrypted_content_pattern(&name).then(|| (name, entry.path()))
+                matches_encrypted_content_pattern(&name)
+                    .then(|| (name, entry.path(), entry.node_type()))
             })
             .collect();
-        nodes.sort();
+        nodes.sort_by(|a, b| a.0.cmp(&b.0));
         let max_cleartext_file_name_length =
             super::capabilities::max_cleartext_file_name_length(self.mapper.shortening_threshold());
         let ctx = NodeContext {
@@ -92,7 +93,7 @@ impl DirectoryLister<'_> {
         };
         let mut out: Vec<DirEntry> = nodes
             .into_iter()
-            .filter_map(|(name, path)| ctx.process(name, path))
+            .filter_map(|(name, path, node_type)| ctx.process(name, path, node_type))
             .collect();
         out.sort_by(|a, b| a.cleartext_name.cmp(&b.cleartext_name));
         Ok(out)
@@ -117,7 +118,7 @@ impl NodeContext<'_> {
     }
 
     /// `NodeProcessor.process`
-    fn process(&self, name: String, path: PathBuf) -> Option<DirEntry> {
+    fn process(&self, name: String, path: PathBuf, node_type: NodeType) -> Option<DirEntry> {
         let node = if name.ends_with(CRYPTOMATOR_FILE_SUFFIX) {
             self.process_c9r(&name, path)
         } else if name.ends_with(DEFLATED_FILE_SUFFIX) {
@@ -125,7 +126,8 @@ impl NodeContext<'_> {
         } else {
             None // `.c9u`: in-use markers are skipped (Hub-only; never created by us)
         };
-        node.filter(|n| self.is_not_broken_directory(n))
+        // a file is no directory node, which saves asking the storage about it
+        node.filter(|n| node_type.is_file() || self.is_not_broken_directory(n))
     }
 
     /// `C9rProcessor`: decrypt (with narrowing) then resolve conflicts.

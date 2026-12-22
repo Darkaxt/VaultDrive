@@ -17,10 +17,15 @@ pub struct DeflatedFileName {
 }
 
 impl DeflatedFileName {
-    /// Creates the `.c9s` directory (if needed) and (re)writes `name.c9s`.
+    /// Creates the `.c9s` directory and `name.c9s` where they are missing or wrong. Unlike cryptofs,
+    /// which truncates and rewrites the file each time, a correct one is left alone and a wrong one is
+    /// replaced in one step: without its name the node vanishes from every listing.
     pub fn persist(&self, storage: &Storage) -> io::Result<()> {
         storage.create_dir_all(&self.c9s_path)?;
-        storage.write(
+        if inflate(storage, &self.c9s_path).is_ok_and(|name| name == self.long_name) {
+            return Ok(());
+        }
+        storage.write_atomic(
             self.c9s_path.join(INFLATED_FILE_NAME),
             self.long_name.as_bytes(),
         )
@@ -75,9 +80,11 @@ mod tests {
     use crate::constants::{
         CRYPTOMATOR_FILE_SUFFIX, DATA_DIR_NAME, INFLATED_FILE_NAME, ROOT_DIR_ID,
     };
+    use crate::storage::testing::{virtual_root, TestStorage, NO_LIMIT};
     use crate::{CipherCombo, Cryptor, Masterkey};
     use data_encoding::HEXLOWER;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
 
     fn fixture(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -127,6 +134,32 @@ mod tests {
     }
 
     #[test]
+    fn a_name_file_is_only_written_when_it_is_wrong_and_never_left_half_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = TestStorage::new(dir.path());
+        let faults = backend.faults.clone();
+        let storage = Storage::new(backend);
+        let deflated = deflate(&virtual_root().join(format!("{}.c9r", "A".repeat(300))));
+        deflated.persist(&storage).unwrap();
+        faults.writable_bytes.store(0, Ordering::SeqCst);
+        deflated.persist(&storage).unwrap(); // nothing to write
+
+        let node = dir.path().join(deflated.c9s_path.file_name().unwrap());
+        let name_file = node.join(INFLATED_FILE_NAME);
+        std::fs::write(&name_file, "old name").unwrap();
+        faults.writable_bytes.store(10, Ordering::SeqCst);
+        deflated.persist(&storage).unwrap_err();
+        assert_eq!(std::fs::read(&name_file).unwrap(), b"old name");
+        assert_eq!(std::fs::read_dir(&node).unwrap().count(), 1, "no leftovers");
+        faults.writable_bytes.store(NO_LIMIT, Ordering::SeqCst);
+        deflated.persist(&storage).unwrap();
+        assert_eq!(
+            inflate(&storage, &deflated.c9s_path).unwrap(),
+            deflated.long_name
+        );
+    }
+
+    #[test]
     fn persist_and_inflate_round_trip_and_size_cap() {
         let dir = tempfile::tempdir().unwrap();
         let deflated = deflate(&dir.path().join(format!("{}.c9r", "A".repeat(300))));
@@ -135,8 +168,6 @@ mod tests {
             inflate(&Storage::local(), &deflated.c9s_path).unwrap(),
             deflated.long_name
         );
-        // persisting twice truncates (Java: TRUNCATE_EXISTING)
-        deflated.persist(&Storage::local()).unwrap();
         std::fs::write(
             deflated.c9s_path.join(INFLATED_FILE_NAME),
             vec![b'x'; 10 * 1024 + 1],
