@@ -1,0 +1,45 @@
+[package]
+name = "vaultdrive-core"
+description = "Cryptomator vault format 8 over an exchangeable ciphertext storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# Exposes `DetRng`, a deterministic and therefore insecure RNG, for known-answer tests
+# and fixture generation outside this crate. Never enable it in a production build.
+det-rng = []
+
+[dependencies]
+aes-siv = "0.8"
+aes-gcm = "0.11"
+aes = "0.9"
+ctr = "0.10"
+hmac = "0.13"
+sha1 = "0.11"
+sha2 = "0.11"
+scrypt = "0.12"
+aes-kw = "0.3"
+data-encoding = "2.11"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1.9", features = ["derive"] }
+getrandom = "0.4"
+crc32fast = "1.5"
+thiserror = "2"
+regex = "1"
+unicode-normalization = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+# Safe wrappers for the two Win32 calls std has no stable equivalent for: the file index
+# (GetFileInformationByHandle) and a move that refuses to replace (MoveFileExW).
+winapi-util = "0.1"
+atomicwrites = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+proptest = "1"

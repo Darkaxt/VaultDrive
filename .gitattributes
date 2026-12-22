@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+# Vault files are compared byte for byte.
+tests/fixtures/** -text

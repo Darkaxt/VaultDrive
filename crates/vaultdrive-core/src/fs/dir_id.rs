@@ -1,0 +1,340 @@
+//! `DirectoryIdLoader`/`DirectoryIdProvider` (dir.c9r → directory id, cached) and `DirectoryIdBackup`
+//! (`dirid.c9r`: the directory id encrypted like file content, inside its own content directory).
+use super::ciphertext_path::CiphertextDirectory;
+use super::events::{EventSink, FilesystemEvent};
+use super::expiring::ExpiringMap;
+use crate::constants::{DIR_ID_BACKUP_FILE_NAME, MAX_DIR_ID_LENGTH};
+use crate::crypto::rng::Rng;
+use crate::crypto::stream::{decrypt_all, encrypt_all};
+use crate::error::{CoreError, Result};
+use crate::storage::Storage;
+use crate::Cryptor;
+use data_encoding::BASE32;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// `DirectoryIdLoader.MAX_DIR_ID_LENGTH` (the loader tolerates more than the 36 chars of a UUID).
+pub const MAX_DIR_FILE_LENGTH: u64 = 1000;
+
+/// Caches every directory id it has read. cryptofs caches these forever; a mount runs for days, so
+/// an entry here expires after [`DIR_CACHE_TTL`](super::DIR_CACHE_TTL) like the mapper's -- and
+/// because the mapper's own cache (`path_mapper.rs`) re-caches a mapping from a still-fresh id
+/// after `invalidate_path_mapping`, a mapping can carry a dir id read up to 2 * `DIR_CACHE_TTL`
+/// (40 s) earlier, not just `DIR_CACHE_TTL` (20 s).
+pub struct DirIdLoader {
+    storage: Storage,
+    events: EventSink,
+    cache: Mutex<ExpiringMap<PathBuf, String>>,
+}
+
+impl std::fmt::Debug for DirIdLoader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirIdLoader")
+            .field("cached", &super::lock(&self.cache).len())
+            .finish()
+    }
+}
+
+impl DirIdLoader {
+    pub fn new(storage: Storage, events: EventSink) -> Self {
+        Self {
+            storage,
+            events,
+            cache: Mutex::new(ExpiringMap::new()),
+        }
+    }
+
+    /// Ages every cached id by `d`.
+    #[cfg(test)]
+    pub(crate) fn advance(&self, d: std::time::Duration) {
+        super::lock(&self.cache).advance(d);
+    }
+
+    /// Reads `dir.c9r`. A missing file yields a fresh random UUID (which is cached, so a later
+    /// `create_dir` writes exactly that id); empty or oversized files are broken.
+    ///
+    /// The cache lock is held across the read, so a miss loads exactly once: two threads that race
+    /// on a *missing* `dir.c9r` would otherwise invent two different random UUIDs and one of them
+    /// would create the directory under an id nobody else can find. A `BrokenDirFile` event is
+    /// therefore emitted with the cache locked -- an event sink must not call back into the file
+    /// system (the daemon's only appends to a queue).
+    pub fn load(&self, dir_file: &Path) -> io::Result<String> {
+        let mut cache = super::lock(&self.cache);
+        if let Some(id) = cache.get(dir_file) {
+            return Ok(id.clone());
+        }
+        let id = self.load_uncached(dir_file)?;
+        let now = cache.now();
+        cache.insert(dir_file.to_path_buf(), id.clone(), now);
+        Ok(id)
+    }
+
+    fn load_uncached(&self, dir_file: &Path) -> io::Result<String> {
+        let size = match self.storage.metadata(dir_file) {
+            Ok(meta) => meta.len,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(uuid::Uuid::new_v4().to_string())
+            }
+            Err(e) => return Err(e),
+        };
+        if size == 0 {
+            (self.events)(FilesystemEvent::BrokenDirFile {
+                ciphertext_path: dir_file.to_path_buf(),
+            });
+            return Err(super::invalid_data(format!(
+                "Invalid, empty directory file: {}",
+                dir_file.display()
+            )));
+        }
+        if size > MAX_DIR_FILE_LENGTH {
+            (self.events)(FilesystemEvent::BrokenDirFile {
+                ciphertext_path: dir_file.to_path_buf(),
+            });
+            return Err(super::invalid_data(format!(
+                "Unexpectedly large directory file: {}",
+                dir_file.display()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&self.storage.read(dir_file)?).into_owned())
+    }
+
+    pub fn delete(&self, dir_file: &Path) {
+        super::lock(&self.cache).remove(dir_file);
+    }
+
+    /// `DirectoryIdProvider.move`: transfers a cached id to the new dir file path (with its load
+    /// time, so a rename does not extend its life).
+    pub fn move_id(&self, src: &Path, dst: &Path) {
+        let mut cache = super::lock(&self.cache);
+        if let Some((loaded, id)) = cache.remove(src) {
+            cache.insert(dst.to_path_buf(), id, loaded);
+        }
+    }
+}
+
+/// `CiphertextPathValidations.isCiphertextContentDir`: `<2 chars>/<30 chars>` that decode as BASE32.
+pub fn is_ciphertext_content_dir(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent().and_then(Path::file_name), path.file_name())
+    else {
+        return false;
+    };
+    let joined = format!("{}{}", parent.to_string_lossy(), name.to_string_lossy());
+    joined.len() == 32 && BASE32.decode(joined.as_bytes()).is_ok()
+}
+
+/// `DirectoryIdBackup.write`: `dirid.c9r` (CREATE_NEW) with the id as encrypted file content.
+pub fn write_dir_id_backup(
+    storage: &Storage,
+    cryptor: &Cryptor,
+    dir: &CiphertextDirectory,
+    rng: &mut dyn Rng,
+) -> io::Result<()> {
+    let ciphertext = encrypt_all(cryptor, rng, dir.dir_id.as_bytes())?;
+    storage.write_new(dir.path.join(DIR_ID_BACKUP_FILE_NAME), &ciphertext)
+}
+
+/// `DirectoryIdBackup.read`: decrypts `dirid.c9r` of a content directory (at most 36 chars).
+pub fn read_dir_id_backup(
+    storage: &Storage,
+    cryptor: &Cryptor,
+    content_dir: &Path,
+) -> Result<String> {
+    if !is_ciphertext_content_dir(content_dir) {
+        return Err(CoreError::InvalidArgument(format!(
+            "Directory {} is not a ciphertext content dir",
+            content_dir.display()
+        )));
+    }
+    let bytes = storage.read(content_dir.join(DIR_ID_BACKUP_FILE_NAME))?;
+    let cleartext = decrypt_all(cryptor, &bytes).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            CoreError::AuthenticationFailed(e.to_string())
+        }
+        _ => CoreError::Io(e),
+    })?;
+    if cleartext.len() > MAX_DIR_ID_LENGTH {
+        return Err(CoreError::InvalidArgument(format!(
+            "Read directory id exceeds the maximum length of {MAX_DIR_ID_LENGTH} characters"
+        )));
+    }
+    String::from_utf8(cleartext)
+        .map_err(|_| CoreError::AuthenticationFailed("directory id is not UTF-8".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::{DATA_DIR_NAME, ROOT_DIR_ID};
+    use crate::crypto::rng::DetRng;
+    use crate::fs::events::EventCollector;
+    use crate::fs::testutil::new_vault;
+    use crate::fs::FilesystemEvent;
+
+    #[test]
+    fn load_reads_cached_deletes_and_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = EventCollector::new();
+        let loader = DirIdLoader::new(Storage::local(), events.sink());
+        let dir_file = dir.path().join("dir.c9r");
+        std::fs::write(&dir_file, "2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f").unwrap();
+        assert_eq!(
+            loader.load(&dir_file).unwrap(),
+            "2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f"
+        );
+        // cached: a changed file is not re-read until delete()
+        std::fs::write(&dir_file, "changed").unwrap();
+        assert_eq!(
+            loader.load(&dir_file).unwrap(),
+            "2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f"
+        );
+        let moved = dir.path().join("moved.c9r");
+        loader.move_id(&dir_file, &moved);
+        assert_eq!(
+            loader.load(&moved).unwrap(),
+            "2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f"
+        );
+        loader.delete(&dir_file);
+        assert_eq!(loader.load(&dir_file).unwrap(), "changed");
+        assert!(events.take().is_empty());
+    }
+
+    #[test]
+    fn cached_ids_expire_after_the_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = DirIdLoader::new(Storage::local(), crate::fs::discard_events());
+        let dir_file = dir.path().join("dir.c9r");
+        std::fs::write(&dir_file, "id-one").unwrap();
+        assert_eq!(loader.load(&dir_file).unwrap(), "id-one");
+        std::fs::write(&dir_file, "id-two").unwrap();
+        loader.advance(crate::fs::DIR_CACHE_TTL / 2);
+        assert_eq!(loader.load(&dir_file).unwrap(), "id-one", "still fresh");
+        loader.advance(crate::fs::DIR_CACHE_TTL);
+        assert_eq!(
+            loader.load(&dir_file).unwrap(),
+            "id-two",
+            "expired, re-read"
+        );
+        // the expired entries of other files leave the map on the next miss
+        loader.advance(crate::fs::DIR_CACHE_TTL);
+        let other = dir.path().join("other.c9r");
+        std::fs::write(&other, "id-other").unwrap();
+        loader.load(&other).unwrap();
+        assert_eq!(crate::fs::lock(&loader.cache).len(), 1);
+    }
+
+    #[test]
+    fn missing_dir_file_yields_a_random_uuid_that_is_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = DirIdLoader::new(Storage::local(), crate::fs::discard_events());
+        let missing = dir.path().join("dir.c9r");
+        let id = loader.load(&missing).unwrap();
+        assert_eq!(id.len(), 36);
+        assert!(uuid::Uuid::parse_str(&id).is_ok());
+        assert_eq!(loader.load(&missing).unwrap(), id);
+    }
+
+    /// The cache lock is held across `load_uncached` (see the doc comment on `load`), so N threads
+    /// racing on the same missing `dir.c9r` must all observe one random UUID, never invent their
+    /// own -- otherwise one of them creates the directory under an id nobody else can find.
+    #[test]
+    fn concurrent_loads_of_a_missing_dir_file_agree_on_one_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = std::sync::Arc::new(DirIdLoader::new(
+            Storage::local(),
+            crate::fs::discard_events(),
+        ));
+        let missing = dir.path().join("dir.c9r");
+        const THREADS: usize = 16;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (loader, missing, barrier) = (loader.clone(), missing.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    loader.load(&missing).unwrap()
+                })
+            })
+            .collect();
+        let ids: Vec<String> = workers
+            .into_iter()
+            .map(|w| w.join().expect("worker panicked"))
+            .collect();
+        let first = &ids[0];
+        assert!(uuid::Uuid::parse_str(first).is_ok());
+        assert!(
+            ids.iter().all(|id| id == first),
+            "every thread must observe the same UUID: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn empty_and_oversized_dir_files_are_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = EventCollector::new();
+        let loader = DirIdLoader::new(Storage::local(), events.sink());
+        let empty = dir.path().join("empty.c9r");
+        std::fs::write(&empty, b"").unwrap();
+        let huge = dir.path().join("huge.c9r");
+        std::fs::write(&huge, vec![b'a'; 1001]).unwrap();
+        assert_eq!(
+            loader.load(&empty).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            loader.load(&huge).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(events.kinds(), vec!["BROKEN_DIR_FILE", "BROKEN_DIR_FILE"]);
+        assert!(
+            matches!(&events.take()[0], FilesystemEvent::BrokenDirFile { ciphertext_path } if ciphertext_path == &empty)
+        );
+    }
+
+    #[test]
+    fn dir_id_backup_round_trip_and_validation() {
+        let (vault, cryptor, _) = new_vault(220);
+        let hash = cryptor.file_name_cryptor().hash_directory_id(ROOT_DIR_ID);
+        let root = vault
+            .path()
+            .join(DATA_DIR_NAME)
+            .join(&hash[..2])
+            .join(&hash[2..]);
+        assert!(is_ciphertext_content_dir(&root));
+        assert!(!is_ciphertext_content_dir(vault.path()));
+        // initialize() already wrote the root backup
+        assert_eq!(
+            read_dir_id_backup(&Storage::local(), &cryptor, &root).unwrap(),
+            ROOT_DIR_ID
+        );
+        let child = CiphertextDirectory {
+            dir_id: "2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f".into(),
+            path: vault
+                .path()
+                .join(DATA_DIR_NAME)
+                .join("AA")
+                .join("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+        };
+        std::fs::create_dir_all(&child.path).unwrap();
+        write_dir_id_backup(&Storage::local(), &cryptor, &child, &mut DetRng::default()).unwrap();
+        assert_eq!(
+            read_dir_id_backup(&Storage::local(), &cryptor, &child.path).unwrap(),
+            child.dir_id
+        );
+        // CREATE_NEW: a second write fails
+        assert!(
+            write_dir_id_backup(&Storage::local(), &cryptor, &child, &mut DetRng::default())
+                .is_err()
+        );
+        // tampered backup is an authentication failure, not an io error
+        let backup = child.path.join(DIR_ID_BACKUP_FILE_NAME);
+        let mut bytes = std::fs::read(&backup).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&backup, bytes).unwrap();
+        assert!(matches!(
+            read_dir_id_backup(&Storage::local(), &cryptor, &child.path),
+            Err(crate::CoreError::AuthenticationFailed(_))
+        ));
+    }
+}

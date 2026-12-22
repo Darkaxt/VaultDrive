@@ -8,7 +8,7 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 | Stage | Issue | Status |
 |---|---|---|
 | 0 Measure Drive for Desktop | #17 | COMPLETE |
-| 1 vaultdrive-core | #18 | planned |
+| 1 vaultdrive-core | #18 | ACTIVE |
 | 2 vaultdrive-migrate | #19 | planned |
 | 3 Read-only mount | #20 | planned |
 | 4 Read/write + write safety | #21 | planned |
@@ -42,3 +42,22 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 - Tracked deferral: S3 (survive storage vanishing) → Stage 3/4 host; S4 (trimmer skips while a vault is unlocked; host locks on workstation lock) → Stage 6, verified by a trimmer run with a vault unlocked; S7 (migration pauses on cache-disk reserve / pending uploads) → Stage 2.
 - Stage 0 acceptance met: results recorded, threshold (220), paths and placeholder/unlock guard rules fixed in the spec. COMPLETE.
 - Stage-closure assessment: no code produced; no design debt to schedule.
+
+### Stage 1 (#18)
+- Measured (2026-12-22, `docs/stage1/probe-file-ids.ps1`): on the streaming drive a file's Windows ID is stable across queries, writes, close, rename and upload, and changes when the file is replaced, which is possible while it is open. So replacement can be detected by ID. Deleting an open file there leaves its name visible until the handle closes: note for Stage 4 (recreating a name right after a delete).
+- Measured (`docs/stage1/probe-open-handles.ps1`): on the streaming drive a file deleted while open keeps its name, and opening the path is denied (error 5) until the last handle closes; on NTFS the name is gone at once. Handles to replaced or deleted files keep reading there. Ruling: a denied attribute query on the path of an open file counts as "not there", so unsaved changes are reported as a conflict.
+- Ruling: base is the whole `cryptomator-core` crate without its `migration` module - v1 is format 8 only - if wrong, the module can be added back.
+- Ruling: `health` and `recovery` stay - the write gate and the owner's recovery key need them - cost: more code to maintain.
+- Ruling: replacement is detected by file ID in addition to cryptofs' header and edge checks, only on changes and when a path is asked for again; reads of an old handle keep reading the old file - they never mix old and new - if a drive reports no stable IDs, only the cryptofs checks remain.
+- Ruling: changes to a file somebody else replaced or changed are refused with `WriteConflict` and an event; the other writer's data stays - if wrong, the user has to save again under another name.
+- Ruling: open files never write access times, and a read-only open writes no times - avoids uploads caused by reading.
+- Ruling: conflict resolver differs from Java in four points (UPSTREAM.md): read-only vaults, duplicates listed once, UTF-8 length limit, no-replace rename - each avoids a lost or doubled entry.
+- Ruling: a rename or copy of a file never replaces a directory; replacing a file is one atomic rename - otherwise a node could hold both a directory and a file.
+- Ruling: the cost of the guard per write (one path ID query, header and edge reads) is accepted for now - measured in Stage 4 (tracked deferral: responsiveness numbers with the mount).
+- Finding: cryptolib's `EncryptingWritableByteChannel` (used by Cryptomator Android) ends files whose size is a multiple of 32 KiB with an empty chunk; cryptofs calls that size invalid and shows the file as empty. Ruling: VaultDrive accepts the empty chunk and shows the real size - otherwise about one in 32,768 phone uploads would look empty - no cost found. The Android-made vault must contain a 32 KiB file.
+- Tracked deferral: "new files appear under their real name only on first close" and the list of files open for writing → Stage 4 (write safety, #21), verified by its kill tests.
+- Tracked deferral: case-insensitive lookup and display aliases → Stage 3 (#20), verified by its listing tests.
+- Evidence (2026-12-23): `cargo test --workspace` 394 passed (all format 8 fixtures, 18 conflict resolver cases of the Java tests, write guard, storage); clippy clean with `-D warnings`; the 363 unit tests also pass with their files on the streaming drive.
+- Evidence, write direction: `Gen accept` with cryptofs 2.13.0 opened the three vaults written by `tests/interop.rs` (defaults, SIV_CTRMAC, threshold 36), every file equal, health checks all GOOD: ACCEPTED. Negative control: an altered hash and a missing `dirid.c9r` are both reported: REJECTED.
+- Stage-closure assessment: one owner for ciphertext access (`storage`), one size rule (`cleartext_size_of`), no obsolete path left; no consolidation stage needed.
+- Open (blocker for closing Stage 1): one vault made by Cryptomator Android read by `reads_a_foreign_vault`, including a file of exactly 32 KiB. Resolution: the owner's choice between his phone and an emulator with the official APK.

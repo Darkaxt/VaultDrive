@@ -1,0 +1,167 @@
+//! A storage for tests that lives under a made-up root and can fail on demand. Code that went
+//! around [`Storage`](super::Storage) would look for the made-up paths on the real disk and fail.
+use super::{
+    DirEntry, FileId, FileTimes, LocalStorage, Metadata, OpenFlags, StorageBackend, StorageFile,
+};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+pub const NO_LIMIT: usize = usize::MAX;
+
+#[derive(Debug)]
+pub struct Faults {
+    /// How many more bytes file writes accept before they fail.
+    pub writable_bytes: AtomicUsize,
+    pub fail_renames: AtomicBool,
+    pub hide_file_ids: AtomicBool,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self {
+            writable_bytes: AtomicUsize::new(NO_LIMIT),
+            fail_renames: AtomicBool::new(false),
+            hide_file_ids: AtomicBool::new(false),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct TestStorage {
+    real: PathBuf,
+    pub faults: Arc<Faults>,
+}
+
+/// Where a [`TestStorage`] pretends to be. Absolute, because the core makes its paths absolute.
+pub fn virtual_root() -> PathBuf {
+    std::path::absolute("vaultdrive-virtual-root").unwrap()
+}
+
+impl TestStorage {
+    pub fn new(real: &Path) -> Self {
+        Self {
+            real: real.to_path_buf(),
+            faults: Arc::default(),
+        }
+    }
+
+    fn map(&self, path: &Path) -> io::Result<PathBuf> {
+        let rest = path
+            .strip_prefix(virtual_root())
+            .map_err(|_| io::Error::other(format!("{} is outside the storage", path.display())))?;
+        Ok(self.real.join(rest))
+    }
+
+    fn check_rename(&self) -> io::Result<()> {
+        if self.faults.fail_renames.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected rename failure"));
+        }
+        Ok(())
+    }
+}
+
+struct TestFile {
+    inner: Box<dyn StorageFile>,
+    faults: Arc<Faults>,
+}
+
+impl StorageFile for TestFile {
+    fn read_at(&self, buf: &mut [u8], position: u64) -> io::Result<usize> {
+        self.inner.read_at(buf, position)
+    }
+    fn write_at(&self, buf: &[u8], position: u64) -> io::Result<usize> {
+        let left = self.faults.writable_bytes.load(Ordering::SeqCst);
+        if left == NO_LIMIT {
+            return self.inner.write_at(buf, position);
+        }
+        if left == 0 {
+            return Err(io::Error::other("injected write failure"));
+        }
+        let n = self.inner.write_at(&buf[..buf.len().min(left)], position)?;
+        self.faults.writable_bytes.store(left - n, Ordering::SeqCst);
+        Ok(n)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn sync_all(&self) -> io::Result<()> {
+        self.inner.sync_all()
+    }
+    fn sync_data(&self) -> io::Result<()> {
+        self.inner.sync_data()
+    }
+    fn metadata(&self) -> io::Result<Metadata> {
+        self.inner.metadata()
+    }
+    fn set_times(&self, times: FileTimes) -> io::Result<()> {
+        self.inner.set_times(times)
+    }
+    fn file_id(&self) -> io::Result<Option<FileId>> {
+        if self.faults.hide_file_ids.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.inner.file_id()
+    }
+}
+
+impl StorageBackend for TestStorage {
+    fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+        LocalStorage.metadata(&self.map(path)?)
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<Metadata> {
+        LocalStorage.symlink_metadata(&self.map(path)?)
+    }
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        Ok(LocalStorage
+            .read_dir(&self.map(path)?)?
+            .into_iter()
+            .map(|e| DirEntry::new(path.join(e.file_name()), e.node_type()))
+            .collect())
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        LocalStorage.create_dir(&self.map(path)?)
+    }
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        LocalStorage.create_dir_all(&self.map(path)?)
+    }
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        LocalStorage.remove_dir(&self.map(path)?)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        LocalStorage.remove_file(&self.map(path)?)
+    }
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        LocalStorage.remove_dir_all(&self.map(path)?)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.check_rename()?;
+        LocalStorage.rename(&self.map(from)?, &self.map(to)?)
+    }
+    fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.check_rename()?;
+        LocalStorage.rename_noreplace(&self.map(from)?, &self.map(to)?)
+    }
+    fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
+        LocalStorage.copy(&self.map(from)?, &self.map(to)?)
+    }
+    fn open(&self, path: &Path, flags: OpenFlags) -> io::Result<Box<dyn StorageFile>> {
+        Ok(Box::new(TestFile {
+            inner: LocalStorage.open(&self.map(path)?, flags)?,
+            faults: self.faults.clone(),
+        }))
+    }
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        LocalStorage.sync_dir(&self.map(path)?)
+    }
+    fn set_times(&self, path: &Path, times: FileTimes) -> io::Result<()> {
+        LocalStorage.set_times(&self.map(path)?, times)
+    }
+    fn file_id(&self, path: &Path) -> io::Result<Option<FileId>> {
+        if self.faults.hide_file_ids.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        LocalStorage.file_id(&self.map(path)?)
+    }
+}

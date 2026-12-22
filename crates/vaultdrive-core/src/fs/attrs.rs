@@ -1,0 +1,150 @@
+//! `attr/CryptoBasicFileAttributes`: ciphertext metadata with the cleartext size; an open file
+//! overrides size and mtime.
+use super::ciphertext_path::CiphertextFileType;
+use super::open_file::OpenCryptoFile;
+use crate::storage::Storage;
+use crate::Cryptor;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileAttributes {
+    pub file_type: CiphertextFileType,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    /// The vault is read-only, or the ciphertext node is.
+    pub read_only: bool,
+}
+
+impl FileAttributes {
+    pub fn is_dir(&self) -> bool {
+        self.file_type == CiphertextFileType::Directory
+    }
+    pub fn is_file(&self) -> bool {
+        self.file_type == CiphertextFileType::File
+    }
+    pub fn is_symlink(&self) -> bool {
+        self.file_type == CiphertextFileType::Symlink
+    }
+}
+
+/// The cleartext size of a ciphertext file, or `None` if no file can have that size. An empty file
+/// is one whose header is still to be written.
+///
+/// Beyond cryptofs, a trailing *empty* chunk is accepted. cryptolib's `EncryptingWritableByteChannel`,
+/// which Cryptomator for Android uploads with, ends every file whose size is a multiple of the chunk
+/// size with one, and cryptofs shows such files as empty.
+pub(crate) fn cleartext_size_of(cryptor: &Cryptor, ciphertext_size: u64) -> Option<u64> {
+    if ciphertext_size == 0 {
+        return Some(0);
+    }
+    let content = cryptor.file_content_cryptor();
+    let chunk = content.ciphertext_chunk_size() as u64;
+    let empty_chunk = chunk - content.cleartext_chunk_size() as u64;
+    let payload = ciphertext_size.checked_sub(cryptor.file_header_cryptor().header_size() as u64)?;
+    let payload = match payload % chunk {
+        rest if rest == empty_chunk => payload - rest,
+        _ => payload,
+    };
+    content.cleartext_size(payload).ok()
+}
+
+pub(crate) fn attributes_of(
+    storage: &Storage,
+    ciphertext_path: &Path,
+    file_type: CiphertextFileType,
+    cryptor: &Cryptor,
+    open_file: Option<Arc<Mutex<OpenCryptoFile>>>,
+    read_only: bool,
+) -> io::Result<FileAttributes> {
+    let meta = storage.metadata(ciphertext_path)?;
+    let open = open_file.map(|f| {
+        let f = super::lock(&f);
+        (f.size(), f.reported_modified(meta.modified))
+    });
+    let size = match file_type {
+        CiphertextFileType::Directory => meta.len,
+        CiphertextFileType::File | CiphertextFileType::Symlink => match open {
+            Some((size, _)) => size,
+            // `calculatePlaintextFileSize`: undefined sizes count as 0
+            None => cleartext_size_of(cryptor, meta.len).unwrap_or(0),
+        },
+    };
+    Ok(FileAttributes {
+        file_type,
+        size,
+        modified: open.map_or(meta.modified, |(_, modified)| modified),
+        accessed: meta.accessed,
+        created: meta.created,
+        read_only: read_only || meta.read_only,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::rng::DetRng;
+    use crate::crypto::stream::encrypt_all;
+    use crate::fs::testutil;
+
+    #[test]
+    fn file_size_is_the_cleartext_size_and_a_read_only_vault_marks_files() {
+        let (dir, cryptor, _) = testutil::new_vault(220);
+        let path = dir.path().join("f");
+        std::fs::write(
+            &path,
+            encrypt_all(&cryptor, &mut DetRng::default(), &[1u8; 40_000]).unwrap(),
+        )
+        .unwrap();
+        let attrs = attributes_of(
+            &Storage::local(),
+            &path,
+            CiphertextFileType::File,
+            &cryptor,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(attrs.size, 40_000);
+        assert!(attrs.is_file());
+        assert!(!attrs.read_only);
+        let ro = attributes_of(
+            &Storage::local(),
+            &path,
+            CiphertextFileType::File,
+            &cryptor,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(ro.read_only);
+        std::fs::write(&path, b"garbage").unwrap();
+        assert_eq!(
+            attributes_of(
+                &Storage::local(),
+                &path,
+                CiphertextFileType::File,
+                &cryptor,
+                None,
+                false
+            )
+            .unwrap()
+            .size,
+            0
+        );
+        let d = attributes_of(
+            &Storage::local(),
+            dir.path(),
+            CiphertextFileType::Directory,
+            &cryptor,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(d.is_dir());
+    }
+}
