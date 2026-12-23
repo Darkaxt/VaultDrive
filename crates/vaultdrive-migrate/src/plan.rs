@@ -1,13 +1,15 @@
 //! The dry run: lists the source and writes down what will happen to every entry.
-use crate::decisions::{Decisions, HEADER};
+use crate::decisions::{quoted, Decision, Decisions, Resolved, HEADER};
 use crate::error::{Context, Error, Result};
 use crate::git::Git;
 use crate::hash::hash_text;
 use crate::projects::{classify, Bucket, Project, Question};
+use crate::report::{self, REPORT_FILE};
 use crate::state::{check_apart, State};
 use crate::totals::{show, ShownSize};
-use crate::walk::{walk, Entry, Kind};
+use crate::walk::{fold, walk, Entry, Kind};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// What the old provider says it stores.
@@ -34,6 +36,10 @@ pub struct PlannedEntry {
 pub struct Header {
     pub source: PathBuf,
     pub expected: Expected,
+    /// Folders the old client leaves out of the source, as the owner listed them.
+    pub not_synced: Vec<String>,
+    /// Hash of the list of entries, so the two files cannot be from different scans.
+    pub entries_sha256: String,
     pub files: u64,
     pub bytes: u64,
     pub projects: Vec<Project>,
@@ -58,6 +64,8 @@ pub const DECISIONS_FILE: &str = "decisions.txt";
 pub struct ScanOptions {
     pub source: PathBuf,
     pub expected: Expected,
+    /// Folders the old client does not sync; empty confirms that there are none.
+    pub not_synced: Vec<String>,
     pub git: PathBuf,
     pub trust_owner: bool,
 }
@@ -69,60 +77,122 @@ pub fn scan(state: &State, options: &ScanOptions) -> Result<Plan> {
     let decisions = Decisions::parse(text.as_deref().unwrap_or_default())?;
     let entries = walk(&source).context("cannot read the source")?;
     let mut git = Git::new(&options.git, options.trust_owner);
-    let classified = classify(&source, &entries, &decisions, &mut git);
-    let files = || entries.iter().filter(|e| e.kind == Kind::File);
-    let header = Header {
-        files: files().count() as u64,
-        bytes: files().map(|e| e.size).sum(),
-        source,
-        expected: options.expected.clone(),
-        projects: classified.projects,
-        questions: classified.questions,
-        blockers: Vec::new(),
-        notes: classified.notes,
-    };
+    let decisions = decisions.resolve(entries.iter().map(|e| e.path.as_str()))?;
+    let mut classified = classify(&source, &entries, &decisions, &mut git);
+    let not_synced: Vec<String> = options
+        .not_synced
+        .iter()
+        .map(|p| p.replace('/', r"\").trim_matches('\\').to_owned())
+        .collect();
+    let (questions, notes) = not_in_source(&not_synced, &entries, &decisions);
+    classified.questions.extend(questions);
+    classified.notes.extend(notes);
     let entries: Vec<PlannedEntry> = entries
         .into_iter()
         .zip(classified.buckets)
         .map(|(entry, bucket)| PlannedEntry { entry, bucket })
         .collect();
-    let blockers = blockers(&header, &entries);
-    let header = Header { blockers, ..header };
-
-    let mut open = text.unwrap_or_else(|| HEADER.to_owned());
-    for question in &header.questions {
-        if decisions.get(&question.path).is_none() {
-            if !open.ends_with('\n') {
-                open.push('\n');
-            }
-            open += &format!("# {}\n? {}\n", question.reason, question.path);
-        }
-    }
-    state.write(DECISIONS_FILE, &open)?;
-
-    let header_text = serde_json::to_string_pretty(&header).context("cannot write the plan")?;
     let mut entries_text = String::new();
     for entry in &entries {
         entries_text += &serde_json::to_string(entry).context("cannot write the plan")?;
         entries_text.push('\n');
     }
-    let plan = Plan {
-        id: plan_id(&header_text, &entries_text),
+    let files = || entries.iter().filter(|e| e.entry.kind == Kind::File);
+    let header = Header {
+        files: files().count() as u64,
+        bytes: files().map(|e| e.entry.size).sum(),
+        source,
+        expected: options.expected.clone(),
+        not_synced,
+        entries_sha256: hash_text(&entries_text),
+        projects: classified.projects,
+        questions: classified.questions,
+        blockers: Vec::new(),
+        notes: classified.notes,
+    };
+    let mut plan = Plan {
+        id: String::new(),
         header,
         entries,
     };
+    plan.header.blockers = blockers(&plan);
+    let header_text =
+        serde_json::to_string_pretty(&plan.header).context("cannot write the plan")?;
+    plan.id = plan_id(&header_text);
+
+    let mut open = text.unwrap_or_else(|| HEADER.to_owned());
+    let decided = Decisions::parse(&open)?;
+    for question in &plan.header.questions {
+        if !decided.mentions(&question.path) {
+            if !open.ends_with('\n') {
+                open.push('\n');
+            }
+            open += &format!("# {}\n? {}\n", question.reason, quoted(&question.path));
+        }
+    }
+    state.write(DECISIONS_FILE, &open)?;
+    // the report comes last: nobody can approve a plan whose lists are not all there
+    state.remove(REPORT_FILE)?;
     state.write(ENTRIES_FILE, &entries_text)?;
+    report::write_table(state, &plan)?;
     state.write(HEADER_FILE, &header_text)?;
-    crate::report::write(state, &plan)?;
+    state.write(REPORT_FILE, &report::text(&plan))?;
     Ok(plan)
 }
 
-fn plan_id(header: &str, entries: &str) -> String {
-    let both = format!("{} {}", hash_text(header), hash_text(entries));
-    hash_text(&both)[..12].to_owned()
+fn plan_id(header: &str) -> String {
+    hash_text(header)[..12].to_owned()
 }
 
-fn blockers(header: &Header, entries: &[PlannedEntry]) -> Vec<String> {
+/// What is known about things that are not in the source: folders the old client does not sync must
+/// be settled one by one, whatever the totals say.
+fn not_in_source(
+    not_synced: &[String],
+    entries: &[Entry],
+    decisions: &Resolved,
+) -> (Vec<Question>, Vec<String>) {
+    let (mut questions, mut notes) = (Vec::new(), Vec::new());
+    let listed: HashSet<String> = not_synced.iter().map(|p| fold(p)).collect();
+    let there: HashSet<String> = entries
+        .iter()
+        .map(|e| fold(&e.path))
+        .filter(|p| listed.contains(p))
+        .collect();
+    for path in not_synced.iter().filter(|p| !there.contains(&fold(p))) {
+        let same = |(other, _): &&(String, Decision)| fold(other) == fold(path);
+        match decisions.missing.iter().find(same) {
+            Some((_, decision)) if decision.leaves_out() => notes.push(format!(
+                "`{path}` is not synced by the old client and stays behind: decided by the owner."
+            )),
+            Some((_, Decision::Open)) => {} // below
+            _ => questions.push(Question {
+                path: path.clone(),
+                reason: "the old client does not sync it: sync it and scan again, or decide \
+                         `exclude`"
+                    .into(),
+            }),
+        }
+    }
+    for (path, decision) in &decisions.missing {
+        if *decision == Decision::Open {
+            questions.push(Question {
+                path: path.clone(),
+                reason:
+                    "is not in the source: sync it and scan again, decide `exclude`, or delete \
+                         the line if it is gone for good"
+                        .into(),
+            });
+        } else if !listed.contains(&fold(path)) {
+            notes.push(format!(
+                "There is a decision about `{path}`, which does not exist in the source."
+            ));
+        }
+    }
+    (questions, notes)
+}
+
+fn blockers(plan: &Plan) -> Vec<String> {
+    let header = &plan.header;
     let mut out = Vec::new();
     if let Expected::Totals { files, bytes } = &header.expected {
         if *files != header.files {
@@ -141,20 +211,27 @@ fn blockers(header: &Header, entries: &[PlannedEntry]) -> Vec<String> {
             ));
         }
     }
-    let online: Vec<&str> = entries
-        .iter()
-        .filter(|e| e.entry.online_only && !matches!(e.bucket, Bucket::Exclude { .. }))
-        .map(|e| e.entry.path.as_str())
-        .collect();
-    if let Some(first) = online.first() {
+    // also what is left out: nothing was decided about contents nobody could look at
+    let mut online = plan.entries.iter().filter(|e| e.entry.online_only);
+    if let Some(first) = online.next() {
         out.push(format!(
-            "{} entries are not on this computer, only online; the first is `{first}`.",
-            online.len()
+            "{} entries are not on this computer, only online; the first is `{}`.",
+            online.count() + 1,
+            first.entry.path
         ));
+    }
+    let mut names: HashMap<String, String> = HashMap::new();
+    for unit in plan.units() {
+        if let Some(other) = names.insert(fold(unit.target()), unit.target().to_owned()) {
+            out.push(format!(
+                "`{other}` and `{}` would be one and the same on the target; rename one of them.",
+                unit.target()
+            ));
+        }
     }
     if !header.questions.is_empty() {
         out.push(format!(
-            "{} folders need a decision in {DECISIONS_FILE}.",
+            "{} files or folders need a decision in {DECISIONS_FILE}.",
             header.questions.len()
         ));
     }
@@ -171,10 +248,14 @@ impl Plan {
             .map(serde_json::from_str)
             .collect::<serde_json::Result<_>>()
             .context("the plan is damaged; run `scan` again")?;
+        let header: Header =
+            serde_json::from_str(&header_text).context("the plan is damaged; run `scan` again")?;
+        if header.entries_sha256 != hash_text(&entries_text) {
+            return Err(Error::new("the last scan was cut off; run `scan` again"));
+        }
         Ok(Self {
-            id: plan_id(&header_text, &entries_text),
-            header: serde_json::from_str(&header_text)
-                .context("the plan is damaged; run `scan` again")?,
+            id: plan_id(&header_text),
+            header,
             entries,
         })
     }

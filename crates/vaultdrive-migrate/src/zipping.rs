@@ -1,8 +1,8 @@
 //! Reading source files with care, and zips: written as a stream, so nothing is ever staged
 //! elsewhere, and read back entry by entry.
-use crate::error::Error;
 use crate::hash::{hash_reader, HashingWriter};
-use crate::walk::{Entry, Kind};
+use crate::tree::Tree;
+use crate::walk::{is_online_only, Entry, Kind};
 use crate::win::{local_time, unix_seconds};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -21,8 +21,6 @@ pub enum CopyError {
         reason: String,
     },
     Target(io::Error),
-    /// Nothing can go on.
-    Stop(Error),
 }
 
 impl From<zip::result::ZipError> for CopyError {
@@ -34,18 +32,28 @@ impl From<zip::result::ZipError> for CopyError {
 /// Copies one source file to `out` and returns its hash. Fails if the file is not, or does not stay,
 /// as the plan describes it.
 pub fn read_source(
-    root: &Path,
+    root: &mut Tree,
     entry: &Entry,
     out: &mut impl Write,
     buf: &mut [u8],
-    progress: &mut dyn FnMut(u64) -> crate::error::Result<()>,
+    progress: &mut dyn FnMut(u64),
 ) -> Result<String, CopyError> {
     let problem = |reason: String| CopyError::Source {
         path: entry.path.clone(),
         reason,
     };
     let unreadable = |e: io::Error| problem(format!("cannot be read: {e}"));
-    let mut file = File::open(root.join(&entry.path)).map_err(unreadable)?;
+    let path = root.path(&entry.path).map_err(unreadable)?;
+    let now = std::fs::symlink_metadata(&path).map_err(unreadable)?;
+    if !now.is_file() {
+        return Err(problem("is not a file any more; scan again".into()));
+    }
+    if is_online_only(&now) {
+        return Err(problem(
+            "is not on this computer any more, only online".into(),
+        ));
+    }
+    let mut file = File::open(&path).map_err(unreadable)?;
     let unchanged = |file: &File| -> Result<(), CopyError> {
         let meta = file.metadata().map_err(unreadable)?;
         if (meta.len(), meta.last_write_time()) == (entry.size, entry.modified) {
@@ -64,7 +72,7 @@ pub fn read_source(
             Err(e) => return Err(unreadable(e)),
         };
         out.write_all(&buf[..n]).map_err(CopyError::Target)?;
-        progress(n as u64).map_err(CopyError::Stop)?;
+        progress(n as u64);
     }
     unchanged(&file)?;
     let (_, hash, len) = out.finish();
@@ -130,12 +138,12 @@ fn options(entry: &Entry) -> Result<FileOptions<'static, ExtendedFileOptions>, C
 
 /// Writes the zip of a project. `members` are its folder and everything in it that is not left out.
 pub fn write_zip<W: Write>(
-    root: &Path,
+    root: &mut Tree,
     project: &str,
     members: &[&Entry],
     out: W,
     buf: &mut [u8],
-    progress: &mut dyn FnMut(u64) -> crate::error::Result<()>,
+    progress: &mut dyn FnMut(u64),
 ) -> Result<(W, Vec<Member>), CopyError> {
     let above = project.len() - crate::walk::name_of(project).len();
     let mut zip = ZipWriter::new_stream(out);
@@ -160,17 +168,24 @@ pub fn write_zip<W: Write>(
     Ok((zip.finish()?.into_inner(), written))
 }
 
-/// Compares a zip with what was put into it and returns the problems. `wanted` limits the reading to
-/// some members; without it the zip must hold exactly the expected ones.
+pub struct ZipCheck {
+    pub problems: Vec<String>,
+    /// The members that could be read, with the hash of what was read.
+    pub read: Vec<(usize, String)>,
+}
+
+/// Compares a zip with what was put into it. `wanted` limits the reading to some members; without it
+/// all are read.
 pub fn check_zip(
     path: &Path,
     expected: &[Member],
     wanted: Option<&[usize]>,
     buf: &mut [u8],
     progress: &mut dyn FnMut(u64),
-) -> io::Result<Vec<String>> {
+) -> io::Result<ZipCheck> {
     let mut archive = ZipArchive::new(BufReader::new(File::open(path)?))?;
     let mut problems = Vec::new();
+    let mut read = Vec::new();
     if archive.len() != expected.len() {
         problems.push(format!(
             "has {} entries instead of {}",
@@ -189,7 +204,8 @@ pub fn check_zip(
             &all
         }
     };
-    for member in wanted.iter().map(|i| &expected[*i]) {
+    for index in wanted {
+        let member = &expected[*index];
         let Some(position) = positions.get(&member.name) else {
             problems.push(format!("{} is missing", member.name));
             continue;
@@ -212,10 +228,14 @@ pub fn check_zip(
             continue;
         }
         match hash_reader(&mut file, buf, &mut *progress) {
-            Ok((hash, len)) if (&hash, len) == (&member.sha256, member.size) => {}
-            Ok(_) => problems.push(format!("{} has other contents", member.name)),
+            Ok((hash, len)) => {
+                if (&hash, len) != (&member.sha256, member.size) {
+                    problems.push(format!("{} has other contents", member.name));
+                }
+                read.push((*index, hash));
+            }
             Err(e) => problems.push(format!("{}: {e}", member.name)),
         }
     }
-    Ok(problems)
+    Ok(ZipCheck { problems, read })
 }

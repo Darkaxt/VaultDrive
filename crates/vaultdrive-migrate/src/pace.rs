@@ -1,6 +1,7 @@
 //! Keeps the copy from running ahead of the upload: Drive for Desktop holds everything on its cache
 //! disk until it is sent.
 use crate::error::{Error, Result};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,8 @@ pub enum Pacer {
     On {
         limits: Limits,
         gauge: Box<dyn Gauge>,
-        since_check: u64,
+        /// So many bytes may be written before the next look.
+        granted: u64,
     },
 }
 
@@ -36,7 +38,7 @@ impl Pacer {
         Self::On {
             limits,
             gauge,
-            since_check: 0,
+            granted: 0,
         }
     }
 
@@ -45,12 +47,11 @@ impl Pacer {
         let Self::On {
             limits,
             gauge,
-            since_check,
+            granted,
         } = self
         else {
             return Ok(());
         };
-        *since_check = 0;
         let mut waiting = false;
         let mut told = String::new();
         loop {
@@ -70,7 +71,10 @@ impl Pacer {
                     "too little free space on the cache disk"
                 }
                 (_, Ok(pending)) if pending > ceiling => "the upload is behind",
-                (Ok(_), Ok(_)) => return Ok(()),
+                (Ok(_), Ok(_)) => {
+                    *granted = upcoming.min(CHECK_EVERY);
+                    return Ok(());
+                }
                 (Err(e), _) | (_, Err(e)) => &format!("the state of the upload is unknown: {e}"),
             };
             if told != reason {
@@ -82,15 +86,35 @@ impl Pacer {
         }
     }
 
-    /// While writing.
-    pub fn written(&mut self, bytes: u64) -> Result<()> {
-        if let Self::On { since_check, .. } = self {
-            *since_check += bytes;
-            if *since_check >= CHECK_EVERY {
-                return self.before(0);
-            }
+    /// Before each piece of a file is written.
+    pub fn writing(&mut self, bytes: u64) -> Result<()> {
+        if matches!(self, Self::On { granted, .. } if *granted < bytes) {
+            self.before(CHECK_EVERY.max(bytes))?;
+        }
+        if let Self::On { granted, .. } = self {
+            *granted = granted.saturating_sub(bytes);
         }
         Ok(())
+    }
+}
+
+/// Lets everything through to the target at the pace of the upload. What the pacing has to say is an
+/// [`Error`] inside the I/O error.
+pub struct Paced<'a, W> {
+    pub inner: W,
+    pub pacer: &'a mut Pacer,
+}
+
+impl<W: Write> Write for Paced<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.pacer
+            .writing(buf.len() as u64)
+            .map_err(io::Error::other)?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -277,7 +301,7 @@ mod tests {
     fn does_not_wait_without_need_or_without_hope() {
         let (mut ready, left) = pacer(vec![(Ok((70, 1000)), Ok(10))]);
         ready.before(20).unwrap();
-        ready.written(CHECK_EVERY - 1).unwrap();
+        ready.writing(20).unwrap();
         assert_eq!(left.borrow().len(), 1);
         let (mut hopeless, _) = pacer(vec![(Ok((70, 100)), Ok(0))]);
         hopeless.before(51).unwrap_err();
@@ -286,8 +310,18 @@ mod tests {
 
     #[test]
     fn a_large_file_is_checked_on_the_way() {
-        let (mut pacer, left) = pacer(vec![(Ok((49, 1000)), Ok(0)), (Ok((60, 1000)), Ok(0))]);
-        pacer.written(CHECK_EVERY).unwrap();
+        let size = 1 << 40;
+        let enough = 50 + CHECK_EVERY;
+        let (mut pacer, left) = pacer(vec![
+            (Ok((enough, size)), Ok(0)),
+            (Ok((enough - 1, size)), Ok(0)), // the next piece would touch the reserve
+            (Ok((enough, size)), Ok(0)),
+        ]);
+        pacer.before(CHECK_EVERY).unwrap();
+        pacer.writing(CHECK_EVERY).unwrap();
+        assert_eq!(left.borrow().len(), 3, "this much was granted");
+        left.borrow_mut().pop_front();
+        pacer.writing(1).unwrap();
         assert_eq!(left.borrow().len(), 1);
     }
 }

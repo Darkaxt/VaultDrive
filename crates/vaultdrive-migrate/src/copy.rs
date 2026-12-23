@@ -1,27 +1,37 @@
 //! Carries out an approved plan. Every file is written under a temporary name and renamed when it is
-//! complete, and every finished one is in the journal, so a run that was cut off goes on where it
-//! stopped. Nothing that is already on the target and did not come from here is ever replaced.
+//! complete, and the journal knows how far it got, so a run that was cut off goes on where it
+//! stopped. Nothing on the target that did not come from here is ever replaced, and no link on
+//! either side is followed.
 use crate::error::{Context, Error, Result};
 use crate::hash::{hash_reader, HashingWriter};
-use crate::pace::Pacer;
+use crate::journal::{Event, Journal, Record};
+use crate::pace::{Paced, Pacer};
 use crate::plan::{Plan, Unit};
 use crate::projects::Bucket;
 use crate::state::{check_apart, State};
 use crate::totals::show;
-use crate::walk::{parent_of, walk, Entry, Kind};
+use crate::tree::Tree;
+use crate::walk::{is_inside, join, name_of, parent_of, walk, Entry, Kind};
 use crate::win::{rename_noreplace, set_modified, verbatim, TICKS_PER_SECOND};
-use crate::zipping::{read_source, write_zip, CopyError, Member};
+use crate::zipping::{read_source, write_zip, CopyError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::{File, Metadata, OpenOptions};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::{self, Write};
 use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub const JOURNAL_FILE: &str = "journal.jsonl";
-/// The one unfinished file of a folder.
-pub const PART_FILE: &str = ".vaultdrive-migrate.part";
+/// Begins the name of everything on the target that is not a copy: a file that marks the target, and
+/// the one unfinished file, which ends in `.part`. A random number follows.
+pub const OWN_PREFIX: &str = ".vaultdrive-migrate-";
+const RECEIPT_FILE: &str = "result.json";
+const MARKER_TEXT: &str = "vaultdrive-migrate knows its target by this file. It can be deleted \
+                           when the migration is finished.\n";
+/// What a file or folder takes besides its contents, roughly: names, headers, folder entries.
+const UNIT_OVERHEAD: u64 = 64 << 10;
+const MEMBER_OVERHEAD: u64 = 1 << 10;
 /// Some file systems store times less exactly than others.
 const TIME_TOLERANCE: u64 = 2 * TICKS_PER_SECOND;
 const BUFFER: usize = 1 << 20;
@@ -34,103 +44,14 @@ pub fn same_time(a: u64, b: u64) -> bool {
     a.abs_diff(b) <= TIME_TOLERANCE
 }
 
-/// A file that was put on the target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Record {
-    /// Relative to the target folder.
-    pub target: String,
-    /// The state of the source it was made from.
-    pub stamp: String,
-    pub size: u64,
-    pub modified: u64,
-    pub sha256: String,
-    /// What is in it, if it is the zip of a project.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub members: Vec<Member>,
-    /// Takes back the record before it: the file did not get its name.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub void: bool,
-}
-
-/// Written before a file gets its final name, so a finished file is never without its record.
-pub struct Journal {
-    file: File,
-    records: HashMap<String, Vec<Record>>,
-}
-
-impl Journal {
-    pub fn open(state: &State) -> Result<Self> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(state.path(JOURNAL_FILE))
-            .context("cannot open the journal")?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .context("cannot read the journal")?;
-        // a line that was cut off never counted
-        let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        let mut records: HashMap<String, Vec<Record>> = HashMap::new();
-        for (number, line) in bytes[..complete].split(|b| *b == b'\n').enumerate() {
-            if line.is_empty() {
-                continue;
-            }
-            let record: Record = serde_json::from_slice(line)
-                .context(format!("line {} of the journal is damaged", number + 1))?;
-            Self::add(&mut records, record);
-        }
-        file.set_len(complete as u64)
-            .and_then(|()| file.seek(SeekFrom::End(0)))
-            .context("cannot prepare the journal")?;
-        Ok(Self { file, records })
-    }
-
-    fn add(records: &mut HashMap<String, Vec<Record>>, record: Record) {
-        let known = records.entry(record.target.clone()).or_default();
-        if record.void {
-            known.pop();
-        } else {
-            known.push(record);
-        }
-    }
-
-    fn append(&mut self, record: Record) -> Result<()> {
-        let mut line = serde_json::to_vec(&record).context("cannot write the journal")?;
-        line.push(b'\n');
-        self.file
-            .write_all(&line)
-            .and_then(|()| self.file.sync_data())
-            .context("cannot write the journal")?;
-        Self::add(&mut self.records, record);
-        Ok(())
-    }
-
-    /// The latest record of a target, if it was made from the source as the plan has it.
-    pub fn current(&self, unit: &Unit) -> Option<&Record> {
-        self.records
-            .get(unit.target())?
-            .last()
-            .filter(|r| r.stamp == unit.stamp())
-    }
-
-    fn wrote(&self, target: &str, sha256: &str) -> bool {
-        self.records
-            .get(target)
-            .is_some_and(|all| all.iter().any(|r| r.sha256 == sha256))
-    }
-
-    fn targets(&self) -> impl Iterator<Item = &str> {
-        self.records
-            .iter()
-            .filter(|(_, records)| !records.is_empty())
-            .map(|(target, _)| target.as_str())
-    }
+/// Not to be guessed, and not there by chance.
+fn random_name() -> String {
+    let number = || RandomState::new().build_hasher().finish();
+    format!("{OWN_PREFIX}{:016x}{:016x}", number(), number())
 }
 
 /// How the entries of the source ended up. All of them together are the inventory of the plan.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
     pub copied: u64,
     pub zipped: u64,
@@ -143,6 +64,8 @@ pub struct Outcome {
     pub drift: Vec<String>,
     /// Copied by an earlier plan from something the source does not have any more.
     pub leftovers: Vec<String>,
+    /// Files of the target that made room, with their new names.
+    pub set_aside: Vec<String>,
 }
 
 impl Outcome {
@@ -153,11 +76,45 @@ impl Outcome {
     }
 }
 
+/// How the last copy ended. Without an outcome it did not.
+#[derive(Debug, Serialize, Deserialize)]
+struct Receipt {
+    plan: String,
+    outcome: Option<Outcome>,
+}
+
+impl Receipt {
+    fn write(state: &State, plan: &Plan, outcome: Option<&Outcome>) -> Result<()> {
+        let receipt = Self {
+            plan: plan.id.clone(),
+            outcome: outcome.cloned(),
+        };
+        let text = serde_json::to_string_pretty(&receipt).context("cannot write the result")?;
+        state.write(RECEIPT_FILE, &text)
+    }
+}
+
+/// Whether the last copy carried out exactly this plan, completely.
+pub fn was_completed(state: &State, plan: &Plan) -> Result<bool> {
+    let Some(text) = state.read(RECEIPT_FILE)? else {
+        return Ok(false);
+    };
+    let receipt: Receipt =
+        serde_json::from_str(&text).context(format!("{RECEIPT_FILE} is damaged"))?;
+    let total = plan.entries.len() as u64;
+    Ok(receipt.plan == plan.id
+        && receipt
+            .outcome
+            .is_some_and(|o| o.is_complete() && o.total == total))
+}
+
 /// A problem with one unit, or with everything.
 enum Problem {
     Unit(String),
     Stop(Error),
 }
+
+type Step<T> = std::result::Result<T, Problem>;
 
 impl From<Error> for Problem {
     fn from(e: Error) -> Self {
@@ -181,16 +138,43 @@ impl Progress {
     }
 }
 
+/// What tells a file apart from what somebody else may put in its place.
+#[derive(PartialEq, Eq)]
+struct Seen {
+    size: u64,
+    modified: u64,
+    created: u64,
+}
+
+impl Seen {
+    fn of(meta: &Metadata) -> Self {
+        Self {
+            size: meta.len(),
+            modified: meta.last_write_time(),
+            created: meta.creation_time(),
+        }
+    }
+}
+
 struct Copier<'a> {
-    source: PathBuf,
-    target: PathBuf,
+    source: Tree,
+    target: Tree,
     journal: Journal,
     pacer: &'a mut Pacer,
     progress: Progress,
     buf: Vec<u8>,
+    /// Targets whose file makes room if it is not what it should be.
+    rewrite: &'a [String],
+    set_aside: Vec<String>,
 }
 
-pub fn copy(state: &State, target: &Path, approved: &str, pacer: &mut Pacer) -> Result<Outcome> {
+pub fn copy(
+    state: &State,
+    target: &Path,
+    approved: &str,
+    rewrite: &[String],
+    pacer: &mut Pacer,
+) -> Result<Outcome> {
     let plan = Plan::load(state)?;
     if plan.id != approved {
         return Err(Error::new(format!(
@@ -216,9 +200,20 @@ pub fn copy(state: &State, target: &Path, approved: &str, pacer: &mut Pacer) -> 
         ("state", &state.path("")),
     ])?;
     let units = plan.units();
+    let is_file = |path: &str| {
+        let mut files = units.iter().filter(|u| !matches!(u, Unit::Folder(_)));
+        files.any(|u| u.target() == path)
+    };
+    if let Some(unknown) = rewrite.iter().find(|p| !is_file(p)) {
+        return Err(Error::new(format!(
+            "`{unknown}` is not a file of this plan on the target"
+        )));
+    }
+    // from here on an earlier success says nothing any more
+    Receipt::write(state, &plan, None)?;
     let mut copier = Copier {
-        source: verbatim(plan.source()).context("cannot resolve the source")?,
-        target: verbatim(target).context("cannot resolve the target")?,
+        source: Tree::new(verbatim(plan.source()).context("cannot resolve the source")?),
+        target: Tree::new(verbatim(target).context("cannot resolve the target")?),
         journal: Journal::open(state)?,
         pacer,
         progress: Progress {
@@ -227,7 +222,11 @@ pub fn copy(state: &State, target: &Path, approved: &str, pacer: &mut Pacer) -> 
             told: Instant::now(),
         },
         buf: buffer(),
+        rewrite,
+        set_aside: Vec::new(),
     };
+    copier.recognise_target(state)?;
+    copier.settle()?;
     let mut outcome = Outcome {
         total: plan.entries.len() as u64,
         ..Default::default()
@@ -258,7 +257,8 @@ pub fn copy(state: &State, target: &Path, approved: &str, pacer: &mut Pacer) -> 
                     broken_projects[project.path.as_str()]
                 )))
             }
-            _ => copier.unit(unit),
+            Unit::Folder(entry) => copier.folder(entry),
+            _ => copier.file(unit),
         };
         match result {
             Ok(()) => match unit {
@@ -289,103 +289,223 @@ pub fn copy(state: &State, target: &Path, approved: &str, pacer: &mut Pacer) -> 
         .map(str::to_owned)
         .collect();
     outcome.leftovers.sort();
-    let text = serde_json::to_string_pretty(&outcome).context("cannot write the result")?;
-    state.write("result.json", &text)?;
+    outcome.set_aside = copier.set_aside;
+    Receipt::write(state, &plan, Some(&outcome))?;
     Ok(outcome)
 }
 
-fn is_inside(path: &str, folder: &str) -> bool {
-    path.strip_prefix(folder)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
-}
-
 impl Copier<'_> {
-    fn unit(&mut self, unit: &Unit) -> std::result::Result<(), Problem> {
-        let path = self.target.join(unit.target());
-        if let Unit::Folder(_) = unit {
-            return match std::fs::create_dir(&path) {
-                Ok(()) => Ok(()),
-                Err(_) if path.is_dir() => Ok(()),
-                Err(e) => Err(self.target_problem(&e)),
-            };
+    /// The journal is only true for the target it was written for, whatever drive letter that has.
+    fn recognise_target(&mut self, state: &State) -> Result<()> {
+        let missing = || Error::new("the state folder is damaged; use another one");
+        let mut binding = state.binding()?.ok_or_else(missing)?;
+        let name = match &binding.marker {
+            Some(name) => name.clone(),
+            None => {
+                let name = random_name();
+                binding.marker = Some(name.clone());
+                state.bind(&binding)?;
+                name
+            }
+        };
+        let marker = self.target.root().join(name);
+        match std::fs::symlink_metadata(&marker) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("cannot read the target"),
         }
-        if let Some(record) = self.journal.current(unit) {
-            let there = std::fs::metadata(&path).is_ok_and(|m| {
-                m.is_file()
-                    && m.len() == record.size
-                    && same_time(m.last_write_time(), record.modified)
-            });
-            if there {
-                self.progress.add(unit.bytes());
-                return Ok(());
+        if !self.journal.is_empty() {
+            return Err(Error::new(
+                "this is not the target of the earlier copies (or the file that marks it was \
+                 deleted); use another state folder and scan again",
+            ));
+        }
+        self.pacer.before(UNIT_OVERHEAD)?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+            .and_then(|mut f| f.write_all(MARKER_TEXT.as_bytes()))
+            .context("cannot write to the target")
+    }
+
+    /// Finds out how the last file ended that a run was cut off at, and removes what is left of it.
+    fn settle(&mut self) -> Result<()> {
+        let Some((part, record)) = self.journal.unfinished() else {
+            return Ok(());
+        };
+        let left = match self.target.look(&part) {
+            Ok((path, Some(meta))) if meta.is_file() => Some(path),
+            Err(e) if std::fs::read_dir(self.target.root()).is_err() => {
+                return Err(e).context("the target cannot be reached")
+            }
+            // gone, or no longer where it was made
+            _ => None,
+        };
+        if let Some(part) = left {
+            std::fs::remove_file(&part)
+                .context(format!("cannot remove the unfinished {}", part.display()))?;
+        } else if let Some(record) = record {
+            // the temporary file is gone: it probably got its name
+            if let Ok((path, Some(meta))) = self.target.look(&record.target) {
+                let is_it = meta.is_file()
+                    && meta.len() == record.size
+                    && self.hash(&path).is_ok_and(|hash| hash == record.sha256);
+                if is_it {
+                    return self.journal.append(Event::Published);
+                }
             }
         }
-        let mut replace = false;
-        if std::fs::symlink_metadata(&path).is_ok() {
-            let on_target = self.hash_target(&path)?;
-            replace = self.journal.wrote(unit.target(), &on_target);
-            if !replace {
-                return self.adopt(unit, &path, on_target);
+        self.journal.append(Event::Dropped)
+    }
+
+    fn folder(&mut self, entry: &Entry) -> Step<()> {
+        let looked = self.target.look(&entry.path);
+        match looked.map_err(|e| self.target_problem(&e))? {
+            (_, Some(meta)) if meta.is_dir() => Ok(()),
+            (_, Some(_)) => Err(Problem::Unit(
+                "a file or link with its name is on the target".into(),
+            )),
+            (path, None) => {
+                self.pacer.before(UNIT_OVERHEAD)?;
+                std::fs::create_dir(path).map_err(|e| self.target_problem(&e))
             }
         }
-        self.pacer.before(unit.bytes())?;
-        let part = path.with_file_name(PART_FILE);
+    }
+
+    fn file(&mut self, unit: &Unit) -> Step<()> {
+        let name = unit.target();
+        let (path, there) = self
+            .target
+            .look(name)
+            .map_err(|e| self.target_problem(&e))?;
+        let mut replace = None;
+        if let Some(meta) = there {
+            if !meta.is_file() {
+                return Err(Problem::Unit(
+                    "a folder or link with its name is on the target".into(),
+                ));
+            }
+            let rewrite = self.rewrite.iter().any(|p| p == name);
+            let current = self.journal.current(unit).cloned();
+            if let Some(record) = &current {
+                if meta.len() == record.size
+                    && same_time(meta.last_write_time(), record.modified)
+                    && !rewrite
+                {
+                    self.progress.add(unit.bytes());
+                    return Ok(());
+                }
+            }
+            let on_target = self.hash(&path);
+            match (&on_target, &current, self.journal.last(name)) {
+                (Ok(hash), Some(record), _) if *hash == record.sha256 => {
+                    set_modified(&path, record.modified).map_err(|e| self.target_problem(&e))?;
+                    self.progress.add(unit.bytes());
+                    return Ok(());
+                }
+                (Ok(hash), _, Some(last)) if *hash == last.sha256 && !last.adopted => {
+                    replace = Some(Seen::of(&meta));
+                }
+                _ if rewrite => self.set_aside(name, &path)?,
+                (Ok(hash), ..) => return self.adopt(unit, &path, hash.clone()),
+                (Err(e), ..) => {
+                    return Err(match self.target_problem(e) {
+                        Problem::Unit(_) => Problem::Unit(format!(
+                            "what is on the target cannot be read ({e}); to write it again: \
+                             --rewrite \"{name}\""
+                        )),
+                        stop => stop,
+                    })
+                }
+            }
+        }
+        self.settle()?;
+        let overhead = UNIT_OVERHEAD + unit.entries() * MEMBER_OVERHEAD + unit.bytes() / 1000;
+        self.pacer.before(unit.bytes() + overhead)?;
+        let part = join(parent_of(name), &format!("{}.part", random_name()));
+        self.journal.append(Event::Staged { part: part.clone() })?;
+        let part = self.target.root().join(part);
+        let file = match OpenOptions::new().write(true).create_new(true).open(&part) {
+            Ok(file) => file,
+            Err(e) => {
+                self.journal.append(Event::Dropped)?;
+                return Err(self.target_problem(&e));
+            }
+        };
         let result = self
-            .write_part(unit, &part)
-            .and_then(|record| self.put_in_place(&part, &path, record, replace));
+            .write_part(unit, file)
+            .and_then(|record| self.publish(&part, &path, record, replace));
         if result.is_err() {
-            let _ = std::fs::remove_file(&part);
+            // if this fails as well, the next file or the next run does it
+            let _ = self.settle();
         }
         result
     }
 
+    /// Something is in the way and the owner wants it out of the way. It is kept under another name.
+    fn set_aside(&mut self, name: &str, path: &Path) -> Step<()> {
+        for n in 1.. {
+            let aside = format!("{}.set-aside-{n}", name_of(name));
+            match rename_noreplace(path, &path.with_file_name(&aside)) {
+                Ok(()) => {
+                    self.set_aside.push(join(parent_of(name), &aside));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(self.target_problem(&e)),
+            }
+        }
+        Ok(())
+    }
+
     /// Somebody else's file is where this one belongs. It is only accepted if it is the same.
-    fn adopt(
-        &mut self,
-        unit: &Unit,
-        path: &Path,
-        on_target: String,
-    ) -> std::result::Result<(), Problem> {
-        let other = || Problem::Unit("something else is already there on the target".into());
+    fn adopt(&mut self, unit: &Unit, path: &Path, on_target: String) -> Step<()> {
+        let other = || {
+            Problem::Unit(format!(
+                "something else is already there on the target; to set it aside and write the \
+                 file: --rewrite \"{}\"",
+                unit.target()
+            ))
+        };
         let Unit::File(entry) = unit else {
             return Err(other());
         };
-        let in_source = read_source(
-            &self.source,
+        let read = read_source(
+            &mut self.source,
             entry,
             &mut io::sink(),
             &mut self.buf,
-            &mut |_| Ok(()),
-        )
-        .map_err(|e| self.problem(e))?;
-        if in_source != on_target {
+            &mut |_| {},
+        );
+        if read.map_err(|e| self.problem(e))? != on_target {
             return Err(other());
         }
         set_modified(path, entry.modified).map_err(|e| self.target_problem(&e))?;
         self.progress.add(entry.size);
-        self.journal.append(Record {
+        self.journal.append(Event::Adopted(Record {
             target: unit.target().to_owned(),
             stamp: unit.stamp(),
             size: entry.size,
             modified: entry.modified,
             sha256: on_target,
             members: Vec::new(),
-            void: false,
-        })?;
+            adopted: true,
+        }))?;
         Ok(())
     }
 
-    fn write_part(&mut self, unit: &Unit, part: &Path) -> std::result::Result<Record, Problem> {
-        let file = File::create(part).map_err(|e| self.target_problem(&e))?;
-        let (source, buf) = (&self.source, &mut self.buf);
-        let (pacer, progress) = (&mut *self.pacer, &mut self.progress);
-        let mut on_bytes = |bytes| {
-            progress.add(bytes);
-            pacer.written(bytes)
-        };
+    fn write_part(&mut self, unit: &Unit, file: File) -> Step<Record> {
+        let (source, buf) = (&mut self.source, &mut self.buf);
+        let progress = &mut self.progress;
+        let mut on_bytes = |bytes| progress.add(bytes);
+        let mut out = HashingWriter::new(Paced {
+            inner: file,
+            pacer: &mut *self.pacer,
+        });
         let result = match unit {
             Unit::Zip { project, members } => {
-                let out = io::BufWriter::with_capacity(BUFFER, HashingWriter::new(file));
+                let out = io::BufWriter::with_capacity(BUFFER, out);
                 write_zip(source, &project.path, members, out, buf, &mut on_bytes).and_then(
                     |(out, written)| {
                         let out = out
@@ -396,14 +516,15 @@ impl Copier<'_> {
                 )
             }
             Unit::File(entry) | Unit::Folder(entry) => {
-                let mut out = HashingWriter::new(file);
                 read_source(source, entry, &mut out, buf, &mut on_bytes)
                     .map(|_| (out.finish(), Vec::new()))
             }
         };
-        let ((file, sha256, size), members) = result.map_err(|e| self.problem(e))?;
-        file.sync_all().map_err(|e| self.target_problem(&e))?;
-        drop(file);
+        let synced = result.and_then(|((out, sha256, size), members)| {
+            out.inner.sync_all().map_err(CopyError::Target)?;
+            Ok((sha256, size, members))
+        });
+        let (sha256, size, members) = synced.map_err(|e| self.problem(e))?;
         Ok(Record {
             target: unit.target().to_owned(),
             stamp: unit.stamp(),
@@ -411,33 +532,34 @@ impl Copier<'_> {
             modified: newest(unit),
             sha256,
             members,
-            void: false,
+            adopted: false,
         })
     }
 
-    fn put_in_place(
+    /// Gives the temporary file its name; over a file only if that is still the one that was `seen`.
+    fn publish(
         &mut self,
         part: &Path,
         path: &Path,
         record: Record,
-        replace: bool,
-    ) -> std::result::Result<(), Problem> {
+        seen: Option<Seen>,
+    ) -> Step<()> {
         let modified = record.modified;
         set_modified(part, modified).map_err(|e| self.target_problem(&e))?;
-        self.journal.append(record.clone())?;
-        let renamed = if replace {
-            std::fs::rename(part, path)
-        } else {
-            rename_noreplace(part, path)
+        self.journal.append(Event::Prepared(record))?;
+        let renamed = match seen {
+            None => rename_noreplace(part, path),
+            Some(seen) => {
+                if !std::fs::symlink_metadata(path).is_ok_and(|now| Seen::of(&now) == seen) {
+                    return Err(Problem::Unit(
+                        "somebody changed the file on the target meanwhile".into(),
+                    ));
+                }
+                std::fs::rename(part, path)
+            }
         };
-        if let Err(e) = renamed {
-            self.journal.append(Record {
-                members: Vec::new(),
-                void: true,
-                ..record
-            })?;
-            return Err(self.target_problem(&e));
-        }
+        renamed.map_err(|e| self.target_problem(&e))?;
+        self.journal.append(Event::Published)?;
         // some file systems set the time again when they close or rename a file
         let kept = std::fs::metadata(path).is_ok_and(|m| same_time(m.last_write_time(), modified));
         if !kept {
@@ -446,23 +568,15 @@ impl Copier<'_> {
         Ok(())
     }
 
-    fn hash_target(&mut self, path: &Path) -> std::result::Result<String, Problem> {
-        if !path.is_file() {
-            return Err(Problem::Unit(
-                "a folder is already there on the target".into(),
-            ));
-        }
-        File::open(path)
-            .and_then(|mut f| hash_reader(&mut f, &mut self.buf, |_| {}))
-            .map(|(hash, _)| hash)
-            .map_err(|e| self.target_problem(&e))
+    fn hash(&mut self, path: &Path) -> io::Result<String> {
+        let mut file = File::open(path)?;
+        hash_reader(&mut file, &mut self.buf, |_| {}).map(|(hash, _)| hash)
     }
 
     fn problem(&self, e: CopyError) -> Problem {
         match e {
-            CopyError::Stop(e) => Problem::Stop(e),
             CopyError::Target(e) => self.target_problem(&e),
-            CopyError::Source { .. } if std::fs::read_dir(&self.source).is_err() => {
+            CopyError::Source { .. } if std::fs::read_dir(self.source.root()).is_err() => {
                 Problem::Stop(Error::new("the source cannot be reached any more"))
             }
             CopyError::Source { path, reason } => Problem::Unit(format!("{path}: {reason}")),
@@ -471,13 +585,16 @@ impl Copier<'_> {
 
     /// A full disk or a drive that is gone would fail every other file as well.
     fn target_problem(&self, e: &io::Error) -> Problem {
+        if let Some(pacing) = e.get_ref().and_then(|inner| inner.downcast_ref::<Error>()) {
+            return Problem::Stop(Error::new(pacing.to_string()));
+        }
         if matches!(
             e.kind(),
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
         ) {
             return Problem::Stop(Error::new(format!("the target is full ({e})")));
         }
-        if std::fs::read_dir(&self.target).is_err() {
+        if std::fs::read_dir(self.target.root()).is_err() {
             return Problem::Stop(Error::new(format!(
                 "the target cannot be reached any more ({e})"
             )));

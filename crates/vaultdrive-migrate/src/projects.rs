@@ -1,11 +1,11 @@
 //! Decides what happens to each entry: which folders are projects and become one zip each, and which
 //! build folders are left out.
-use crate::decisions::{Decision, Decisions};
+use crate::decisions::{Decision, Resolved};
 use crate::git::{Git, Tracked};
 use crate::walk::{join, name_of, parent_of, Entry, Kind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Every entry is in exactly one of these.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +101,7 @@ struct Classifier<'a> {
     children: HashMap<&'a str, Vec<usize>>,
     /// Folders that hold a `.git`.
     repositories: HashSet<&'a str>,
-    decisions: &'a Decisions,
+    decisions: &'a Resolved,
     git: &'a mut Git,
     zip_names: HashSet<String>,
     out: Classified,
@@ -117,7 +117,7 @@ enum Inherited {
 pub fn classify(
     source: &Path,
     entries: &[Entry],
-    decisions: &Decisions,
+    decisions: &Resolved,
     git: &mut Git,
 ) -> Classified {
     let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -156,14 +156,6 @@ impl<'a> Classifier<'a> {
             ));
         }
         self.folder("", &Inherited::Nothing);
-        let known: HashSet<String> = self.entries.iter().map(|e| e.path.to_lowercase()).collect();
-        for (path, _) in self.decisions.iter() {
-            if !known.contains(&path.to_lowercase()) {
-                self.out.notes.push(format!(
-                    "There is a decision about `{path}`, which does not exist in the source."
-                ));
-            }
-        }
     }
 
     fn names_in(&self, folder: &str) -> impl Iterator<Item = String> + '_ {
@@ -191,8 +183,10 @@ impl<'a> Classifier<'a> {
         let decision = self.decisions.get(&entry.path);
         let mut state = inherited.clone();
         if !matches!(state, Inherited::Excluded(_)) {
-            if decision == Some(Decision::Exclude) {
-                state = Inherited::Excluded("decided by the owner".into());
+            if let Some(decision) = decision.filter(|d| d.leaves_out()) {
+                if self.may_leave_out(entry, decision) {
+                    state = Inherited::Excluded("decided by the owner".into());
+                }
             } else if entry.is_dir() {
                 if let Some(reason) = self.build_folder(entry, decision) {
                     state = Inherited::Excluded(reason);
@@ -242,6 +236,27 @@ impl<'a> Classifier<'a> {
         self.folder(&entry.path, &state);
     }
 
+    /// A decision to leave something out was made with what was known then. Now git may see more.
+    fn may_leave_out(&mut self, entry: &Entry, decision: Decision) -> bool {
+        if decision == Decision::ExcludeAll || entry.kind == Kind::Link {
+            return true;
+        }
+        let reason = if self.holds_repository(&entry.path) {
+            "it contains a git repository of its own"
+        } else if self.tracked(&entry.path) == Tracked::Yes {
+            "git tracks files in it"
+        } else {
+            return true;
+        };
+        self.out.questions.push(Question {
+            path: entry.path.clone(),
+            reason: format!(
+                "is to be left out, but {reason}; delete the decision or make it `exclude-all`"
+            ),
+        });
+        false
+    }
+
     /// Why this folder is left out as a build folder, if it is.
     fn build_folder(&mut self, entry: &Entry, decision: Option<Decision>) -> Option<String> {
         let is_marker = build_folder_marker(&entry.name().to_lowercase())?;
@@ -253,7 +268,7 @@ impl<'a> Classifier<'a> {
         let doubt = if let Some(why) = &entry.error {
             Some(why.clone())
         } else if self.holds_repository(&entry.path) {
-            Some("it contains a git repository of its own".to_owned())
+            Some("it contains a git repository of its own (`keep` or `exclude-all`)".to_owned())
         } else {
             match self.tracked(&entry.path) {
                 Tracked::No => None,
@@ -285,34 +300,41 @@ impl<'a> Classifier<'a> {
             .any(|r| *r == folder || r.starts_with(&prefix))
     }
 
-    /// Asks the innermost repository around `folder`, which may also lie around the whole source.
-    fn tracked(&mut self, folder: &str) -> Tracked {
-        let mut above = parent_of(folder);
-        loop {
-            if self.repositories.contains(above) {
-                let inside = folder[above.len()..].trim_start_matches('\\');
-                return self.git.tracks_files_in(&self.source.join(above), inside);
-            }
-            if above.is_empty() {
-                break;
-            }
+    /// Asks every repository around `path`, also those around the whole source: one inside another
+    /// does not stop the outer one from tracking files there.
+    fn tracked(&mut self, path: &str) -> Tracked {
+        let mut around = Vec::new();
+        let mut doubt = None;
+        let mut above = path;
+        while !above.is_empty() {
             above = parent_of(above);
-        }
-        let outer: Option<PathBuf> = self
-            .source
-            .ancestors()
-            .skip(1)
-            .find(|a| a.join(".git").exists())
-            .map(Path::to_path_buf);
-        match outer {
-            None => Tracked::No,
-            Some(repository) => {
-                let inside = self.source.join(folder);
-                let inside = inside.strip_prefix(&repository).unwrap_or(&inside);
-                self.git
-                    .tracks_files_in(&repository, &inside.to_string_lossy())
+            if self.repositories.contains(above) {
+                let inside = path[above.len()..].trim_start_matches('\\');
+                around.push((self.source.join(above), inside.to_owned()));
             }
         }
+        for folder in self.source.ancestors().skip(1) {
+            match folder.join(".git").try_exists() {
+                Ok(false) => {}
+                Ok(true) => {
+                    let inside = self.source.join(path);
+                    let inside = inside.strip_prefix(folder).unwrap_or(&inside);
+                    around.push((folder.to_owned(), inside.to_string_lossy().into_owned()));
+                }
+                Err(e) => {
+                    let place = folder.display();
+                    doubt = Some(format!("cannot see whether {place} is a repository: {e}"));
+                }
+            }
+        }
+        for (repository, inside) in around {
+            match self.git.tracks(&repository, &inside) {
+                Tracked::Yes => return Tracked::Yes,
+                Tracked::No => {}
+                Tracked::Unknown(why) => doubt = Some(why),
+            }
+        }
+        doubt.map_or(Tracked::No, Tracked::Unknown)
     }
 
     fn project(&mut self, entry: &Entry, decision: Option<Decision>) -> Option<usize> {

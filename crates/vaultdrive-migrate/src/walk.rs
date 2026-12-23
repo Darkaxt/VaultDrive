@@ -5,6 +5,7 @@ use std::fs::Metadata;
 use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,11 +61,31 @@ pub fn join(parent: &str, name: &str) -> String {
     }
 }
 
+pub fn is_inside(path: &str, folder: &str) -> bool {
+    folder.is_empty()
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
+
+/// Two names with the same result can be one and the same on a drive that ignores case and stores
+/// composed characters, as vault drives do.
+pub fn fold(path: &str) -> String {
+    let one = |mut mapped: Box<dyn Iterator<Item = char>>, c: char| {
+        let first = mapped.next();
+        first.filter(|_| mapped.next().is_none()).unwrap_or(c)
+    };
+    path.nfc()
+        .map(|c| one(Box::new(c.to_uppercase()), c))
+        .map(|c| one(Box::new(c.to_lowercase()), c))
+        .collect()
+}
+
 const OFFLINE: u32 = 0x1000;
 const RECALL_ON_OPEN: u32 = 0x4_0000;
 const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
 
-fn is_online_only(meta: &Metadata) -> bool {
+pub fn is_online_only(meta: &Metadata) -> bool {
     meta.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
 }
 
@@ -129,4 +150,16 @@ fn list(dir: &Path, relative: &str, out: &mut Vec<Entry>) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_that_can_be_one() {
+        assert_eq!(fold("Fotos\\\u{c9}t\u{e9}"), fold("fotos\\e\u{301}T\u{c9}"));
+        assert_ne!(fold("Stra\u{df}e"), fold("Strasse"));
+        assert!(is_inside("a\\b", "a") && is_inside("a", "") && !is_inside("ab", "a"));
+    }
 }

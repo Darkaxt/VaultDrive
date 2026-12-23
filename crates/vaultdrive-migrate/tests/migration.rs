@@ -5,12 +5,14 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use vaultdrive_migrate::copy::{copy, Outcome, JOURNAL_FILE, PART_FILE};
-use vaultdrive_migrate::pace::{sqlite, Pacer};
+use vaultdrive_migrate::copy::{copy, Outcome, OWN_PREFIX};
+use vaultdrive_migrate::journal::JOURNAL_FILE;
+use vaultdrive_migrate::pace::{sqlite, Gauge, Limits, Pacer};
 use vaultdrive_migrate::plan::{scan, Expected, Plan, ScanOptions, DECISIONS_FILE};
 use vaultdrive_migrate::projects::Bucket;
 use vaultdrive_migrate::state::State;
 use vaultdrive_migrate::totals::ShownSize;
+use vaultdrive_migrate::tree::Tree;
 use vaultdrive_migrate::verify::{verify, Verification};
 use vaultdrive_migrate::walk::{walk, Entry, Kind};
 use vaultdrive_migrate::win::{set_modified, verbatim};
@@ -61,18 +63,41 @@ impl Setup {
     }
 
     fn scan_expecting(&self, expected: Expected) -> Plan {
+        self.scan_with(expected, &[]).unwrap()
+    }
+
+    fn scan_with(&self, expected: Expected, not_synced: &[&str]) -> Result<Plan, String> {
         let options = ScanOptions {
             source: self.source.clone(),
             expected,
+            not_synced: not_synced.iter().map(|p| p.to_string()).collect(),
             git: "git".into(),
             trust_owner: false,
         };
-        scan(&State::open(&self.state).unwrap(), &options).unwrap()
+        State::create(&self.state, &self.source)
+            .and_then(|state| scan(&state, &options))
+            .map_err(|e| e.to_string())
     }
 
     fn copy(&self, plan: &Plan) -> Result<Outcome, String> {
+        self.copy_with(plan, &[], &mut Pacer::Off)
+    }
+
+    fn copy_with(
+        &self,
+        plan: &Plan,
+        rewrite: &[&str],
+        pacer: &mut Pacer,
+    ) -> Result<Outcome, String> {
         let state = State::open(&self.state).unwrap();
-        copy(&state, &self.target, &plan.id, &mut Pacer::Off).map_err(|e| e.to_string())
+        let rewrite: Vec<String> = rewrite.iter().map(|p| p.to_string()).collect();
+        copy(&state, &self.target, &plan.id, &rewrite, pacer).map_err(|e| e.to_string())
+    }
+
+    /// Names on the target, without the file that marks it.
+    fn on_target(&self) -> Vec<String> {
+        let all = walk(&self.target).unwrap().into_iter().map(|e| e.path);
+        all.filter(|p| !p.starts_with(OWN_PREFIX)).collect()
     }
 
     fn verify(&self, sample: Option<usize>) -> Verification {
@@ -296,21 +321,15 @@ fn different_totals_stop_the_migration() {
 fn copies_everything_and_proves_it() {
     let s = Setup::new();
     fill(&s);
-    let status = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .arg(s.source.join("junction"))
-        .arg(s.source.join("media"))
-        .stdout(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
+    junction(&s.source.join("junction"), &s.source.join("media"));
     let before = snapshot(&s.source);
     let plan = s.scan();
     assert!(is_excluded(&plan, "junction"));
     assert_eq!(s.verify(None).problems.len() as u64, {
-        // nothing is there yet: every file and every folder that is not in a zip, and both zips
+        // nothing is there yet: every file and every folder that is not in a zip, both zips, and
+        // the plan as a whole
         let copied = plan.entries.iter().filter(|e| e.bucket == Bucket::Copy);
-        copied.count() as u64 + 2
+        copied.count() as u64 + 3
     });
     let outcome = s.copy(&plan).unwrap();
     assert!(outcome.is_complete(), "{outcome:?}");
@@ -331,7 +350,7 @@ fn copies_everything_and_proves_it() {
     assert!(after.contains_key("code\\net.zip") && !after.contains_key("code\\net"));
     assert!(!after
         .keys()
-        .any(|k| k.contains(PART_FILE) || k.starts_with("junction")));
+        .any(|k| k.ends_with(".part") || k.starts_with("junction")));
 
     let result = s.verify(None);
     assert!(result.passed(), "{result:?}");
@@ -418,7 +437,7 @@ fn changes_in_the_source_are_noticed_and_a_new_plan_carries_them_over() {
     assert_eq!(outcome.failures.len(), 1);
     assert!(outcome.failures[0].1.contains("changed since the scan"));
     assert_eq!(outcome.drift, ["changed: a.txt", "new: new.txt"]);
-    assert!(!s.target.join("a.txt").exists() && !s.target.join(PART_FILE).exists());
+    assert_eq!(s.on_target(), ["b.txt", "p.zip"]);
 
     // the next plan also replaces what an earlier one had copied, but only that
     s.write("b.txt", "second one");
@@ -428,7 +447,7 @@ fn changes_in_the_source_are_noticed_and_a_new_plan_carries_them_over() {
     let plan = s.scan();
     assert_ne!(plan.id, old, "a changed plan needs a new approval");
     let state = State::open(&s.state).unwrap();
-    copy(&state, &s.target, &old, &mut Pacer::Off).unwrap_err();
+    copy(&state, &s.target, &old, &[], &mut Pacer::Off).unwrap_err();
     drop(state);
     assert!(s.copy(&plan).unwrap().is_complete());
     assert_eq!(fs::read(s.target.join("b.txt")).unwrap(), b"second one");
@@ -462,7 +481,7 @@ fn unreadable_files_fail_and_a_project_is_never_zipped_in_part() {
     let locks = (lock("locked.txt"), lock("p\\locked.db"));
     let outcome = s.copy(&plan).unwrap();
     assert_eq!((outcome.copied, outcome.failed), (1, 4));
-    assert_eq!(fs::read_dir(&s.target).unwrap().count(), 1);
+    assert_eq!(s.on_target(), ["fine.txt"]);
     assert!(!s.verify(None).passed());
     drop(locks);
     assert!(s.copy(&plan).unwrap().is_complete());
@@ -479,9 +498,369 @@ fn the_folders_must_lie_apart_and_one_helper_works_at_a_time() {
     let inside = s.source.join("inside");
     fs::create_dir(&inside).unwrap();
     for target in [&inside, &s.source, &s.state] {
-        assert!(copy(&state, target, &plan.id, &mut Pacer::Off).is_err());
+        assert!(copy(&state, target, &plan.id, &[], &mut Pacer::Off).is_err());
     }
-    assert!(copy(&state, &s.target.join("missing"), &plan.id, &mut Pacer::Off).is_err());
+    assert!(copy(
+        &state,
+        &s.target.join("missing"),
+        &plan.id,
+        &[],
+        &mut Pacer::Off
+    )
+    .is_err());
+}
+
+fn junction(link: &Path, to: &Path) {
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([link, to])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+#[test]
+fn no_link_on_either_side_is_followed() {
+    let s = Setup::new();
+    s.write("docs\\item", "item");
+    fs::create_dir(s.source.join("empty")).unwrap();
+    // the target leads back into the source
+    junction(&s.target.join("docs"), &s.source.join("empty"));
+    let before = snapshot(&s.source);
+    let plan = s.scan();
+    let outcome = s.copy(&plan).unwrap();
+    assert_eq!((outcome.copied, outcome.failed), (1, 2), "{outcome:?}");
+    assert!(snapshot(&s.source) == before, "the source is untouched");
+    assert!(!s.verify(None).passed());
+
+    // a folder that becomes a link after the scan
+    fs::remove_dir(s.target.join("docs")).unwrap();
+    fs::rename(s.source.join("docs"), s._dir.path().join("elsewhere")).unwrap();
+    junction(&s.source.join("docs"), &s._dir.path().join("elsewhere"));
+    let outcome = s.copy(&plan).unwrap();
+    assert!(!outcome.is_complete() && !s.target.join("docs\\item").exists());
+
+    // and a copy that is replaced by a link to the original
+    fs::remove_dir(s.source.join("docs")).unwrap();
+    fs::rename(s._dir.path().join("elsewhere"), s.source.join("docs")).unwrap();
+    assert!(s.copy(&plan).unwrap().is_complete());
+    assert!(s.verify(None).passed());
+    fs::remove_dir_all(s.target.join("docs")).unwrap();
+    junction(&s.target.join("docs"), &s.source.join("docs"));
+    assert!(!s.verify(None).passed());
+}
+
+#[test]
+fn a_refused_command_leaves_no_trace_in_the_source() {
+    let mut s = Setup::new();
+    s.write("folder\\a", "a");
+    let before = snapshot(&s.source);
+    s.state = s.source.join("folder\\new\\state");
+    let refused = s.scan_with(Expected::Waived("test".into()), &[]);
+    assert!(refused.unwrap_err().contains("inside"));
+    assert!(State::open(&s.source.join("folder")).is_err());
+    assert!(snapshot(&s.source) == before);
+}
+
+#[test]
+fn a_state_folder_has_one_source_and_one_target() {
+    let mut s = Setup::new();
+    s.write("item", "old");
+    let plan = s.scan();
+    assert!(s.copy(&plan).unwrap().is_complete());
+    let (first, target) = (s.source.clone(), s.target.clone());
+
+    // same name, size and time, but other contents
+    s.source = s._dir.path().join("second source");
+    s.write("item", "new");
+    let refused = s.scan_with(Expected::Waived("test".into()), &[]);
+    assert!(refused.unwrap_err().contains("another state folder"));
+
+    s.source = first;
+    s.target = s._dir.path().join("second target");
+    fs::create_dir(&s.target).unwrap();
+    assert!(s.copy(&plan).unwrap_err().contains("not the target"));
+    assert_eq!(fs::read_dir(&s.target).unwrap().count(), 0);
+    // the same target in another place is recognised
+    fs::remove_dir(&s.target).unwrap();
+    fs::rename(&target, &s.target).unwrap();
+    assert!(s.copy(&plan).unwrap().is_complete());
+}
+
+#[test]
+fn an_equal_file_of_somebody_else_stays_theirs() {
+    let s = Setup::new();
+    s.write("same.txt", "same");
+    fs::write(s.target.join("same.txt"), "same").unwrap();
+    fs::write(s.target.join(".vaultdrive-migrate.part"), "theirs").unwrap();
+    assert!(s.copy(&s.scan()).unwrap().is_complete());
+    s.write("same.txt", "changed in the source");
+    let plan = s.scan();
+    let outcome = s.copy(&plan).unwrap();
+    assert!(outcome.failures[0].1.contains("--rewrite"), "{outcome:?}");
+    assert_eq!(fs::read(s.target.join("same.txt")).unwrap(), b"same");
+
+    assert!(s.copy_with(&plan, &["typo"], &mut Pacer::Off).is_err());
+    let outcome = s.copy_with(&plan, &["same.txt"], &mut Pacer::Off).unwrap();
+    assert!(outcome.is_complete());
+    assert_eq!(outcome.set_aside, ["same.txt.set-aside-1"]);
+    // asking again does not set the good file aside
+    let outcome = s.copy_with(&plan, &["same.txt"], &mut Pacer::Off).unwrap();
+    assert!(outcome.is_complete() && outcome.set_aside.is_empty());
+    assert!(s.verify(None).passed());
+    let on_target = [
+        ".vaultdrive-migrate.part",
+        "same.txt",
+        "same.txt.set-aside-1",
+    ];
+    assert_eq!(s.on_target(), on_target);
+}
+
+/// What a kill between two steps leaves, made by hand.
+#[test]
+fn doubts_after_a_kill_are_settled_by_the_contents() {
+    let s = Setup::new();
+    let file = s.source.join("a.txt");
+    let time = 130_000_000_000_000_000;
+    s.write("a.txt", "old");
+    set_modified(&file, time).unwrap();
+    assert!(s.copy(&s.scan()).unwrap().is_complete());
+    fs::write(&file, "new").unwrap();
+    set_modified(&file, time + 10_000_000).unwrap(); // one second later: equal within tolerance
+    let plan = s.scan();
+    assert!(s.copy(&plan).unwrap().is_complete());
+    let copied = s.target.join("a.txt");
+    assert_eq!(fs::read(&copied).unwrap(), b"new");
+
+    let journal = s.state.join(JOURNAL_FILE);
+    let text = fs::read_to_string(&journal).unwrap();
+    let cut = text.trim_end().rfind('\n').unwrap() + 1;
+    assert!(text[cut..].contains("published"));
+    // killed after the rename
+    fs::write(&journal, &text[..cut]).unwrap();
+    assert!(s.copy(&plan).unwrap().is_complete());
+    let settled = fs::read_to_string(&journal).unwrap();
+    assert_eq!(settled, text, "found to be published, not written again");
+    // killed before the rename: the old file and the temporary one are there
+    fs::write(&journal, &text[..cut]).unwrap();
+    let staged = text.lines().rev().find(|l| l.contains("staged")).unwrap();
+    let part = staged.split('"').find(|p| p.ends_with(".part")).unwrap();
+    fs::write(&copied, "old").unwrap();
+    set_modified(&copied, time).unwrap();
+    fs::write(s.target.join(part), "new").unwrap();
+    assert!(!s.verify(None).passed());
+    assert!(s.copy(&plan).unwrap().is_complete());
+    assert!(s.verify(None).passed());
+    assert_eq!(s.on_target(), ["a.txt"]);
+}
+
+#[test]
+fn a_damaged_zip_can_be_written_again() {
+    let s = Setup::new();
+    s.write("p\\Cargo.toml", "[package]");
+    let plan = s.scan();
+    assert!(s.copy(&plan).unwrap().is_complete());
+    let zip = s.target.join("p.zip");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&zip)
+        .unwrap()
+        .set_len(34)
+        .unwrap();
+    assert!(!s.verify(None).passed());
+    let outcome = s.copy(&plan).unwrap();
+    assert!(outcome.failures[0].1.contains("--rewrite \"p.zip\""));
+    let outcome = s.copy_with(&plan, &["p.zip"], &mut Pacer::Off).unwrap();
+    assert!(outcome.is_complete());
+    assert!(s.verify(None).passed());
+}
+
+#[test]
+fn only_a_complete_copy_of_the_same_plan_can_be_verified() {
+    let s = Setup::new();
+    s.write("a", "a");
+    let plan = s.scan();
+    assert!(s.copy(&plan).unwrap().is_complete());
+    assert!(s.verify(None).passed());
+    // something new in the source: all that was planned is there, but it is not everything
+    s.write("b", "b");
+    assert!(!s.copy(&plan).unwrap().is_complete());
+    assert!(!s.verify(None).passed());
+    let plan = s.scan();
+    assert!(!s.verify(None).passed());
+    assert!(s.copy(&plan).unwrap().is_complete());
+    assert!(s.verify(None).passed());
+    // a scan that was cut off between its files
+    let entries = s.state.join("entries.jsonl");
+    let text = fs::read_to_string(&entries).unwrap();
+    fs::write(&entries, text.lines().next().unwrap().to_owned() + "\n").unwrap();
+    let state = State::open(&s.state).unwrap();
+    assert!(verify(&state, &s.target, "test", None).is_err());
+}
+
+#[test]
+fn git_that_knows_too_little_is_a_question() {
+    let s = Setup::new();
+    s.write("p\\App.sln", "");
+    s.write("p\\bin\\tool.ps1", "tracked");
+    s.git("p", &["init", "-q"]);
+    s.git("p", &["add", "."]);
+    fs::rename(s.source.join("p\\.git\\index"), s.state.with_extension("i")).unwrap();
+    let plan = s.scan();
+    assert_eq!(plan.header.questions.len(), 1, "{:?}", plan.header);
+    assert!(plan.header.questions[0].reason.contains("no index"));
+    // the answer given now does not hold once git can tell again
+    s.decide("exclude p\\bin");
+    let plan = s.scan();
+    assert!(plan.header.blockers.is_empty() && is_excluded(&plan, "p\\bin\\tool.ps1"));
+    fs::rename(s.state.with_extension("i"), s.source.join("p\\.git\\index")).unwrap();
+    let plan = s.scan();
+    assert!(!is_excluded(&plan, "p\\bin\\tool.ps1"));
+    assert_eq!(plan.header.blockers.len(), 1);
+    // nor for a whole project with its repository
+    for (decision, blockers) in [("exclude p", 1), ("exclude-all p", 0)] {
+        s.decide(decision);
+        assert_eq!(s.scan().header.blockers.len(), blockers, "{decision}");
+    }
+}
+
+#[test]
+fn a_repository_inside_another_does_not_hide_what_the_outer_one_tracks() {
+    let s = Setup::new();
+    s.write("web\\package.json", "{}");
+    s.write("web\\node_modules\\patched.js", "tracked by the outer one");
+    s.git("", &["init", "-q"]);
+    s.git("", &["add", "."]);
+    s.git("web", &["init", "-q"]);
+    s.git("web", &["add", "package.json"]);
+    assert!(!is_excluded(&s.scan(), "web\\node_modules\\patched.js"));
+}
+
+#[test]
+fn what_is_not_there_must_be_settled() {
+    let s = Setup::new();
+    s.write("a", "a");
+    s.write("online", "only");
+    s.decide("exclude online");
+    let attrib = |change: &str| {
+        let file = s.source.join("online");
+        let done = Command::new("attrib").arg(change).arg(file).status();
+        assert!(done.unwrap().success());
+    };
+    attrib("+O");
+    let plan = s.scan();
+    assert!(plan.header.blockers[0].contains("only online"));
+    attrib("-O");
+    assert!(s.scan().header.blockers.is_empty());
+
+    let waived = || Expected::Waived("test".into());
+    let plan = s.scan_with(waived(), &["Old/Photos", "a"]).unwrap();
+    assert_eq!(plan.header.blockers.len(), 1);
+    // it stays a question if the next scan does not mention it
+    assert_eq!(s.scan().header.blockers.len(), 1);
+    let decisions = fs::read_to_string(s.state.join(DECISIONS_FILE)).unwrap();
+    assert!(decisions.contains("? Old\\Photos"));
+    s.decide(&decisions.replace("? Old", "exclude Old"));
+    let plan = s.scan_with(waived(), &["Old/Photos"]).unwrap();
+    assert!(plan.header.blockers.is_empty(), "{:?}", plan.header);
+    // a file that is offloaded after the scan is not downloaded
+    s.decide("");
+    let plan = s.scan();
+    attrib("+O");
+    assert!(s.copy(&plan).unwrap().failures[0].1.contains("only online"));
+    attrib("-O");
+}
+
+#[test]
+fn two_names_that_are_one_on_the_target_stop_the_migration() {
+    let s = Setup::new();
+    fs::create_dir(s.source.join("caf\u{e9}")).unwrap();
+    fs::create_dir(s.source.join("cafe\u{301}")).unwrap();
+    let plan = s.scan();
+    assert_eq!(plan.header.blockers.len(), 1);
+    assert!(plan.header.blockers[0].contains("one and the same"));
+}
+
+/// Free space on a cache disk with a reserve of 1000, one reading after the other.
+struct Free(
+    std::collections::VecDeque<u64>,
+    std::rc::Rc<std::cell::Cell<u32>>,
+);
+
+impl Gauge for Free {
+    fn space(&mut self) -> Result<(u64, u64), String> {
+        Ok((self.0[0], 1 << 40))
+    }
+    fn pending(&mut self) -> Result<u64, String> {
+        Ok(0)
+    }
+    fn wait(&mut self) {
+        self.1.set(self.1.get() + 1);
+        self.0.pop_front();
+    }
+}
+
+#[test]
+fn folders_and_empty_files_wait_for_space_as_well() {
+    for zip in [false, true] {
+        let s = Setup::new();
+        for i in 0..50 {
+            if zip {
+                s.write(&format!("p\\{i}"), "");
+            } else {
+                fs::create_dir(s.source.join(i.to_string())).unwrap();
+            }
+        }
+        s.decide(if zip { "zip p" } else { "" });
+        let plan = s.scan();
+        // the marker of the target is written by a run that then stops
+        let hopeless = Limits {
+            reserve: 1 << 41,
+            max_pending: 1,
+        };
+        let waits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let gauge = || Box::new(Free([1000, 999, 1 << 39].into(), waits.clone()));
+        let refused = s.copy_with(&plan, &[], &mut Pacer::on(hopeless, gauge()));
+        assert!(refused.unwrap_err().contains("never fit"));
+        assert!(s.on_target().is_empty());
+        assert!(s
+            .copy_with(&plan, &[], &mut Pacer::Off)
+            .unwrap()
+            .is_complete());
+        for name in s.on_target() {
+            let path = s.target.join(name);
+            let _ = fs::remove_dir(&path).or_else(|_| fs::remove_file(&path));
+        }
+        let limits = Limits {
+            reserve: 1000,
+            max_pending: 1,
+        };
+        let done = s.copy_with(&plan, &[], &mut Pacer::on(limits, gauge()));
+        assert!(done.unwrap().is_complete());
+        assert_eq!(waits.get(), 2);
+        assert!(s.verify(None).passed());
+    }
+}
+
+#[test]
+fn a_sample_shows_what_was_read() {
+    let s = Setup::new();
+    s.write("a", "one");
+    s.write("p\\Cargo.toml", "x");
+    assert!(s.copy(&s.scan()).unwrap().is_complete());
+    let good = s.verify(Some(9)).sampled;
+    let copied = s.target.join("a");
+    let time = fs::metadata(&copied).unwrap().last_write_time();
+    fs::write(&copied, "two").unwrap();
+    set_modified(&copied, time).unwrap();
+    fs::write(s.target.join("p.zip"), "no zip").unwrap();
+    let bad = s.verify(Some(9));
+    assert!(!bad.passed());
+    assert_eq!((good.len(), bad.sampled.len(), bad.files), (2, 1, 1));
+    assert_ne!(good[0].1, bad.sampled[0].1);
+    let state = State::open(&s.state).unwrap();
+    assert!(verify(&state, &s.target, "test", Some(0)).is_err());
 }
 
 /// The helper is killed again and again; what it had finished stays finished.
@@ -511,7 +890,12 @@ fn goes_on_after_being_killed() {
             .unwrap()
     };
     let journal = s.state.join(JOURNAL_FILE);
-    let lines = || fs::read(&journal).map_or(0, |b| b.iter().filter(|c| **c == b'\n').count());
+    let lines = || {
+        fs::read(&journal).map_or(0, |b| {
+            let text = String::from_utf8_lossy(&b).into_owned();
+            text.matches("\"published\"").count()
+        })
+    };
     let mut kills = 0;
     for goal in [30, 90, 200, 330, 400] {
         let mut child = run();
@@ -536,12 +920,12 @@ fn goes_on_after_being_killed() {
     assert!(run().wait().unwrap().success());
     let text = fs::read_to_string(&journal).unwrap();
     assert!(
-        text.lines().count() < 421 + 10,
+        text.matches("\"prepared\"").count() < 421 + 10,
         "finished files were copied again"
     );
     assert!(s.verify(None).passed());
     let parts = walk(&s.target).unwrap();
-    assert!(!parts.iter().any(|e| e.path.ends_with(PART_FILE)));
+    assert!(!parts.iter().any(|e| e.path.ends_with(".part")));
 }
 
 fn member(path: String, like: &fs::Metadata) -> Entry {
@@ -562,10 +946,18 @@ fn zip_round_trip(root: &Path, entries: &[Entry]) {
     let mut buf = vec![0; 1 << 20];
     let all: Vec<&Entry> = entries.iter().collect();
     let out = std::io::BufWriter::new(fs::File::create(&zip).unwrap());
-    let (out, written) = write_zip(root, "p", &all, out, &mut buf, &mut |_| Ok(())).unwrap();
+    let (out, written) = write_zip(
+        &mut Tree::new(root.to_owned()),
+        "p",
+        &all,
+        out,
+        &mut buf,
+        &mut |_| {},
+    )
+    .unwrap();
     out.into_inner().unwrap();
-    let problems = check_zip(&zip, &written, None, &mut buf, &mut |_| {}).unwrap();
-    assert_eq!(problems, Vec::<String>::new());
+    let check = check_zip(&zip, &written, None, &mut buf, &mut |_| {}).unwrap();
+    assert_eq!(check.problems, Vec::<String>::new());
 }
 
 #[test]

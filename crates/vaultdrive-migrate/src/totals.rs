@@ -2,7 +2,7 @@
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-/// A size as a provider shows it, for example `774.2 GB`.
+/// A size as a provider shows it, for example `512.3 GB`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ShownSize {
     pub bytes: u64,
@@ -19,7 +19,7 @@ impl ShownSize {
             .unwrap_or(text.len());
         let (number, unit) = text.split_at(split);
         let unit = unit.trim().to_ascii_lowercase();
-        let wrong = || Error::new(format!("`{text}` is not a size such as 774.2GB"));
+        let wrong = || Error::new(format!("`{text}` is not a size such as 512.3GB"));
         let factor: f64 = match unit.as_str() {
             "" | "b" | "bytes" => 1.0,
             "kb" => 1e3,
@@ -72,9 +72,9 @@ mod tests {
 
     #[test]
     fn sizes_are_as_exact_as_they_are_shown() {
-        let s = ShownSize::parse("774.2 GB").unwrap();
-        assert!(s.matches(774_150_000_000) && s.matches(774_299_999_999));
-        assert!(!s.matches(774_400_000_000));
+        let s = ShownSize::parse("512.3 GB").unwrap();
+        assert!(s.matches(512_250_000_000) && s.matches(512_399_999_999));
+        assert!(!s.matches(512_500_000_000));
         assert_eq!(ShownSize::parse("1GiB").unwrap().bytes, 1 << 30);
         let exact = ShownSize::parse("12345").unwrap();
         assert!(exact.matches(12_345) && !exact.matches(12_346));

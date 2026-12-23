@@ -34,9 +34,15 @@ enum Command {
         /// Number of files the old provider shows
         #[arg(long, requires = "expect_size", required_unless_present = "no_totals")]
         expect_files: Option<u64>,
-        /// Total size the old provider shows, for example 774.2GB
+        /// Total size the old provider shows, for example 512.3GB
         #[arg(long, requires = "expect_files")]
         expect_size: Option<String>,
+        /// A folder of the source that the old client does not sync, one option for each
+        #[arg(long, value_name = "PATH", required_unless_present = "all_synced")]
+        not_synced: Vec<String>,
+        /// Confirms that the old client leaves no folder out of the source
+        #[arg(long, conflicts_with = "not_synced")]
+        all_synced: bool,
         /// Do not compare with the provider's totals, and why
         #[arg(long, value_name = "REASON", conflicts_with = "expect_files")]
         no_totals: Option<String>,
@@ -65,6 +71,10 @@ enum Command {
         /// Pause while more changes than this wait for their upload
         #[arg(long, default_value_t = 2000)]
         max_pending: u64,
+        /// Set aside what is on the target under this path (as in the message) and write it again;
+        /// one option for each file
+        #[arg(long, value_name = "PATH")]
+        rewrite: Vec<String>,
         /// The target is not uploaded anywhere
         #[arg(long, conflicts_with = "cache_dir")]
         no_pacing: bool,
@@ -98,12 +108,13 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<bool> {
-    let state = State::open(&cli.state)?;
     match cli.command {
         Command::Scan {
             source,
             expect_files,
             expect_size,
+            not_synced,
+            all_synced: _,
             no_totals,
             git,
             trust_repositories,
@@ -116,11 +127,13 @@ fn run(cli: Cli) -> Result<bool> {
                 (_, _, Some(why)) => Expected::Waived(why),
                 _ => return Err(Error::new("the provider's totals are needed")),
             };
+            let state = State::create(&cli.state, &source)?;
             let plan = scan(
                 &state,
                 &ScanOptions {
                     source,
                     expected,
+                    not_synced,
                     git,
                     trust_owner: trust_repositories,
                 },
@@ -135,8 +148,10 @@ fn run(cli: Cli) -> Result<bool> {
             drive_dir,
             reserve,
             max_pending,
+            rewrite,
             no_pacing: _,
         } => {
+            let state = State::open(&cli.state)?;
             let mut pacer = match cache_dir {
                 None => Pacer::Off,
                 Some(cache) => {
@@ -150,7 +165,7 @@ fn run(cli: Cli) -> Result<bool> {
                     Pacer::on(limits, Box::new(DriveForDesktop::new(cache, accounts)))
                 }
             };
-            let outcome = copy(&state, &target, &approve, &mut pacer)?;
+            let outcome = copy(&state, &target, &approve, &rewrite, &mut pacer)?;
             println!(
                 "{} entries: {} copied, {} zipped, {} left out, {} failed",
                 outcome.total, outcome.copied, outcome.zipped, outcome.excluded, outcome.failed
@@ -160,6 +175,9 @@ fn run(cli: Cli) -> Result<bool> {
             }
             for change in &outcome.drift {
                 println!("  since the scan {change}");
+            }
+            for path in &outcome.set_aside {
+                println!("  set aside on the target: {path}");
             }
             for path in &outcome.leftovers {
                 println!("  on the target from an earlier plan: {path}");
@@ -177,6 +195,7 @@ fn run(cli: Cli) -> Result<bool> {
             remounted: _,
             sample,
         } => {
+            let state = State::open(&cli.state)?;
             let result = verify(&state, &target, &label, sample)?;
             println!(
                 "{} files ({}) and {} folders checked, {} problems",

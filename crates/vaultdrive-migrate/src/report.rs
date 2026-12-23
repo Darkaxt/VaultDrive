@@ -30,8 +30,10 @@ impl std::fmt::Display for Count {
     }
 }
 
-pub fn write(state: &State, plan: &Plan) -> Result<()> {
-    state.write("report.txt", &text(plan))?;
+/// The plan can be approved with the number in here, so it is written last.
+pub const REPORT_FILE: &str = "report.txt";
+
+pub fn write_table(state: &State, plan: &Plan) -> Result<()> {
     let mut table = String::from("bucket\tkind\tbytes\tpath\twhy or where\n");
     for planned in &plan.entries {
         let entry = &planned.entry;
@@ -129,6 +131,13 @@ pub fn text(plan: &Plan) -> String {
             show(bytes.bytes)
         ),
         Expected::Waived(why) => writeln!(out, "  provider's totals    NOT COMPARED: {why}"),
+    };
+    let _ = match header.not_synced.as_slice() {
+        [] => writeln!(
+            out,
+            "  not synced folders   none, as confirmed for this scan"
+        ),
+        some => writeln!(out, "  not synced folders   {}", some.join(", ")),
     };
     section(
         &mut out,

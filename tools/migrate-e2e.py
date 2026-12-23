@@ -104,17 +104,17 @@ def fill():
 
 work.mkdir(parents=True, exist_ok=True)
 fill()
-report = run(0, "scan", "--source", source, "--no-totals", "test data")
+report = run(0, "scan", "--source", source, "--all-synced", "--no-totals", "test data")
 plan = report.split()[2]
 copy = ["copy", "--target", drive, "--approve", plan]
 copy += ["--cache-dir", args.cache_dir] if args.cache_dir else ["--no-pacing"]
 with Mounted():
     kills = 0
-    for lines in (40, 120):
+    for files in (40, 120):
         process = subprocess.Popen(helper(*copy), stdout=subprocess.DEVNULL)
         journal = state / "journal.jsonl"
         while process.poll() is None:
-            if journal.exists() and journal.read_bytes().count(b"\n") >= lines:
+            if journal.exists() and journal.read_bytes().count(b'"published"') >= files:
                 process.kill()
                 process.wait()
                 kills += 1

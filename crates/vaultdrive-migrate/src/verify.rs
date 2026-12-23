@@ -1,11 +1,13 @@
 //! Reads everything back from the target and compares it with what the source had when it was copied.
-use crate::copy::{buffer, same_time, Journal};
+use crate::copy::{buffer, same_time, was_completed};
 use crate::error::{Context, Error, Result};
 use crate::hash::hash_reader;
+use crate::journal::Journal;
 use crate::plan::{Plan, Unit};
 use crate::projects::Bucket;
 use crate::state::State;
 use crate::totals::show;
+use crate::tree::Tree;
 use crate::win::verbatim;
 use crate::zipping::check_zip;
 use serde::Serialize;
@@ -26,7 +28,7 @@ pub struct Verification {
     pub files: u64,
     pub bytes: u64,
     pub folders: u64,
-    /// The files of a sample with their hashes, to compare them by other means.
+    /// The files of a sample with the hashes of what was read, to compare them by other means.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sampled: Vec<(String, String)>,
     pub problems: Vec<(String, String)>,
@@ -50,10 +52,14 @@ pub fn verify(
     if label.is_empty() || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(Error::new("a label has only letters, digits and `-`"));
     }
+    if sample == Some(0) {
+        return Err(Error::new("a sample of no files proves nothing"));
+    }
     let plan = Plan::load(state)?;
     let journal = Journal::open(state)?;
     let root = verbatim(target).context("cannot resolve the target")?;
     std::fs::read_dir(&root).context("cannot read the target")?;
+    let mut root = Tree::new(root);
     let units = plan.units();
     let mut out = Verification {
         plan: plan.id.clone(),
@@ -66,37 +72,19 @@ pub fn verify(
         sampled: Vec::new(),
         problems: Vec::new(),
     };
+    // what is there may be fine and still not be everything
+    if !was_completed(state, &plan)? {
+        let what = "the plan was not carried out completely; run `copy` until it says so";
+        out.problems
+            .push((format!("plan {}", plan.id), what.into()));
+    }
     for planned in &plan.entries {
         if let Bucket::Fail { reason } = &planned.bucket {
             out.problems
                 .push((planned.entry.path.clone(), format!("not copied: {reason}")));
         }
     }
-    let mut items: Vec<Item> = Vec::new();
-    for (index, unit) in units.iter().enumerate() {
-        match (unit, journal.current(unit)) {
-            (Unit::Folder(entry), _) => {
-                out.folders += 1;
-                if !root.join(&entry.path).is_dir() {
-                    out.problems
-                        .push((entry.path.clone(), "the folder is missing".into()));
-                }
-            }
-            (_, None) => out
-                .problems
-                .push((unit.target().to_owned(), "not copied yet".into())),
-            (Unit::File(_), Some(_)) => items.push((index, None)),
-            (Unit::Zip { .. }, Some(record)) => {
-                let files = record.members.iter().enumerate();
-                let files = files.filter(|(_, m)| !m.is_dir());
-                let before = items.len();
-                items.extend(files.map(|(i, _)| (index, Some(i))));
-                if items.len() == before && sample.is_none() {
-                    items.push((index, None)); // a zip of folders only
-                }
-            }
-        }
-    }
+    let mut items = inventory(&units, &journal, &mut root, &mut out);
     if let Some(count) = sample {
         items = spread(&items, count);
     }
@@ -120,50 +108,66 @@ pub fn verify(
         let Some(record) = journal.current(unit) else {
             continue;
         };
-        let path = root.join(unit.target());
         let mut problem = |what: String| out.problems.push((unit.target().to_owned(), what));
-        match std::fs::metadata(&path) {
+        let path = match root.look(unit.target()) {
             Err(e) => {
-                problem(format!("cannot be found: {e}"));
+                problem(format!("cannot be reached: {e}"));
                 continue;
             }
-            Ok(m) if m.len() != record.size => {
+            Ok((_, None)) => {
+                problem("is missing".into());
+                continue;
+            }
+            Ok((_, Some(m))) if !m.is_file() => {
+                problem("is not a file".into());
+                continue;
+            }
+            Ok((_, Some(m))) if m.len() != record.size => {
                 problem(format!("has {} bytes instead of {}", m.len(), record.size));
                 continue;
             }
-            Ok(m) if !same_time(m.last_write_time(), record.modified) => {
-                problem("has another modification time".into());
+            Ok((path, Some(m))) => {
+                if !same_time(m.last_write_time(), record.modified) {
+                    problem("has another modification time".into());
+                }
+                path
             }
-            Ok(_) => {}
-        }
+        };
         if let Unit::Zip { .. } = unit {
             let wanted = sample.map(|_| members.as_slice());
-            match check_zip(&path, &record.members, wanted, &mut buf, &mut progress) {
-                Ok(problems) => problems.into_iter().for_each(problem),
-                Err(e) => problem(format!("cannot be read as a zip: {e}")),
-            }
-            out.files += members.len() as u64;
+            let read = match check_zip(&path, &record.members, wanted, &mut buf, &mut progress) {
+                Ok(check) => {
+                    check.problems.into_iter().for_each(problem);
+                    check.read
+                }
+                Err(e) => {
+                    problem(format!("cannot be read as a zip: {e}"));
+                    continue;
+                }
+            };
+            out.files += read.len() as u64;
             if sample.is_some() {
-                out.sampled.extend(members.iter().map(|i| {
-                    let member = &record.members[*i];
-                    (
-                        format!("{} > {}", unit.target(), member.name),
-                        member.sha256.clone(),
-                    )
+                out.sampled.extend(read.into_iter().map(|(i, hash)| {
+                    let member = &record.members[i].name;
+                    (format!("{} > {member}", unit.target()), hash)
                 }));
             }
         } else {
             let read =
                 File::open(&path).and_then(|mut f| hash_reader(&mut f, &mut buf, &mut progress));
-            match read {
-                Ok((hash, _)) if hash == record.sha256 => {}
-                Ok(_) => problem("has other contents".into()),
-                Err(e) => problem(format!("cannot be read: {e}")),
+            let hash = match read {
+                Ok((hash, _)) => hash,
+                Err(e) => {
+                    problem(format!("cannot be read: {e}"));
+                    continue;
+                }
+            };
+            if hash != record.sha256 {
+                problem("has other contents".into());
             }
             out.files += 1;
             if sample.is_some() {
-                out.sampled
-                    .push((unit.target().to_owned(), record.sha256.clone()));
+                out.sampled.push((unit.target().to_owned(), hash));
             }
         }
     }
@@ -171,6 +175,42 @@ pub fn verify(
     let text = serde_json::to_string_pretty(&out).context("cannot write the result")?;
     state.write(&format!("verify-{label}.json"), &text)?;
     Ok(out)
+}
+
+/// Looks at the folders and lists the files there are to check.
+fn inventory(
+    units: &[Unit],
+    journal: &Journal,
+    root: &mut Tree,
+    out: &mut Verification,
+) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    for (index, unit) in units.iter().enumerate() {
+        match (unit, journal.current(unit)) {
+            (Unit::Folder(entry), _) => {
+                out.folders += 1;
+                let there = root.look(&entry.path);
+                if !there.is_ok_and(|(_, meta)| meta.is_some_and(|m| m.is_dir())) {
+                    out.problems
+                        .push((entry.path.clone(), "the folder is missing".into()));
+                }
+            }
+            (_, None) => out
+                .problems
+                .push((unit.target().to_owned(), "not copied yet".into())),
+            (Unit::File(_), Some(_)) => items.push((index, None)),
+            (Unit::Zip { .. }, Some(record)) => {
+                let files = record.members.iter().enumerate();
+                let files = files.filter(|(_, m)| !m.is_dir());
+                let before = items.len();
+                items.extend(files.map(|(i, _)| (index, Some(i))));
+                if items.len() == before && out.sample.is_none() {
+                    items.push((index, None)); // a zip of folders only
+                }
+            }
+        }
+    }
+    items
 }
 
 /// `count` items at even distances.

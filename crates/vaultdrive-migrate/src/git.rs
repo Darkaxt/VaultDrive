@@ -1,4 +1,5 @@
-//! Asks git which files it tracks. Only `ls-files` is ever run: it changes nothing in the repository.
+//! Asks git which files it tracks. Only `ls-files` and `rev-parse` are ever run:
+//! they change nothing in the repository.
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
 use std::os::windows::process::CommandExt;
@@ -35,8 +36,9 @@ impl Git {
         }
     }
 
-    /// Whether the repository at `repository` tracks a file in its folder `folder` (relative).
-    pub fn tracks_files_in(&mut self, repository: &Path, folder: &str) -> Tracked {
+    /// Whether the repository at `repository` tracks `path` (relative) or, if that is a folder, a
+    /// file in it.
+    pub fn tracks(&mut self, repository: &Path, path: &str) -> Tracked {
         if !self.repositories.contains_key(repository) {
             // A virtual drive under load can refuse one call and answer the next. The answer counts
             // for the whole repository, so a refusal is checked once more.
@@ -49,7 +51,11 @@ impl Git {
         match &self.repositories[repository] {
             Err(why) => Tracked::Unknown(why.clone()),
             Ok(files) => {
-                let prefix = fold(folder) + "/";
+                let path = fold(path);
+                if files.contains(&path) {
+                    return Tracked::Yes;
+                }
+                let prefix = path + "/";
                 let first = files
                     .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
                     .next();
@@ -63,6 +69,23 @@ impl Git {
     }
 
     fn list(&self, repository: &Path) -> Result<BTreeSet<String>, String> {
+        let files = self.run(repository, &["ls-files", "-z", "--cached"])?;
+        // without its index git lists nothing and calls that a success
+        let index = self.run(repository, &["rev-parse", "--git-path", "index"])?;
+        let index = repository.join(String::from_utf8_lossy(&index).trim_end());
+        match index.try_exists() {
+            Ok(true) => {}
+            Ok(false) => return Err("the repository has no index (list of tracked files)".into()),
+            Err(e) => return Err(format!("the index of the repository cannot be read: {e}")),
+        }
+        Ok(files
+            .split(|b| *b == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| fold(&String::from_utf8_lossy(name)))
+            .collect())
+    }
+
+    fn run(&self, repository: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         let mut command = Command::new(&self.program);
         for (name, _) in std::env::vars_os() {
             if name
@@ -88,7 +111,7 @@ impl Git {
         let output = command
             .arg("-C")
             .arg(repository)
-            .args(["ls-files", "-z", "--cached"])
+            .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("git could not be started: {e}"))?;
@@ -97,12 +120,7 @@ impl Git {
             let first = message.lines().next().unwrap_or("no message");
             return Err(format!("git failed: {first}"));
         }
-        Ok(output
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|name| !name.is_empty())
-            .map(|name| fold(&String::from_utf8_lossy(name)))
-            .collect())
+        Ok(output.stdout)
     }
 }
 
@@ -123,7 +141,9 @@ mod tests {
         let script = folder.join("git.cmd");
         let text = "@echo off\r\n\
             for %%f in (\"%~dp0fail*\") do (del \"%%f\" & echo refused 1>&2 & exit /b 128)\r\n\
+            echo %* | %SystemRoot%\\System32\\find.exe \"rev-parse\" >nul && (echo index& exit /b 0)\r\n\
             echo bin/kept.txt\r\n";
+        std::fs::write(folder.join("index"), "").unwrap();
         std::fs::write(&script, text).unwrap();
         script
     }
@@ -132,12 +152,12 @@ mod tests {
     fn a_passing_failure_of_git_is_asked_again_a_lasting_one_is_reported() {
         let folder = tempfile::tempdir().unwrap();
         let mut git = Git::new(failing_git(folder.path(), 1), false);
-        assert_eq!(git.tracks_files_in(folder.path(), "bin"), Tracked::Yes);
-        assert_eq!(git.tracks_files_in(folder.path(), "obj"), Tracked::No);
+        assert_eq!(git.tracks(folder.path(), "bin"), Tracked::Yes);
+        assert_eq!(git.tracks(folder.path(), "obj"), Tracked::No);
 
         let mut git = Git::new(failing_git(folder.path(), 2), false);
         assert!(matches!(
-            git.tracks_files_in(folder.path(), "bin"),
+            git.tracks(folder.path(), "bin"),
             Tracked::Unknown(why) if why.contains("refused")
         ));
     }
