@@ -32,6 +32,8 @@ pub enum Pacer {
 
 /// The disk is looked at again after this many bytes, also in the middle of a file.
 const CHECK_EVERY: u64 = 64 << 20;
+/// What encrypting adds to a piece, generously. With pieces of 1 MiB less than 1% in all.
+const PIECE_OVERHEAD: u64 = 4 << 10;
 
 impl Pacer {
     pub fn on(limits: Limits, gauge: Box<dyn Gauge>) -> Self {
@@ -71,8 +73,8 @@ impl Pacer {
                     "too little free space on the cache disk"
                 }
                 (_, Ok(pending)) if pending > ceiling => "the upload is behind",
-                (Ok(_), Ok(_)) => {
-                    *granted = upcoming.min(CHECK_EVERY);
+                (Ok((free, _)), Ok(_)) => {
+                    *granted = (free - limits.reserve).min(CHECK_EVERY);
                     return Ok(());
                 }
                 (Err(e), _) | (_, Err(e)) => &format!("the state of the upload is unknown: {e}"),
@@ -88,11 +90,14 @@ impl Pacer {
 
     /// Before each piece of a file is written.
     pub fn writing(&mut self, bytes: u64) -> Result<()> {
-        if matches!(self, Self::On { granted, .. } if *granted < bytes) {
-            self.before(CHECK_EVERY.max(bytes))?;
+        let cost = bytes + bytes / 256 + PIECE_OVERHEAD;
+        // not more than this piece: an open file cannot be uploaded, so waiting for room for more
+        // than it still needs could wait for ever
+        if matches!(self, Self::On { granted, .. } if *granted < cost) {
+            self.before(cost)?;
         }
         if let Self::On { granted, .. } = self {
-            *granted = granted.saturating_sub(bytes);
+            *granted = granted.saturating_sub(cost);
         }
         Ok(())
     }
@@ -301,7 +306,6 @@ mod tests {
     fn does_not_wait_without_need_or_without_hope() {
         let (mut ready, left) = pacer(vec![(Ok((70, 1000)), Ok(10))]);
         ready.before(20).unwrap();
-        ready.writing(20).unwrap();
         assert_eq!(left.borrow().len(), 1);
         let (mut hopeless, _) = pacer(vec![(Ok((70, 100)), Ok(0))]);
         hopeless.before(51).unwrap_err();
@@ -310,18 +314,26 @@ mod tests {
 
     #[test]
     fn a_large_file_is_checked_on_the_way() {
-        let size = 1 << 40;
-        let enough = 50 + CHECK_EVERY;
+        const MIB: u64 = 1 << 20;
+        let free = |above_reserve| (Ok((50 + above_reserve, 1 << 40)), Ok(0));
         let (mut pacer, left) = pacer(vec![
-            (Ok((enough, size)), Ok(0)),
-            (Ok((enough - 1, size)), Ok(0)), // the next piece would touch the reserve
-            (Ok((enough, size)), Ok(0)),
+            free(70 * MIB),
+            free(6 * MIB),
+            free(10), // the next piece would touch the reserve
+            free(2 * MIB),
         ]);
-        pacer.before(CHECK_EVERY).unwrap();
-        pacer.writing(CHECK_EVERY).unwrap();
-        assert_eq!(left.borrow().len(), 3, "this much was granted");
+        pacer.before(65 * MIB).unwrap();
+        for _ in 0..63 {
+            pacer.writing(MIB).unwrap();
+        }
+        // a new look: what is left of the file fits, although not another 64 MiB
         left.borrow_mut().pop_front();
-        pacer.writing(1).unwrap();
+        for _ in 0..5 {
+            pacer.writing(MIB).unwrap();
+        }
+        assert_eq!(left.borrow().len(), 3, "there was no need to wait");
+        left.borrow_mut().pop_front();
+        pacer.writing(MIB).unwrap();
         assert_eq!(left.borrow().len(), 1);
     }
 }

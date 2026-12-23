@@ -3,7 +3,7 @@ use crate::decisions::{quoted, Decision, Decisions, Resolved, HEADER};
 use crate::error::{Context, Error, Result};
 use crate::git::Git;
 use crate::hash::hash_text;
-use crate::projects::{classify, Bucket, Project, Question};
+use crate::projects::{classify, Bucket, Classified, Project, Question};
 use crate::report::{self, REPORT_FILE};
 use crate::state::{check_apart, State};
 use crate::totals::{show, ShownSize};
@@ -84,9 +84,7 @@ pub fn scan(state: &State, options: &ScanOptions) -> Result<Plan> {
         .iter()
         .map(|p| p.replace('/', r"\").trim_matches('\\').to_owned())
         .collect();
-    let (questions, notes) = not_in_source(&not_synced, &entries, &decisions);
-    classified.questions.extend(questions);
-    classified.notes.extend(notes);
+    unsettled(&not_synced, &decisions, &mut classified);
     let entries: Vec<PlannedEntry> = entries
         .into_iter()
         .zip(classified.buckets)
@@ -144,51 +142,52 @@ fn plan_id(header: &str) -> String {
     hash_text(header)[..12].to_owned()
 }
 
-/// What is known about things that are not in the source: folders the old client does not sync must
-/// be settled one by one, whatever the totals say.
-fn not_in_source(
-    not_synced: &[String],
-    entries: &[Entry],
-    decisions: &Resolved,
-) -> (Vec<Question>, Vec<String>) {
-    let (mut questions, mut notes) = (Vec::new(), Vec::new());
-    let listed: HashSet<String> = not_synced.iter().map(|p| fold(p)).collect();
-    let there: HashSet<String> = entries
-        .iter()
-        .map(|e| fold(&e.path))
-        .filter(|p| listed.contains(p))
-        .collect();
-    for path in not_synced.iter().filter(|p| !there.contains(&fold(p))) {
-        let same = |(other, _): &&(String, Decision)| fold(other) == fold(path);
-        match decisions.missing.iter().find(same) {
-            Some((_, decision)) if decision.leaves_out() => notes.push(format!(
+/// Folders the old client does not sync must be settled one by one, whatever the totals say and even
+/// if there is a folder with that name: it can be an empty stand-in. And no `?` is ever passed over.
+fn unsettled(not_synced: &[String], decisions: &Resolved, classified: &mut Classified) {
+    let mut asked: HashSet<String> = classified.questions.iter().map(|q| fold(&q.path)).collect();
+    let mut ask = |path: &str, reason: &str| {
+        if asked.insert(fold(path)) {
+            classified.questions.push(Question {
+                path: path.to_owned(),
+                reason: reason.to_owned(),
+            });
+        }
+    };
+    for path in not_synced {
+        let mut decided = decisions.all().filter(|(p, _)| fold(p) == fold(path));
+        if decided.any(|(_, d)| d.leaves_out()) {
+            classified.notes.push(format!(
                 "`{path}` is not synced by the old client and stays behind: decided by the owner."
-            )),
-            Some((_, Decision::Open)) => {} // below
-            _ => questions.push(Question {
-                path: path.clone(),
-                reason: "the old client does not sync it: sync it and scan again, or decide \
-                         `exclude`"
-                    .into(),
-            }),
+            ));
+        } else {
+            ask(
+                path,
+                "the old client does not sync it: sync it and scan again without naming it, or \
+                 decide `exclude`",
+            );
         }
     }
+    let mut open: Vec<&str> = decisions
+        .all()
+        .filter(|(_, d)| *d == Decision::Open)
+        .map(|(p, _)| p)
+        .collect();
+    open.sort_unstable();
+    for path in open {
+        ask(
+            path,
+            "is still undecided: decide, or delete the line if the question is settled",
+        );
+    }
     for (path, decision) in &decisions.missing {
-        if *decision == Decision::Open {
-            questions.push(Question {
-                path: path.clone(),
-                reason:
-                    "is not in the source: sync it and scan again, decide `exclude`, or delete \
-                         the line if it is gone for good"
-                        .into(),
-            });
-        } else if !listed.contains(&fold(path)) {
-            notes.push(format!(
+        let named = not_synced.iter().any(|p| fold(p) == fold(path));
+        if *decision != Decision::Open && !named {
+            classified.notes.push(format!(
                 "There is a decision about `{path}`, which does not exist in the source."
             ));
         }
     }
-    (questions, notes)
 }
 
 fn blockers(plan: &Plan) -> Vec<String> {

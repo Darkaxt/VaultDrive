@@ -160,6 +160,12 @@ impl Resolved {
     pub fn get(&self, path: &str) -> Option<Decision> {
         self.by_path.get(path).copied()
     }
+
+    /// All decisions, also those about something the source does not have.
+    pub fn all(&self) -> impl Iterator<Item = (&str, Decision)> {
+        let there = self.by_path.iter().map(|(p, d)| (p.as_str(), *d));
+        there.chain(self.missing.iter().map(|(p, d)| (p.as_str(), *d)))
+    }
 }
 
 #[cfg(test)]

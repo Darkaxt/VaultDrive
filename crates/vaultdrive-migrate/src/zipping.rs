@@ -56,7 +56,10 @@ pub fn read_source(
     let mut file = File::open(&path).map_err(unreadable)?;
     let unchanged = |file: &File| -> Result<(), CopyError> {
         let meta = file.metadata().map_err(unreadable)?;
-        if (meta.len(), meta.last_write_time()) == (entry.size, entry.modified) {
+        // Some drives store no time for empty files: listed they are from 1970, opened from now. There
+        // is nothing in them that could have changed.
+        let same_time = entry.size == 0 || meta.last_write_time() == entry.modified;
+        if meta.len() == entry.size && same_time {
             Ok(())
         } else {
             Err(problem("changed since the scan; scan again".into()))

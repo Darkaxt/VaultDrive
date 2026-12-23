@@ -5,7 +5,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, SYSTEMTIME};
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, MoveFileExW, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
 };
@@ -99,6 +99,26 @@ pub fn set_modified(path: &Path, file_time: u64) -> io::Result<()> {
     file.set_times(FileTimes::new().set_modified(system_time(file_time)))
 }
 
+/// 2 January 1980, which every file system can store: some count from the 1st, in local time.
+const YEAR_1980: u64 = (EPOCH_DIFFERENCE + 315_532_800 + 86_400) * TICKS_PER_SECOND;
+
+/// Like `set_modified`, but a file from before 1980 is dated 1980 where the drive refuses its real
+/// time, as Windows does for every WebDAV drive. Returns the time the file has got.
+pub fn set_modified_or_1980(path: &Path, file_time: u64) -> io::Result<u64> {
+    or_1980(file_time, |time| set_modified(path, time))
+}
+
+fn or_1980(wanted: u64, set: impl Fn(u64) -> io::Result<()>) -> io::Result<u64> {
+    match set(wanted) {
+        Err(e)
+            if wanted < YEAR_1980 && e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) =>
+        {
+            set(YEAR_1980).map(|()| YEAR_1980)
+        }
+        result => result.map(|()| wanted),
+    }
+}
+
 /// The local wall clock time, as the old time field of zip files wants it.
 pub fn local_time(file_time: u64) -> Option<SYSTEMTIME> {
     let ft = FILETIME {
@@ -138,6 +158,23 @@ mod tests {
         assert_eq!(unix_seconds(t), Some(5));
         assert!(system_time(0) < UNIX_EPOCH);
         assert_eq!(unix_seconds(0), None);
+    }
+
+    #[test]
+    fn only_a_refused_time_from_before_1980_is_replaced() {
+        let refuse = |code: u32, before: u64| {
+            move |time| match time < before {
+                true => Err(io::Error::from_raw_os_error(code as i32)),
+                false => Ok(()),
+            }
+        };
+        let old = YEAR_1980 - 3600 * TICKS_PER_SECOND;
+        let webdav = || refuse(ERROR_INVALID_PARAMETER, YEAR_1980);
+        assert_eq!(or_1980(old, webdav()).unwrap(), YEAR_1980);
+        assert_eq!(or_1980(YEAR_1980 + 1, webdav()).unwrap(), YEAR_1980 + 1);
+        assert_eq!(or_1980(old, |_| Ok(())).unwrap(), old);
+        assert!(or_1980(old, refuse(5, YEAR_1980)).is_err());
+        assert!(or_1980(YEAR_1980 + 1, refuse(ERROR_INVALID_PARAMETER, u64::MAX)).is_err());
     }
 
     #[test]

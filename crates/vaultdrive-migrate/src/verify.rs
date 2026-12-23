@@ -72,6 +72,17 @@ pub fn verify(
         sampled: Vec::new(),
         problems: Vec::new(),
     };
+    // the source itself, for example, would pass every other check
+    let marker = state.binding()?.and_then(|b| b.marker);
+    let marked = marker.is_some_and(|name| {
+        let there = root.look(&name);
+        there.is_ok_and(|(_, meta)| meta.is_some_and(|m| m.is_file()))
+    });
+    if !marked {
+        let what = "this is not the folder that was copied to: the file that marks it is missing";
+        out.problems
+            .push((target.display().to_string(), what.into()));
+    }
     // what is there may be fine and still not be everything
     if !was_completed(state, &plan)? {
         let what = "the plan was not carried out completely; run `copy` until it says so";

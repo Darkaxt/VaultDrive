@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use vaultdrive_migrate::copy::copy;
+use vaultdrive_migrate::copy::{copy, Options};
 use vaultdrive_migrate::error::{Error, Result};
 use vaultdrive_migrate::pace::{default_accounts, DriveForDesktop, Limits, Pacer};
 use vaultdrive_migrate::plan::{scan, Expected, ScanOptions};
@@ -75,6 +75,10 @@ enum Command {
         /// one option for each file
         #[arg(long, value_name = "PATH")]
         rewrite: Vec<String>,
+        /// Read the whole source again and compare it with what was copied earlier, not only sizes
+        /// and times. Meant for the last run, before the source is given up
+        #[arg(long)]
+        recheck_source: bool,
         /// The target is not uploaded anywhere
         #[arg(long, conflicts_with = "cache_dir")]
         no_pacing: bool,
@@ -149,6 +153,7 @@ fn run(cli: Cli) -> Result<bool> {
             reserve,
             max_pending,
             rewrite,
+            recheck_source,
             no_pacing: _,
         } => {
             let state = State::open(&cli.state)?;
@@ -165,7 +170,11 @@ fn run(cli: Cli) -> Result<bool> {
                     Pacer::on(limits, Box::new(DriveForDesktop::new(cache, accounts)))
                 }
             };
-            let outcome = copy(&state, &target, &approve, &rewrite, &mut pacer)?;
+            let options = Options {
+                rewrite,
+                recheck_source,
+            };
+            let outcome = copy(&state, &target, &approve, &options, &mut pacer)?;
             println!(
                 "{} entries: {} copied, {} zipped, {} left out, {} failed",
                 outcome.total, outcome.copied, outcome.zipped, outcome.excluded, outcome.failed
@@ -179,10 +188,20 @@ fn run(cli: Cli) -> Result<bool> {
             for path in &outcome.set_aside {
                 println!("  set aside on the target: {path}");
             }
+            if !outcome.dated_1980.is_empty() {
+                println!(
+                    "  {} files from before 1980 are dated 1980 on the target, which cannot store \
+                     their time; result.json in the state folder lists them",
+                    outcome.dated_1980.len()
+                );
+            }
             for path in &outcome.leftovers {
                 println!("  on the target from an earlier plan: {path}");
             }
             if outcome.is_complete() {
+                if outcome.source_rechecked {
+                    println!("The contents of the whole source were compared.");
+                }
                 println!("Copied. Now lock and unlock the vault and run `verify`.");
             } else {
                 println!("NOT complete. Settle the points above, then `scan` and `copy` again.");

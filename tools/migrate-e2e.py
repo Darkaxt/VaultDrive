@@ -87,6 +87,9 @@ def fill():
     for i in range(150):
         put(f"documents/{i % 10}/paper {i}.txt", rnd.randbytes(rnd.randrange(60_000)))
     put("documents/empty.txt", b"")
+    os.utime(source / "documents/empty.txt", (0, 0))  # some drives list empty files as from 1970
+    put("documents/undated.txt", b"from 1975")
+    os.utime(source / "documents/undated.txt", (157766400, 157766400))
     put("documents/exactly one chunk.bin", rnd.randbytes(32768))
     put("documents/Übergrößenträger " + "n" * 200 + ".txt", b"long name")
     put("documents/日本語 😀.txt", b"names")
@@ -119,7 +122,12 @@ with Mounted():
                 process.wait()
                 kills += 1
         print("killed" if process.returncode else "finished", flush=True)
-    run(0, *copy)
+    if "  2 files from before 1980" not in run(0, *copy):
+        sys.exit("the files that Windows cannot date over WebDAV were not reported")
+    before = journal.read_bytes()
+    run(0, *copy, "--recheck-source")
+    if journal.read_bytes() != before:
+        sys.exit("a complete copy was written again")
     if kills != 2:
         sys.exit("the copy was not interrupted")
     if list(pathlib.Path(drive).rglob("*.part")):

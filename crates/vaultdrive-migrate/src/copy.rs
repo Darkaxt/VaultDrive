@@ -12,7 +12,9 @@ use crate::state::{check_apart, State};
 use crate::totals::show;
 use crate::tree::Tree;
 use crate::walk::{is_inside, join, name_of, parent_of, walk, Entry, Kind};
-use crate::win::{rename_noreplace, set_modified, verbatim, TICKS_PER_SECOND};
+use crate::win::{
+    rename_noreplace, set_modified, set_modified_or_1980, verbatim, TICKS_PER_SECOND,
+};
 use crate::zipping::{read_source, write_zip, CopyError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -66,6 +68,10 @@ pub struct Outcome {
     pub leftovers: Vec<String>,
     /// Files of the target that made room, with their new names.
     pub set_aside: Vec<String>,
+    /// Files from before 1980 on a target that cannot store that; they are dated 1980 there.
+    pub dated_1980: Vec<String>,
+    /// Whether everything was compared with the contents of the source, not only what was new.
+    pub source_rechecked: bool,
 }
 
 impl Outcome {
@@ -138,6 +144,15 @@ impl Progress {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct Options {
+    /// Targets whose file makes room if it is not what it should be.
+    pub rewrite: Vec<String>,
+    /// Read the source again for what was copied earlier. Size and time do not show if somebody
+    /// replaced a file by another one with the same size and time.
+    pub recheck_source: bool,
+}
+
 /// What tells a file apart from what somebody else may put in its place.
 #[derive(PartialEq, Eq)]
 struct Seen {
@@ -163,8 +178,7 @@ struct Copier<'a> {
     pacer: &'a mut Pacer,
     progress: Progress,
     buf: Vec<u8>,
-    /// Targets whose file makes room if it is not what it should be.
-    rewrite: &'a [String],
+    options: &'a Options,
     set_aside: Vec<String>,
 }
 
@@ -172,7 +186,7 @@ pub fn copy(
     state: &State,
     target: &Path,
     approved: &str,
-    rewrite: &[String],
+    options: &Options,
     pacer: &mut Pacer,
 ) -> Result<Outcome> {
     let plan = Plan::load(state)?;
@@ -204,7 +218,7 @@ pub fn copy(
         let mut files = units.iter().filter(|u| !matches!(u, Unit::Folder(_)));
         files.any(|u| u.target() == path)
     };
-    if let Some(unknown) = rewrite.iter().find(|p| !is_file(p)) {
+    if let Some(unknown) = options.rewrite.iter().find(|p| !is_file(p)) {
         return Err(Error::new(format!(
             "`{unknown}` is not a file of this plan on the target"
         )));
@@ -222,7 +236,7 @@ pub fn copy(
             told: Instant::now(),
         },
         buf: buffer(),
-        rewrite,
+        options,
         set_aside: Vec::new(),
     };
     copier.recognise_target(state)?;
@@ -290,6 +304,15 @@ pub fn copy(
         .collect();
     outcome.leftovers.sort();
     outcome.set_aside = copier.set_aside;
+    let files = units.iter().filter(|u| !matches!(u, Unit::Folder(_)));
+    outcome.dated_1980 = files
+        .filter(|u| {
+            let record = copier.journal.current(u);
+            record.is_some_and(|r| r.modified != newest(u))
+        })
+        .map(|u| u.target().to_owned())
+        .collect();
+    outcome.source_rechecked = options.recheck_source;
     Receipt::write(state, &plan, Some(&outcome))?;
     Ok(outcome)
 }
@@ -310,7 +333,8 @@ impl Copier<'_> {
         };
         let marker = self.target.root().join(name);
         match std::fs::symlink_metadata(&marker) {
-            Ok(_) => return Ok(()),
+            Ok(meta) if meta.is_file() => return Ok(()),
+            Ok(_) => return Err(Error::new("the file that marks the target was replaced")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).context("cannot read the target"),
         }
@@ -386,30 +410,42 @@ impl Copier<'_> {
                     "a folder or link with its name is on the target".into(),
                 ));
             }
-            let rewrite = self.rewrite.iter().any(|p| p == name);
+            let rewrite = self.options.rewrite.iter().any(|p| p == name);
             let current = self.journal.current(unit).cloned();
+            let mut replaced_in_source = false;
             if let Some(record) = &current {
+                if self.options.recheck_source {
+                    replaced_in_source = !self.source_has(unit, record)?;
+                }
                 if meta.len() == record.size
                     && same_time(meta.last_write_time(), record.modified)
                     && !rewrite
+                    && !replaced_in_source
                 {
                     self.progress.add(unit.bytes());
                     return Ok(());
                 }
             }
             let on_target = self.hash(&path);
-            match (&on_target, &current, self.journal.last(name)) {
-                (Ok(hash), Some(record), _) if *hash == record.sha256 => {
-                    set_modified(&path, record.modified).map_err(|e| self.target_problem(&e))?;
-                    self.progress.add(unit.bytes());
-                    return Ok(());
-                }
-                (Ok(hash), _, Some(last)) if *hash == last.sha256 && !last.adopted => {
+            // The time of a file that is there is never set: through a hard link that could be a
+            // file of the source. Ours is written again instead.
+            let good = |r: &Record| {
+                on_target.as_ref().is_ok_and(|hash| *hash == r.sha256)
+                    && same_time(meta.last_write_time(), r.modified)
+            };
+            if !replaced_in_source && current.as_ref().is_some_and(good) {
+                self.progress.add(unit.bytes());
+                return Ok(());
+            }
+            match (&on_target, self.journal.last(name)) {
+                (Ok(hash), Some(last)) if *hash == last.sha256 && !last.adopted => {
                     replace = Some(Seen::of(&meta));
                 }
                 _ if rewrite => self.set_aside(name, &path)?,
-                (Ok(hash), ..) => return self.adopt(unit, &path, hash.clone()),
-                (Err(e), ..) => {
+                (Ok(hash), _) => {
+                    return self.adopt(unit, meta.last_write_time(), hash.clone());
+                }
+                (Err(e), _) => {
                     return Err(match self.target_problem(e) {
                         Problem::Unit(_) => Problem::Unit(format!(
                             "what is on the target cannot be read ({e}); to write it again: \
@@ -421,7 +457,7 @@ impl Copier<'_> {
             }
         }
         self.settle()?;
-        let overhead = UNIT_OVERHEAD + unit.entries() * MEMBER_OVERHEAD + unit.bytes() / 1000;
+        let overhead = UNIT_OVERHEAD + unit.entries() * MEMBER_OVERHEAD + unit.bytes() / 100;
         self.pacer.before(unit.bytes() + overhead)?;
         let part = join(parent_of(name), &format!("{}.part", random_name()));
         self.journal.append(Event::Staged { part: part.clone() })?;
@@ -443,6 +479,26 @@ impl Copier<'_> {
         result
     }
 
+    /// Whether the source still has the contents that were copied.
+    fn source_has(&mut self, unit: &Unit, record: &Record) -> Step<bool> {
+        let files: Vec<(&Entry, &str)> = match unit {
+            Unit::Folder(entry) | Unit::File(entry) => vec![(entry, &record.sha256)],
+            Unit::Zip { members, .. } => {
+                let hashes = record.members.iter().map(|m| m.sha256.as_str());
+                let pairs = members.iter().copied().zip(hashes);
+                pairs.filter(|(entry, _)| !entry.is_dir()).collect()
+            }
+        };
+        for (entry, sha256) in files {
+            let (sink, buf) = (&mut io::sink(), &mut self.buf);
+            let read = read_source(&mut self.source, entry, sink, buf, &mut |_| {});
+            if read.map_err(|e| self.problem(e))? != sha256 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Something is in the way and the owner wants it out of the way. It is kept under another name.
     fn set_aside(&mut self, name: &str, path: &Path) -> Step<()> {
         for n in 1.. {
@@ -459,8 +515,9 @@ impl Copier<'_> {
         Ok(())
     }
 
-    /// Somebody else's file is where this one belongs. It is only accepted if it is the same.
-    fn adopt(&mut self, unit: &Unit, path: &Path, on_target: String) -> Step<()> {
+    /// Somebody else's file is where this one belongs. It is only accepted if it is the same, with
+    /// the same time, and is not touched.
+    fn adopt(&mut self, unit: &Unit, modified: u64, on_target: String) -> Step<()> {
         let other = || {
             Problem::Unit(format!(
                 "something else is already there on the target; to set it aside and write the \
@@ -468,8 +525,9 @@ impl Copier<'_> {
                 unit.target()
             ))
         };
-        let Unit::File(entry) = unit else {
-            return Err(other());
+        let entry = match unit {
+            Unit::File(entry) if same_time(modified, entry.modified) => entry,
+            _ => return Err(other()),
         };
         let read = read_source(
             &mut self.source,
@@ -481,7 +539,6 @@ impl Copier<'_> {
         if read.map_err(|e| self.problem(e))? != on_target {
             return Err(other());
         }
-        set_modified(path, entry.modified).map_err(|e| self.target_problem(&e))?;
         self.progress.add(entry.size);
         self.journal.append(Event::Adopted(Record {
             target: unit.target().to_owned(),
@@ -541,11 +598,12 @@ impl Copier<'_> {
         &mut self,
         part: &Path,
         path: &Path,
-        record: Record,
+        mut record: Record,
         seen: Option<Seen>,
     ) -> Step<()> {
-        let modified = record.modified;
-        set_modified(part, modified).map_err(|e| self.target_problem(&e))?;
+        let modified = set_modified_or_1980(part, record.modified);
+        let modified = modified.map_err(|e| self.target_problem(&e))?;
+        record.modified = modified;
         self.journal.append(Event::Prepared(record))?;
         let renamed = match seen {
             None => rename_noreplace(part, path),
@@ -617,7 +675,8 @@ fn newest(unit: &Unit) -> u64 {
 }
 
 /// Lists the source once more: what is new, gone or changed since the scan was not copied as it is
-/// now. Changes inside folders that are left out do not matter.
+/// now. Changes inside folders that are left out do not matter, but everything must still be on this
+/// computer.
 fn drift(plan: &Plan) -> Result<Vec<String>> {
     let now = walk(plan.source()).context("cannot read the source again")?;
     let mut planned: HashMap<&str, (&Entry, bool)> = plan
@@ -631,6 +690,9 @@ fn drift(plan: &Plan) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut ignored: HashSet<&str> = HashSet::new();
     for entry in &now {
+        if entry.online_only {
+            out.push(format!("only online: {}", entry.path));
+        }
         let state = |e: &Entry| {
             (
                 e.kind,

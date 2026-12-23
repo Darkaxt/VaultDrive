@@ -20,6 +20,7 @@ pub struct Record {
     /// The state of the source it was made from.
     pub stamp: String,
     pub size: u64,
+    /// The time the file on the target was given.
     pub modified: u64,
     pub sha256: String,
     /// What is in it, if it is the zip of a project.

@@ -5,7 +5,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use vaultdrive_migrate::copy::{copy, Outcome, OWN_PREFIX};
+use vaultdrive_migrate::copy::{copy, Options, Outcome, OWN_PREFIX};
 use vaultdrive_migrate::journal::JOURNAL_FILE;
 use vaultdrive_migrate::pace::{sqlite, Gauge, Limits, Pacer};
 use vaultdrive_migrate::plan::{scan, Expected, Plan, ScanOptions, DECISIONS_FILE};
@@ -16,7 +16,7 @@ use vaultdrive_migrate::tree::Tree;
 use vaultdrive_migrate::verify::{verify, Verification};
 use vaultdrive_migrate::walk::{walk, Entry, Kind};
 use vaultdrive_migrate::win::{set_modified, verbatim};
-use vaultdrive_migrate::zipping::{check_zip, write_zip};
+use vaultdrive_migrate::zipping::{check_zip, read_source, write_zip};
 
 struct Setup {
     _dir: tempfile::TempDir,
@@ -37,6 +37,14 @@ impl Setup {
             state: at("state"),
             _dir: dir,
         }
+    }
+
+    /// Puts a file on the target that has the time of the source.
+    fn plant(&self, path: &str, contents: &str) {
+        let file = self.target.join(path);
+        fs::write(&file, contents).unwrap();
+        let like = fs::metadata(self.source.join(path)).unwrap();
+        set_modified(&file, like.last_write_time()).unwrap();
     }
 
     /// Writes a file with a time that differs from file to file.
@@ -89,9 +97,12 @@ impl Setup {
         rewrite: &[&str],
         pacer: &mut Pacer,
     ) -> Result<Outcome, String> {
+        let options = Options {
+            rewrite: rewrite.iter().map(|p| p.to_string()).collect(),
+            recheck_source: false,
+        };
         let state = State::open(&self.state).unwrap();
-        let rewrite: Vec<String> = rewrite.iter().map(|p| p.to_string()).collect();
-        copy(&state, &self.target, &plan.id, &rewrite, pacer).map_err(|e| e.to_string())
+        copy(&state, &self.target, &plan.id, &options, pacer).map_err(|e| e.to_string())
     }
 
     /// Names on the target, without the file that marks it.
@@ -326,10 +337,10 @@ fn copies_everything_and_proves_it() {
     let plan = s.scan();
     assert!(is_excluded(&plan, "junction"));
     assert_eq!(s.verify(None).problems.len() as u64, {
-        // nothing is there yet: every file and every folder that is not in a zip, both zips, and
-        // the plan as a whole
+        // nothing is there yet: every file and every folder that is not in a zip, both zips,
+        // the plan as a whole and the mark of the target
         let copied = plan.entries.iter().filter(|e| e.bucket == Bucket::Copy);
-        copied.count() as u64 + 3
+        copied.count() as u64 + 4
     });
     let outcome = s.copy(&plan).unwrap();
     assert!(outcome.is_complete(), "{outcome:?}");
@@ -411,7 +422,7 @@ fn nothing_foreign_on_the_target_is_replaced() {
     s.write("same.txt", "same");
     s.write("other.txt", "mine");
     s.write("p\\Cargo.toml", "");
-    fs::write(s.target.join("same.txt"), "same").unwrap();
+    s.plant("same.txt", "same");
     fs::write(s.target.join("other.txt"), "theirs").unwrap();
     fs::write(s.target.join("p.zip"), "theirs").unwrap();
     let plan = s.scan();
@@ -447,7 +458,14 @@ fn changes_in_the_source_are_noticed_and_a_new_plan_carries_them_over() {
     let plan = s.scan();
     assert_ne!(plan.id, old, "a changed plan needs a new approval");
     let state = State::open(&s.state).unwrap();
-    copy(&state, &s.target, &old, &[], &mut Pacer::Off).unwrap_err();
+    copy(
+        &state,
+        &s.target,
+        &old,
+        &Options::default(),
+        &mut Pacer::Off,
+    )
+    .unwrap_err();
     drop(state);
     assert!(s.copy(&plan).unwrap().is_complete());
     assert_eq!(fs::read(s.target.join("b.txt")).unwrap(), b"second one");
@@ -498,13 +516,20 @@ fn the_folders_must_lie_apart_and_one_helper_works_at_a_time() {
     let inside = s.source.join("inside");
     fs::create_dir(&inside).unwrap();
     for target in [&inside, &s.source, &s.state] {
-        assert!(copy(&state, target, &plan.id, &[], &mut Pacer::Off).is_err());
+        assert!(copy(
+            &state,
+            target,
+            &plan.id,
+            &Options::default(),
+            &mut Pacer::Off
+        )
+        .is_err());
     }
     assert!(copy(
         &state,
         &s.target.join("missing"),
         &plan.id,
-        &[],
+        &Options::default(),
         &mut Pacer::Off
     )
     .is_err());
@@ -592,7 +617,7 @@ fn a_state_folder_has_one_source_and_one_target() {
 fn an_equal_file_of_somebody_else_stays_theirs() {
     let s = Setup::new();
     s.write("same.txt", "same");
-    fs::write(s.target.join("same.txt"), "same").unwrap();
+    s.plant("same.txt", "same");
     fs::write(s.target.join(".vaultdrive-migrate.part"), "theirs").unwrap();
     assert!(s.copy(&s.scan()).unwrap().is_complete());
     s.write("same.txt", "changed in the source");
@@ -615,6 +640,99 @@ fn an_equal_file_of_somebody_else_stays_theirs() {
         "same.txt.set-aside-1",
     ];
     assert_eq!(s.on_target(), on_target);
+}
+
+#[test]
+fn a_hard_link_on_the_target_does_not_lead_into_the_source() {
+    let s = Setup::new();
+    s.write("a", "equal");
+    s.write("longer name", "equal");
+    // on the target `a` is another name of a file of the source, with that one's time
+    fs::hard_link(s.source.join("longer name"), s.target.join("a")).unwrap();
+    let before = snapshot(&s.source);
+    let plan = s.scan();
+    let outcome = s.copy(&plan).unwrap();
+    assert_eq!(outcome.failures.len(), 1, "{outcome:?}");
+    assert!(outcome.drift.is_empty() && snapshot(&s.source) == before);
+    let outcome = s.copy_with(&plan, &["a"], &mut Pacer::Off).unwrap();
+    assert!(outcome.is_complete() && s.verify(None).passed());
+
+    // a file of ours that got another time is written again, not changed in place
+    let ours = s.target.join("a");
+    fs::hard_link(&ours, s.source.join("a.link")).unwrap();
+    set_modified(&ours, 1 << 56).unwrap();
+    s.copy(&plan).unwrap();
+    let time = |path: &Path| fs::metadata(path).unwrap().last_write_time();
+    assert_eq!(time(&s.source.join("a.link")), 1 << 56);
+    assert_eq!(time(&ours), time(&s.source.join("a")));
+}
+
+#[test]
+fn a_recheck_finds_contents_replaced_under_the_same_size_and_time() {
+    let s = Setup::new();
+    let all = ["a", "b", "p\\Cargo.toml", "p\\src"];
+    for path in all {
+        s.write(path, "old");
+    }
+    s.plant("b", "old"); // somebody else's: compared, but not replaced
+    let plan = s.scan();
+    let run = |recheck_source| {
+        let state = State::open(&s.state).unwrap();
+        let options = Options {
+            recheck_source,
+            ..Default::default()
+        };
+        copy(&state, &s.target, &plan.id, &options, &mut Pacer::Off).unwrap()
+    };
+    assert!(run(false).is_complete());
+    let before = snapshot(&s.target);
+    let outcome = run(true);
+    assert!(outcome.is_complete() && outcome.source_rechecked);
+    assert!(snapshot(&s.target) == before, "nothing had to be written");
+
+    for path in all {
+        s.write(path, "new"); // same length, same time
+    }
+    let outcome = run(true);
+    assert_eq!(outcome.failures.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.failures[0].0, "b");
+    assert_eq!(fs::read(s.target.join("a")).unwrap(), b"new");
+    s.write("b", "old");
+    s.write("p\\src", "NEW");
+    let zip = fs::read(s.target.join("p.zip")).unwrap();
+    assert!(run(true).is_complete());
+    assert!(fs::read(s.target.join("p.zip")).unwrap() != zip);
+    assert!(s.verify(None).passed());
+}
+
+#[test]
+fn the_time_of_an_empty_file_does_not_matter() {
+    let s = Setup::new();
+    for (contents, accepted) in [("", true), ("x", false)] {
+        s.write("file", contents);
+        let mut entry = walk(&s.source).unwrap().remove(0);
+        entry.modified -= 1;
+        let mut tree = Tree::new(s.source.clone());
+        let mut buf = [0; 16];
+        let read = read_source(&mut tree, &entry, &mut Vec::new(), &mut buf, &mut |_| {});
+        assert_eq!(read.is_ok(), accepted, "{contents}");
+    }
+}
+
+#[test]
+fn only_the_target_itself_can_be_verified() {
+    let mut s = Setup::new();
+    s.write("doc", "contents");
+    assert!(s.copy(&s.scan()).unwrap().is_complete());
+    assert!(s.verify(None).passed());
+    let target = s.target.clone();
+    fs::write(target.join("doc"), "short").unwrap();
+    assert!(!s.verify(None).passed());
+    s.target = s.source.clone();
+    assert!(!s.verify(None).passed());
+    s.target = s._dir.path().join("link to the source");
+    junction(&s.target, &s.source);
+    assert!(!s.verify(None).passed());
 }
 
 /// What a kill between two steps leaves, made by hand.
@@ -755,7 +873,7 @@ fn what_is_not_there_must_be_settled() {
     assert!(s.scan().header.blockers.is_empty());
 
     let waived = || Expected::Waived("test".into());
-    let plan = s.scan_with(waived(), &["Old/Photos", "a"]).unwrap();
+    let plan = s.scan_with(waived(), &["Old/Photos"]).unwrap();
     assert_eq!(plan.header.blockers.len(), 1);
     // it stays a question if the next scan does not mention it
     assert_eq!(s.scan().header.blockers.len(), 1);
@@ -764,11 +882,27 @@ fn what_is_not_there_must_be_settled() {
     s.decide(&decisions.replace("? Old", "exclude Old"));
     let plan = s.scan_with(waived(), &["Old/Photos"]).unwrap();
     assert!(plan.header.blockers.is_empty(), "{:?}", plan.header);
+    // an empty stand-in for a folder that is not synced settles nothing
+    fs::create_dir(s.source.join("stub")).unwrap();
+    s.decide("? stub");
+    assert_eq!(s.scan().header.blockers.len(), 1);
+    s.decide("");
+    let plan = s.scan_with(waived(), &["stub"]).unwrap();
+    assert_eq!(plan.header.blockers.len(), 1);
+    s.decide("exclude stub");
+    let plan = s.scan_with(waived(), &["stub"]).unwrap();
+    assert!(plan.header.blockers.is_empty() && is_excluded(&plan, "stub"));
     // a file that is offloaded after the scan is not downloaded
     s.decide("");
     let plan = s.scan();
     attrib("+O");
     assert!(s.copy(&plan).unwrap().failures[0].1.contains("only online"));
+    attrib("-O");
+    assert!(s.copy(&plan).unwrap().is_complete());
+    // nor does an earlier copy hide it
+    attrib("+O");
+    assert_eq!(s.copy(&plan).unwrap().drift, ["only online: online"]);
+    assert!(!s.verify(None).passed());
     attrib("-O");
 }
 

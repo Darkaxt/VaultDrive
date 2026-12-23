@@ -16,6 +16,10 @@ arrived. The source is only ever read.
    same command goes on. It waits while the upload is behind or the cache disk of Drive for Desktop
    gets full. It never replaces anything it did not write itself; `--rewrite PATH` sets such a file
    aside under another name. A file `.vaultdrive-migrate-…` marks the target; delete it at the end.
+   What was copied earlier is recognised by size and time. Before you give up the source, run it once
+   with `--recheck-source`: that reads the whole source again and compares the contents.
+   Windows cannot store times before 1980 on a WebDAV drive; such files are dated 1980 there, and
+   `copy` says how many. Their contents are the same.
 3. Lock and unlock the vault, then `verify` reads every file back, also inside the zips. It passes
    only if `copy` had carried out the same plan completely. Repeat it
    with another program or on another computer (copy the state folder there); `--sample N` checks N
