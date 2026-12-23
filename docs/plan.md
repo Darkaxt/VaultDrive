@@ -9,7 +9,7 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 |---|---|---|
 | 0 Measure Drive for Desktop | #17 | COMPLETE |
 | 1 vaultdrive-core | #18 | COMPLETE |
-| 2 vaultdrive-migrate | #19 | ACTIVE |
+| 2 vaultdrive-migrate | #19 | COMPLETE |
 | 3 Read-only mount | #20 | planned |
 | 4 Read/write + write safety | #21 | planned |
 | 5 Live changes + conflicts | #22 | planned |
@@ -105,3 +105,7 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 - Finding (end to end, then measured with twelve dates): Windows refuses every time before 1980 (local time) on a WebDAV drive (error 87), with and without contents, and the copy counted such a file as failed at every run. The real source has 76 such files, all empty; 1,398 more are from local midnight of 1 January 1980 and are accepted. Ruling: where the target refuses such a time, and only then, the file is dated 2 January 1980 (UTC), which is in 1980 in every time zone; the journal keeps the time it was given, `copy` reports the number and `result.json` the names - contents matter more than a date no drive letter over WebDAV can hold - cost: those files show 1980 on such a target; a target that stores the time gets the real one.
 - Evidence for the source sent to the third audit round (2026-12-23), gated: 13 unit and 30 integration tests passed, clippy clean with `-D warnings`, release build; `tools/migrate-e2e.py`, now with an undated empty file, a file from 1975 and a `--recheck-source` run that writes nothing, passed on a local disk and on the streaming drive. A trial copy of two real folders to a scratch folder (1,657 files, among them undated and 1980 ones; built before the date fallback, which this target does not need) with `--recheck-source` and `verify`: 0 problems; the source was only read.
 - Third round by Astra 6.3 at 0d081b1: BLOCK; #33, #36 and #44 resolved, #42 open for two sibling folders whose names differ only in composed characters: a decision about one settled the other. Cause: decisions were matched partly exactly, partly by the folded name. Ruling: a path the owner gives (a decision, `--not-synced`) means the entry written exactly like it, everywhere; if the source has it only in another spelling, the scan stops and shows that spelling - a decision must never be redirected - cost: the owner copies names exactly; two such siblings of which one is absent need a rename.
+- Evidence for the final source (1a6bbf9, 2026-12-23), gated: 13 unit and 31 integration tests passed, clippy clean with `-D warnings`, release build; `tools/migrate-e2e.py` passed on a local disk and on the streaming drive (two kills, resume, recheck, remount, 564 files read back with 0 problems, health check, damaged byte found). The two long tests passed at 0d081b1; what they cover has not changed since.
+- Audited by Astra 6.3 at 1a6bbf9: AUTHORIZE (13 findings fixed, 0 declined; #46 tracked).
+- Tracked deferrals → Stage 8 (#25), besides those above: the final `copy --recheck-source`, and a check that a vault mounted through WinFsp keeps times (none was installed; the date fallback was seen only on WebDAV).
+- Stage-closure assessment after the fixes: paths of the owner have one identity rule, the journal is the only record of what was written; the only debt is #46. No consolidation stage. COMPLETE.
