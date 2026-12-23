@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Generates reference vaults with cryptofs and verifies foreign vaults with it.
  * From cryptomator-cli (https://github.com/rfoerthe/cryptomator-cli), which used cryptofs 2.10.0; `accept` and `android` are new.
- * Usage: Gen gen <outputDir> | Gen broken <outputDir> | Gen android <outputDir> | Gen verify <vaultDir> <passphrase> | Gen accept <dir>
+ * Usage: Gen gen <outputDir> | Gen broken <outputDir> | Gen android <outputDir> | Gen verify <vaultDir> <passphrase> | Gen accept <dir> | Gen health <vaultDir> | Gen mount <vaultDir> <X:>
  * Each vault uses passphrase "test-password-123"; its masterkey is SHA-512(name) so regeneration only changes nonces.
  */
 public final class Gen {
@@ -72,10 +72,14 @@ public final class Gen {
             System.out.println("generated " + AndroidVault.NAME);
         } else if (argv.size() == 3 && argv.get(0).equals("verify")) {
             System.exit(verify(Path.of(argv.get(1)), argv.get(2)));
+        } else if (argv.size() == 3 && argv.get(0).equals("mount")) {
+            MountedVault.run(Path.of(argv.get(1)), Path.of(argv.get(2)));
+        } else if (argv.size() == 2 && argv.get(0).equals("health")) {
+            System.exit(health(Path.of(argv.get(1))));
         } else if (argv.size() == 2 && argv.get(0).equals("accept")) {
             System.exit(accept(Path.of(argv.get(1))));
         } else {
-            System.err.println("usage: Gen gen <outputDir> | Gen broken <outputDir> | Gen android <outputDir> | Gen verify <vaultDir> <passphrase> | Gen accept <dir>");
+            System.err.println("usage: Gen gen <outputDir> | Gen broken <outputDir> | Gen android <outputDir> | Gen verify <vaultDir> <passphrase> | Gen accept <dir> | Gen health <vaultDir> | Gen mount <vaultDir> <X:\\>");
             System.exit(2);
         }
     }
@@ -116,6 +120,41 @@ public final class Gen {
      * by VaultDrive and the {@code expected.json} tree it should have. The health checks run first, on the untouched
      * vault, and may report nothing but GOOD; then the tree cryptofs reads has to equal the expected one.
      */
+    private static void checkHealth(Path vault, VaultConfig config, Masterkey masterkey, Cryptor cryptor,
+                                    AtomicInteger good, List<String> problems) {
+        var checks = HealthCheck.allChecks();
+        if (checks.size() < 3) {
+            problems.add("only " + checks.size() + " health checks found");
+        }
+        for (HealthCheck check : checks) {
+            check.check(vault, config, masterkey, cryptor, result -> {
+                if (result.getSeverity() == DiagnosticResult.Severity.GOOD) {
+                    good.incrementAndGet();
+                } else {
+                    problems.add(check.name() + " " + result.getSeverity() + ": " + result);
+                }
+            });
+        }
+    }
+
+    /** Runs Cryptomator's health checks on one vault. */
+    static int health(Path vault) throws Exception {
+        AtomicInteger good = new AtomicInteger();
+        List<String> problems = new ArrayList<>();
+        var access = new MasterkeyFileAccess(new byte[0], new SecureRandom());
+        try (Masterkey masterkey = access.load(vault.resolve("masterkey.cryptomator"), PASSPHRASE)) {
+            var config = VaultConfig.decode(Files.readString(vault.resolve("vault.cryptomator")))
+                    .verify(masterkey.getEncoded(), 8);
+            try (Cryptor cryptor = CryptorProvider.forScheme(config.getCipherCombo()).provide(masterkey.copy(), new SecureRandom())) {
+                checkHealth(vault, config, masterkey, cryptor, good, problems);
+            }
+        }
+        problems.forEach(p -> System.out.println("  " + p));
+        boolean ok = problems.isEmpty() && good.get() > 0;
+        System.out.println(good + " good health results, " + problems.size() + " problems: " + (ok ? "HEALTHY" : "NOT HEALTHY"));
+        return ok ? 0 : 1;
+    }
+
     static int accept(Path root) throws Exception {
         List<Path> cases = new ArrayList<>();
         try (var stream = Files.newDirectoryStream(root, Files::isDirectory)) {
@@ -132,19 +171,7 @@ public final class Gen {
                 var config = VaultConfig.decode(Files.readString(vault.resolve("vault.cryptomator")))
                         .verify(masterkey.getEncoded(), 8);
                 try (Cryptor cryptor = CryptorProvider.forScheme(config.getCipherCombo()).provide(masterkey.copy(), new SecureRandom())) {
-                    var checks = HealthCheck.allChecks();
-                    if (checks.size() < 3) {
-                        problems.add("only " + checks.size() + " health checks found");
-                    }
-                    for (HealthCheck check : checks) {
-                        check.check(vault, config, masterkey, cryptor, result -> {
-                            if (result.getSeverity() == DiagnosticResult.Severity.GOOD) {
-                                good.incrementAndGet();
-                            } else {
-                                problems.add(check.name() + " " + result.getSeverity() + ": " + result);
-                            }
-                        });
-                    }
+                    checkHealth(vault, config, masterkey, cryptor, good, problems);
                 }
                 CryptoFileSystemProperties props = CryptoFileSystemProperties.cryptoFileSystemProperties()
                         .withKeyLoader(uri -> masterkey.copy())

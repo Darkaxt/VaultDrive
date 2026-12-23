@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/vaultdrive-core"]
+members = ["crates/vaultdrive-core", "crates/vaultdrive-migrate"]
 
 [workspace.package]
 version = "0.1.0"

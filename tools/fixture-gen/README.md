@@ -62,6 +62,11 @@ and compares every file with what VaultDrive expects:
     mvn -q -f tools/fixture-gen/pom.xml compile exec:exec \
         -Dfixture.cmd=accept -Dfixture.arg1=$(pwd)/target/interop/written
 
+`mount <vault> <drive>` shows a vault (a new one if there is none) as a drive letter, through
+Cryptomator's own [WebDAV server](https://github.com/cryptomator/webdav-nio-adapter) and the WebDAV
+client of Windows, until its standard input ends; `health <vault>` runs Cryptomator's health checks. Both use the test passphrase and serve
+`tools/migrate-e2e.py`, which takes `vaultdrive-migrate` through a whole migration.
+
 `exec:exec` forks a JVM; `exec:java` cannot be used because `java.nio.file.spi.FileSystemProvider`
 discovers the cryptofs provider only via the system class loader. The command line comes from the
 properties `fixture.cmd` (default `gen`), `fixture.arg1` (default `tests/fixtures` next to the POM)

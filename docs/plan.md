@@ -9,7 +9,7 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 |---|---|---|
 | 0 Measure Drive for Desktop | #17 | COMPLETE |
 | 1 vaultdrive-core | #18 | COMPLETE |
-| 2 vaultdrive-migrate | #19 | planned |
+| 2 vaultdrive-migrate | #19 | ACTIVE |
 | 3 Read-only mount | #20 | planned |
 | 4 Read/write + write safety | #21 | planned |
 | 5 Live changes + conflicts | #22 | planned |
@@ -71,3 +71,20 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 - Tracked deferrals: A8 (does the last close sync?) and sweeping leftover `.vdtmp` files → Stage 4 (#21), verified by its kill tests; A10 (a passing access error must not turn into a permanent conflict), A15 (closing revokes handles, needed for a forced lock) and the rest of A7 (#32: listings return type and size) → Stage 3 (#20), verified by its lock and listing tests; A11 (repeated event in read-only vaults) and A12 (a conflict copy of a long name listed twice) → Stage 5 (#22), verified by its conflict tests.
 - Evidence (2026-12-23, after the audit fixes): `cargo test --workspace` 403 passed; clippy clean with `-D warnings`; cryptofs 2.13.0 opened the three rewritten vaults: ACCEPTED. On the streaming drive 368 of 371 unit tests passed while a build ran next to them; the other three, which do hundreds of rounds within 10 s, timed out there and passed when run again without that load.
 - Follow-up audit by Claude Fable at 9621ecc: AUTHORIZE (6 issues fixed, 0 declined, #32 partly open for Stage 3). New nits → Stage 3 (#20), before the host uses the core: A17 (an undeletable directory that looks empty is reported as an event, not with its cleartext path in the log), A18 (an entry arriving during a directory delete can leave the directory without `dirid.c9r`), A19 (the random number lock is held while `create_dir` writes), A20 (time limits of three concurrency tests too tight for the streaming drive).
+
+### Stage 2 (#19)
+- Source ready for validation (2026-12-23): `crates/vaultdrive-migrate` (scan and report, decisions, project and build folder rules, copy with journal, zips, pacing, verification), its tests, and `tools/migrate-e2e.py` with a Cryptomator drive from `tools/fixture-gen`. Unexecuted at this point: everything.
+- Ruling: approval is a number that names exactly one plan; `copy` refuses any other - so what is copied is what the owner read - cost: a new scan needs a new approval.
+- Ruling: zips are written as a stream with data descriptors and hashed on the way - no seeking back means no chunk of the vault is written twice, and no temporary copy exists - every current unpacker reads them.
+- Ruling: a project with one unreadable file is not zipped at all, and nothing on the target that the helper did not write is replaced - an incomplete zip would look complete.
+- Ruling: git runs with a ceiling, so a damaged repository is an error and not answered by a repository around it, and names are compared without case like Windows does. A repository inside a build folder is a question for the owner.
+- Ruling: pending uploads are the rows of Drive for Desktop's own `operations` table, read with the SQLite of Windows, read-only - Drive has no other interface for it - if a new version changes the table, the copy waits and says why, and `--no-pacing` is the way out.
+- Ruling: times on the target may differ by 2 seconds (file systems store them differently); inside zips they are exact.
+- Ruling: lock and unlock cannot be observed through a drive letter, so `verify` asks for a confirmation (`--remounted`).
+- Ruling: git is asked a second time after a failure, one second later - in a real dry run on the old provider's virtual drive one call failed with "failed to stat ... Invalid argument" and turned a whole repository into questions; the same scan passed when repeated, so did every single call by hand; the cause inside that drive is not known - a lasting failure is still a question for the owner.
+- Tracked deferrals → Stage 8 (#25): checking the real vault through official Cryptomator's or VaultDrive's own mount; comparing with the old provider's totals (`--expect-files`, `--expect-size`); the virus scanner exclusion; confirming the upload from a second device. Each needs the real vault or the owner's data; verified there before the source may be retired.
+- Evidence (2026-12-23), gated: 10 unit and 13 integration tests passed, clippy clean with `-D warnings`, release build; two long tests passed on the build before the git retry (a zip member over 4 GiB; the pending uploads of a database in use), whose code has not changed since.
+- Evidence, end to end (`tools/migrate-e2e.py`, release build, vault created and mounted by Cryptomator's own libraries): on a local disk and on the streaming drive with live pacing, the copy was killed twice and resumed (742 entries: 171 copied, 568 zipped, 3 left out, 0 failed); after a remount 566 files were read back with 0 problems; Cryptomator's health check found 0 problems; one damaged byte of ciphertext was found by `verify`.
+- Evidence, real data: a read-only dry run over the owner's complete source (well over 100,000 entries) took about 70 s, found nothing unreadable and no placeholders, and gave the same plan number when repeated.
+- `Gen accept`, changed when its health check became a command of its own, was run again on the three vaults of Stage 1: ACCEPTED.
+- Stage-closure assessment: one owner each for the plan, the journal and the bucket of an entry; no file over 550 lines; the only state is the state folder; no consolidation stage needed.
