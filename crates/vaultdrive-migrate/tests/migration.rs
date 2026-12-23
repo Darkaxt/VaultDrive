@@ -1171,3 +1171,36 @@ fn counts_rows_of_a_database_in_use() {
     drop(python.stdin.take());
     python.wait().unwrap();
 }
+
+#[test]
+fn a_path_never_stands_for_a_similar_one() {
+    let (composed, decomposed) = ("caf\u{e9}", "cafe\u{301}");
+    let waived = || Expected::Waived("test".into());
+    let s = Setup::new();
+    s.write(&format!("{composed}/a.txt"), "a");
+    s.write(&format!("{decomposed}/b.txt"), "b");
+    // deciding about one of two folders settles nothing about the other
+    s.decide(&format!("exclude {composed}"));
+    let plan = s.scan_with(waived(), &[decomposed]).unwrap();
+    assert_eq!(plan.header.questions.len(), 1, "{:?}", plan.header);
+    assert_eq!(plan.header.questions[0].path, decomposed);
+    assert!(!plan.header.blockers.is_empty());
+    // the question was written down although there is a line about the similar name
+    let decisions = fs::read_to_string(s.state.join(DECISIONS_FILE)).unwrap();
+    assert!(
+        decisions.contains(&format!("? {decomposed}")),
+        "{decisions}"
+    );
+    s.decide(&decisions.replace('?', "exclude"));
+    let plan = s.scan_with(waived(), &[decomposed]).unwrap();
+    assert!(plan.header.blockers.is_empty(), "{:?}", plan.header);
+    assert!(plan.units().is_empty());
+    // a folder that is not here is not taken for the similar one that is
+    fs::remove_dir_all(s.source.join(decomposed)).unwrap();
+    s.decide("");
+    let refused = s.scan_with(waived(), &[decomposed]).unwrap_err();
+    assert!(refused.contains("write it exactly"), "{refused}");
+    s.decide(&format!("exclude {decomposed}"));
+    let refused = s.scan_with(waived(), &[]).unwrap_err();
+    assert!(refused.contains("write it exactly"), "{refused}");
+}

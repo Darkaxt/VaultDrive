@@ -1,5 +1,5 @@
 //! The dry run: lists the source and writes down what will happen to every entry.
-use crate::decisions::{quoted, Decision, Decisions, Resolved, HEADER};
+use crate::decisions::{existing, quoted, Decision, Decisions, Resolved, HEADER};
 use crate::error::{Context, Error, Result};
 use crate::git::Git;
 use crate::hash::hash_text;
@@ -84,6 +84,10 @@ pub fn scan(state: &State, options: &ScanOptions) -> Result<Plan> {
         .iter()
         .map(|p| p.replace('/', r"\").trim_matches('\\').to_owned())
         .collect();
+    existing(
+        not_synced.iter().map(String::as_str),
+        entries.iter().map(|e| e.path.as_str()),
+    )?;
     unsettled(&not_synced, &decisions, &mut classified);
     let entries: Vec<PlannedEntry> = entries
         .into_iter()
@@ -145,9 +149,10 @@ fn plan_id(header: &str) -> String {
 /// Folders the old client does not sync must be settled one by one, whatever the totals say and even
 /// if there is a folder with that name: it can be an empty stand-in. And no `?` is ever passed over.
 fn unsettled(not_synced: &[String], decisions: &Resolved, classified: &mut Classified) {
-    let mut asked: HashSet<String> = classified.questions.iter().map(|q| fold(&q.path)).collect();
+    let questions = classified.questions.iter();
+    let mut asked: HashSet<String> = questions.map(|q| q.path.clone()).collect();
     let mut ask = |path: &str, reason: &str| {
-        if asked.insert(fold(path)) {
+        if asked.insert(path.to_owned()) {
             classified.questions.push(Question {
                 path: path.to_owned(),
                 reason: reason.to_owned(),
@@ -155,7 +160,7 @@ fn unsettled(not_synced: &[String], decisions: &Resolved, classified: &mut Class
         }
     };
     for path in not_synced {
-        let mut decided = decisions.all().filter(|(p, _)| fold(p) == fold(path));
+        let mut decided = decisions.all().filter(|(p, _)| p == path);
         if decided.any(|(_, d)| d.leaves_out()) {
             classified.notes.push(format!(
                 "`{path}` is not synced by the old client and stays behind: decided by the owner."
@@ -181,7 +186,7 @@ fn unsettled(not_synced: &[String], decisions: &Resolved, classified: &mut Class
         );
     }
     for (path, decision) in &decisions.missing {
-        let named = not_synced.iter().any(|p| fold(p) == fold(path));
+        let named = not_synced.contains(path);
         if *decision != Decision::Open && !named {
             classified.notes.push(format!(
                 "There is a decision about `{path}`, which does not exist in the source."

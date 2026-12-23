@@ -2,7 +2,7 @@
 //! the path below the source; lines that start with `#` are comments.
 use crate::error::{Error, Result};
 use crate::walk::fold;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -42,7 +42,7 @@ pub const HEADER: &str = "\
 #   exclude-all  leave it out even if git tracks files in it or it contains a repository
 #   zip          make the folder one zip
 #   plain        copy the folder file by file although it looks like a project
-# A path that begins or ends with a space needs quotes: keep \"folder \\file \"
+# Write every path exactly as it is in the source. One that begins or ends with a space needs quotes: keep \"folder \\file \"
 ";
 
 /// A path as it is written in a decision.
@@ -104,49 +104,57 @@ impl Decisions {
     }
 
     pub fn mentions(&self, path: &str) -> bool {
-        self.lines.iter().any(|(p, _)| fold(p) == fold(path))
+        self.lines.iter().any(|(p, _)| p == path)
     }
 
-    /// Finds the entry each decision is about. Upper and lower case may differ, but not if that
-    /// leaves a choice.
+    /// Finds out which decisions are about something in the source.
     pub fn resolve<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Result<Resolved> {
+        let there = existing(self.lines.iter().map(|(p, _)| p.as_str()), paths)?;
         let mut out = Resolved::default();
-        if self.lines.is_empty() {
-            return Ok(out);
-        }
-        let mut wanted: HashMap<String, Vec<&str>> = HashMap::new();
-        for (path, _) in &self.lines {
-            wanted.entry(fold(path)).or_default();
-        }
-        for path in paths {
-            if let Some(found) = wanted.get_mut(&fold(path)) {
-                found.push(path);
-            }
-        }
         for (path, decision) in &self.lines {
-            let found = &wanted[&fold(path)];
-            let entry = match found.as_slice() {
-                [] => {
-                    out.missing.push((path.clone(), *decision));
-                    continue;
-                }
-                some if some.contains(&path.as_str()) => path.as_str(),
-                [one] => one,
-                _ => {
-                    return Err(Error::new(format!(
-                        "decisions: `{path}` can mean {}; write it exactly",
-                        found.join(" or ")
-                    )))
-                }
-            };
-            if out.by_path.insert(entry.to_owned(), *decision).is_some() {
-                return Err(Error::new(format!(
-                    "decisions: there are two about `{entry}`"
-                )));
+            if there.contains(path.as_str()) {
+                out.by_path.insert(path.clone(), *decision);
+            } else {
+                out.missing.push((path.clone(), *decision));
             }
         }
         Ok(out)
     }
+}
+
+/// Which of the `given` paths the source has. A path always means the one entry that is written
+/// exactly like it. If the source has it only in another spelling (upper and lower case, composed
+/// characters), nobody can tell whether that one is meant, so that is an error.
+pub fn existing<'g, 'a>(
+    given: impl Iterator<Item = &'g str>,
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<HashSet<&'g str>> {
+    let mut similar: HashMap<String, Vec<&str>> = HashMap::new();
+    let given: Vec<&str> = given.collect();
+    for path in &given {
+        similar.entry(fold(path)).or_default();
+    }
+    if !similar.is_empty() {
+        for path in paths {
+            if let Some(found) = similar.get_mut(&fold(path)) {
+                found.push(path);
+            }
+        }
+    }
+    let mut there = HashSet::new();
+    for path in given {
+        let found = &similar[&fold(path)];
+        if found.contains(&path) {
+            there.insert(path);
+        } else if !found.is_empty() {
+            return Err(Error::new(format!(
+                "`{path}` is written `{}` in the source: write it exactly like that, also accents, \
+                 or give one of them another name if they are two",
+                found.join("` or `")
+            )));
+        }
+    }
+    Ok(there)
 }
 
 #[derive(Debug, Default)]
@@ -176,10 +184,10 @@ mod tests {
     fn parses_words_and_finds_the_paths() {
         let text =
             "\u{feff}# note\r\nKEEP  Code\\a b\\bin\r\n? x/y/\n\nexclude \"end \"\nzip gone\n";
-        let paths = [r"code\A B\bin", r"x\y", "end", "end "];
+        let paths = [r"Code\a b\bin", r"x\y", "end", "end "];
         let d = Decisions::parse(text).unwrap();
         let d = d.resolve(paths.into_iter()).unwrap();
-        assert_eq!(d.get(r"code\A B\bin"), Some(Decision::Keep));
+        assert_eq!(d.get(r"Code\a b\bin"), Some(Decision::Keep));
         assert_eq!(d.get(r"x\y"), Some(Decision::Open));
         assert_eq!(d.get("end "), Some(Decision::Exclude));
         assert_eq!(d.get("end"), None);
@@ -206,5 +214,7 @@ mod tests {
         assert_eq!(exact.get("Photos"), None);
         assert_eq!(exact.get("photos"), Some(Decision::Exclude));
         assert!(resolve("keep x\nexclude X", &["x"]).is_err());
+        assert!(resolve("exclude photos", &["Photos"]).is_err());
+        assert!(resolve("exclude caf\u{e9}", &["cafe\u{301}"]).is_err());
     }
 }
