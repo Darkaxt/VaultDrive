@@ -6,7 +6,7 @@ use super::{
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const NO_LIMIT: usize = usize::MAX;
 
@@ -16,6 +16,11 @@ pub struct Faults {
     pub writable_bytes: AtomicUsize,
     pub fail_renames: AtomicBool,
     pub hide_file_ids: AtomicBool,
+    /// Puts a file with this name next to a `dirid.c9r` that is removed, like a sync client whose
+    /// change arrives at that moment.
+    pub arrives_with_removed_dir_id: Mutex<Option<String>>,
+    /// Everything fails, as on a drive that is gone.
+    pub gone: AtomicBool,
 }
 
 impl Default for Faults {
@@ -24,6 +29,8 @@ impl Default for Faults {
             writable_bytes: AtomicUsize::new(NO_LIMIT),
             fail_renames: AtomicBool::new(false),
             hide_file_ids: AtomicBool::new(false),
+            arrives_with_removed_dir_id: Mutex::new(None),
+            gone: AtomicBool::new(false),
         }
     }
 }
@@ -48,6 +55,9 @@ impl TestStorage {
     }
 
     fn map(&self, path: &Path) -> io::Result<PathBuf> {
+        if self.faults.gone.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected: the storage is gone"));
+        }
         let rest = path
             .strip_prefix(virtual_root())
             .map_err(|_| io::Error::other(format!("{} is outside the storage", path.display())))?;
@@ -117,7 +127,7 @@ impl StorageBackend for TestStorage {
         Ok(LocalStorage
             .read_dir(&self.map(path)?)?
             .into_iter()
-            .map(|e| DirEntry::new(path.join(e.file_name()), e.node_type()))
+            .map(|e| DirEntry::new(path.join(e.file_name()), e.metadata().clone()))
             .collect())
     }
     fn create_dir(&self, path: &Path) -> io::Result<()> {
@@ -130,7 +140,20 @@ impl StorageBackend for TestStorage {
         LocalStorage.remove_dir(&self.map(path)?)
     }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
-        LocalStorage.remove_file(&self.map(path)?)
+        let real = self.map(path)?;
+        LocalStorage.remove_file(&real)?;
+        if real.ends_with(crate::constants::DIR_ID_BACKUP_FILE_NAME) {
+            if let Some(name) = self
+                .faults
+                .arrives_with_removed_dir_id
+                .lock()
+                .unwrap()
+                .take()
+            {
+                std::fs::write(real.with_file_name(name), b"new")?;
+            }
+        }
+        Ok(())
     }
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         LocalStorage.remove_dir_all(&self.map(path)?)

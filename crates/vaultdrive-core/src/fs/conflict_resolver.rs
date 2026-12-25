@@ -4,7 +4,7 @@
 //! Deviations from cryptofs: a vault opened read-only is never changed; a duplicate directory that
 //! was removed is reported as such, because the canonical one is in the listing anyway; alternative
 //! names are limited by their UTF-8 length, which is what decides the length of the encrypted name.
-use super::dir_stream::DirEntry;
+use super::dir_stream::NamedNode;
 use super::events::{EventSink, FilesystemEvent};
 use super::path::{child_display, CleartextPath};
 use crate::constants::{CRYPTOMATOR_FILE_SUFFIX, DIR_FILE_NAME, SYMLINK_FILE_NAME};
@@ -30,9 +30,9 @@ pub(crate) struct ConflictResolver<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Resolution {
     /// The node, possibly under a new name.
-    Listed(DirEntry),
+    Listed(NamedNode),
     /// The node was a copy of this canonical one and is gone.
-    DuplicateOf(DirEntry),
+    DuplicateOf(NamedNode),
     /// Left alone and not shown (yet).
     Hidden,
 }
@@ -61,7 +61,7 @@ impl Comparison {
 
 impl ConflictResolver<'_> {
     /// `C9rConflictResolver.process`; `full_name` is the file name of `node`.
-    pub fn process(&self, node: DirEntry, full_name: &str) -> Resolution {
+    pub fn process(&self, node: NamedNode, full_name: &str) -> Resolution {
         let canonical_name = format!("{}{CRYPTOMATOR_FILE_SUFFIX}", node.extracted_ciphertext);
         if full_name == canonical_name {
             return Resolution::Listed(node);
@@ -87,11 +87,11 @@ impl ConflictResolver<'_> {
 
     fn resolve(
         &self,
-        conflicting: &DirEntry,
+        conflicting: &NamedNode,
         full_name: &str,
         canonical: &Path,
     ) -> io::Result<Resolution> {
-        let canonical_node = || DirEntry {
+        let canonical_node = || NamedNode {
             ciphertext_path: canonical.to_path_buf(),
             ..conflicting.clone()
         };
@@ -169,7 +169,7 @@ impl ConflictResolver<'_> {
     }
 
     /// `renameConflictingFile`: keeps the sync client's suffix if possible, else numbers the copy.
-    fn rename_conflicting(&self, node: &DirEntry, full_name: &str) -> io::Result<Resolution> {
+    fn rename_conflicting(&self, node: &NamedNode, full_name: &str) -> io::Result<Resolution> {
         let cleartext = node.cleartext_name.as_str();
         let (basename, ext) = match cleartext.rfind('.') {
             Some(i) if i > 0 => cleartext.split_at(i),
@@ -209,7 +209,7 @@ impl ConflictResolver<'_> {
                 resolved_cleartext_path: child_display(self.cleartext_dir, &new_cleartext),
                 resolved_ciphertext_path: new_path.clone(),
             });
-            return Ok(Resolution::Listed(DirEntry {
+            return Ok(Resolution::Listed(NamedNode {
                 cleartext_name: new_cleartext,
                 ciphertext_path: new_path,
                 extracted_ciphertext: new_ciphertext,
@@ -302,8 +302,8 @@ mod tests {
         }
     }
 
-    fn node(file_name: &str, cleartext_name: &str, extracted: &str) -> DirEntry {
-        DirEntry {
+    fn node(file_name: &str, cleartext_name: &str, extracted: &str) -> NamedNode {
+        NamedNode {
             cleartext_name: cleartext_name.into(),
             ciphertext_path: virtual_root().join(file_name),
             extracted_ciphertext: extracted.into(),

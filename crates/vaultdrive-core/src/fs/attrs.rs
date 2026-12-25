@@ -2,7 +2,7 @@
 //! overrides size and mtime.
 use super::ciphertext_path::CiphertextFileType;
 use super::open_file::OpenCryptoFile;
-use crate::storage::Storage;
+use crate::storage::{Metadata, Storage};
 use crate::Cryptor;
 use std::io;
 use std::path::Path;
@@ -54,6 +54,29 @@ pub(crate) fn cleartext_size_of(cryptor: &Cryptor, ciphertext_size: u64) -> Opti
     content.cleartext_size(payload).ok()
 }
 
+/// The attributes of a node whose ciphertext has `meta`.
+pub(crate) fn attributes_from(
+    meta: &Metadata,
+    file_type: CiphertextFileType,
+    cryptor: &Cryptor,
+    read_only: bool,
+) -> FileAttributes {
+    FileAttributes {
+        file_type,
+        size: match file_type {
+            CiphertextFileType::Directory => meta.len,
+            // `calculatePlaintextFileSize`: undefined sizes count as 0
+            CiphertextFileType::File | CiphertextFileType::Symlink => {
+                cleartext_size_of(cryptor, meta.len).unwrap_or(0)
+            }
+        },
+        modified: meta.modified,
+        accessed: meta.accessed,
+        created: meta.created,
+        read_only: read_only || meta.read_only,
+    }
+}
+
 pub(crate) fn attributes_of(
     storage: &Storage,
     ciphertext_path: &Path,
@@ -63,26 +86,13 @@ pub(crate) fn attributes_of(
     read_only: bool,
 ) -> io::Result<FileAttributes> {
     let meta = storage.metadata(ciphertext_path)?;
-    let open = open_file.map(|f| {
-        let f = super::lock(&f);
-        (f.size(), f.reported_modified(meta.modified))
-    });
-    let size = match file_type {
-        CiphertextFileType::Directory => meta.len,
-        CiphertextFileType::File | CiphertextFileType::Symlink => match open {
-            Some((size, _)) => size,
-            // `calculatePlaintextFileSize`: undefined sizes count as 0
-            None => cleartext_size_of(cryptor, meta.len).unwrap_or(0),
-        },
-    };
-    Ok(FileAttributes {
-        file_type,
-        size,
-        modified: open.map_or(meta.modified, |(_, modified)| modified),
-        accessed: meta.accessed,
-        created: meta.created,
-        read_only: read_only || meta.read_only,
-    })
+    let mut attributes = attributes_from(&meta, file_type, cryptor, read_only);
+    if let (Some(open), false) = (open_file, file_type == CiphertextFileType::Directory) {
+        let open = super::lock(&open);
+        attributes.size = open.size();
+        attributes.modified = open.reported_modified(meta.modified);
+    }
+    Ok(attributes)
 }
 
 #[cfg(test)]

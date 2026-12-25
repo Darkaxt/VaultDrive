@@ -80,12 +80,17 @@ impl StorageBackend for LocalStorage {
         std::fs::symlink_metadata(path).map(convert)
     }
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
-        std::fs::read_dir(path)?
-            .map(|entry| {
-                let entry = entry?;
-                Ok(DirEntry::new(entry.path(), node_type(entry.file_type()?)))
-            })
-            .collect()
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            // part of the listing on Windows, a query of its own elsewhere
+            match entry.metadata() {
+                Ok(meta) => entries.push(DirEntry::new(entry.path(), convert(meta))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {} // gone since it was listed
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(entries)
     }
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         std::fs::create_dir(path)
@@ -144,6 +149,11 @@ mod platform {
     use super::*;
     use std::os::windows::fs::{FileExt, OpenOptionsExt};
     use std::path::{Component, PathBuf, Prefix};
+    use std::time::{Duration, Instant};
+
+    /// How long a denied query is repeated before the denial counts as an answer. A virus scanner or
+    /// a sync client holds a file for moments; a deleted file stays denied.
+    const DENIED_PATIENCE: Duration = Duration::from_secs(3);
 
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
@@ -185,15 +195,34 @@ mod platform {
 
     /// A file deleted while somebody has it open keeps its name on some drives (Google Drive for
     /// Desktop) until the last handle is closed, and opening it is denied. Nothing else denies
-    /// reading attributes in a readable directory, so that counts as "not there".
+    /// reading attributes in a readable directory for long, so a lasting denial counts as "not there".
     pub fn file_id_at(path: &Path) -> io::Result<Option<FileId>> {
-        match open_for_attributes(path) {
+        match while_denied(DENIED_PATIENCE, || open_for_attributes(path)) {
             Ok(file) => file_id(&file),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("{} is being deleted", path.display()),
             )),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Repeats `ask` as long as it is denied, but not longer than `patience`.
+    pub(super) fn while_denied<T>(
+        patience: Duration,
+        mut ask: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let started = Instant::now();
+        loop {
+            match ask() {
+                Err(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied
+                        && started.elapsed() < patience =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => return other,
+            }
         }
     }
 
@@ -324,6 +353,46 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_passing_denial_is_waited_out_and_a_lasting_one_is_not() {
+        use std::time::Duration;
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let mut asked = 0;
+        let answer = platform::while_denied(Duration::from_secs(60), || {
+            asked += 1;
+            if asked < 4 {
+                Err(denied())
+            } else {
+                Ok(asked)
+            }
+        });
+        assert_eq!(answer.unwrap(), 4);
+        let lasting = platform::while_denied(Duration::from_millis(120), || Err::<(), _>(denied()));
+        assert_eq!(lasting.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        // any other error is an answer at once
+        let mut asked = 0;
+        let other = platform::while_denied(Duration::from_secs(60), || {
+            asked += 1;
+            Err::<(), _>(io::Error::other("sharing violation"))
+        });
+        assert_eq!(other.unwrap_err().kind(), io::ErrorKind::Other);
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_listing_says_what_the_entries_are() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), b"12345").unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        let mut entries = LocalStorage.read_dir(dir.path()).unwrap();
+        entries.sort_by_key(DirEntry::file_name);
+        assert!(entries[0].metadata().is_dir());
+        assert!(entries[1].metadata().is_file());
+        assert_eq!(entries[1].metadata().len, 5);
+        assert!(entries[1].metadata().modified.is_some());
+    }
     use crate::storage::Storage;
     use std::time::{Duration, SystemTime};
 

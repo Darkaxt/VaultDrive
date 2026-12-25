@@ -10,7 +10,7 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 | 0 Measure Drive for Desktop | #17 | COMPLETE |
 | 1 vaultdrive-core | #18 | COMPLETE |
 | 2 vaultdrive-migrate | #19 | COMPLETE |
-| 3 Read-only mount | #20 | planned |
+| 3 Read-only mount | #20 | ACTIVE |
 | 4 Read/write + write safety | #21 | planned |
 | 5 Live changes + conflicts | #22 | planned |
 | 6 WPF tray + protocol | #23 | planned |
@@ -109,3 +109,19 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 - Audited by Astra 6.3 at 1a6bbf9: AUTHORIZE (13 findings fixed, 0 declined; #46 tracked).
 - Tracked deferrals → Stage 8 (#25), besides those above: the final `copy --recheck-source`, and a check that a vault mounted through WinFsp keeps times (none was installed; the date fallback was seen only on WebDAV).
 - Stage-closure assessment after the fixes: paths of the owner have one identity rule, the journal is the only record of what was written; the only debt is #46. No consolidation stage. COMPLETE.
+
+### Stage 3 (#20)
+- Source ready for validation (2026-12-25): `crates/vaultdrive-host` (`names`, `view`, `session`, `watch`, `sys`, `mount`, `main`), its tests, `examples/testvault.rs` and `tools/mount-e2e.py`; in the core: type and size in listings (#32), access by stored node, revoking open files (A15), repeated queries when access is denied (A10), and A17 to A20. Unexecuted at this point: everything.
+- Ruling: an alias is the name without what Windows forbids, plus ` [` + 6 hex digits of the SHA-256 of the exact name + `]` before the extension (more digits if taken); of names that are one to Windows the first in sorted order keeps its name, and real names win over aliases - the alias is the same at every unlock and on every PC - cost: when the twin that kept its name goes, the other one loses its alias.
+- Ruling: names are compared in NFC and with the upper case of the Windows kernel, not that of Unicode - WinFsp's driver compares the answer to an open with that table and refuses one that differs in more than case; an open by another composition is answered with the name as asked for.
+- Ruling: links to files are followed, links to folders are shown as a file that cannot be opened - following them would make some trees endless for backup and search tools - cost: such folders are reached only by their real path.
+- Ruling (S3): every failure makes the host look at `vault.cryptomator`, as does a timer every 2 seconds; the vault is locked when two looks half a second apart fail, not at the first failed read - one failed download or a damaged file must not close the drive - cost: up to 2.5 seconds until a lost storage is noticed.
+- Ruling: locking takes the ciphertext files from everybody and waits at most 10 seconds for reads on their way; if one hangs in the storage longer, the process ends, which takes the keys and the drive along.
+- Ruling (A10): a denied query for a file's ID is repeated for 3 seconds before the file counts as deleted; a lasting denial still does, as measured in Stage 1.
+- Ruling: a directory that cannot be read right now stays listed; a node without a type file is hidden and reported.
+- Ruling: files on the read-only drive do not have the read-only attribute - copies would inherit it; the volume itself refuses changes.
+- Ruling: a file is opened by its first read, not by looking at it - Explorer asks for the attributes of everything it shows, which would download every header.
+- Ruling: listings are kept for 10 seconds, the kernel's answers for 5 - changes from other devices show up without the watcher of Stage 5.
+- Ruling: the host prints kinds of events only, once each - names from the vault do not belong in a log.
+- Ruling: unlocking for a read-only drive still writes the `.bkup` files like Cryptomator does, if it can.
+- Tracked deferrals: a refused write to an aliased entry, sizes of unsaved files in listings, the list of files open for writing at a forced lock → Stage 4 (#21), verified by its write tests; the time to mount the full migrated vault → Stage 8 (#25), measured there; here it is measured with a generated vault.

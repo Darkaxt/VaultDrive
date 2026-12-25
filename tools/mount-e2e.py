@@ -1,0 +1,303 @@
+"""Mounts a generated vault with vaultdrive-host, checks everything on the drive, and measures it.
+
+    python -I mount-e2e.py --host vaultdrive-host.exe --testvault testvault.exe --work EMPTY_FOLDER
+                           [--place NEW_FOLDER] [--drive X:] [--spare Y:] [--strict]
+
+`--place` puts the vault and the plain copy it is compared with somewhere else, for example on the
+streaming drive. `testvault` is an example of vaultdrive-host. Checks: contents by hash, names in
+any case and composition, aliases, refused changes, locking with an open file, a wrong password, and
+storage that vanishes (a `subst` drive that is removed). Exit code 0 only if all of them passed; the
+measured thresholds of the specification only count with `--strict`.
+"""
+import argparse, hashlib, json, os, pathlib, random, shutil, statistics, string, subprocess, sys
+import threading, time
+
+ap = argparse.ArgumentParser()
+for name in ("host", "testvault", "work"):
+    ap.add_argument("--" + name, required=True)
+for name in ("place", "drive", "spare"):
+    ap.add_argument("--" + name)
+ap.add_argument("--strict", action="store_true")
+args = ap.parse_args()
+
+PASSWORD = "only for this test"
+MIB = 1 << 20
+LARGE = 256 * MIB
+work = pathlib.Path(args.work).resolve()
+place = pathlib.Path(os.path.abspath(args.place)) if args.place else work / "place"
+source, plain, vault = work / "source", place / "plain", place / "vault"
+for path in (source, place):
+    if path.exists():
+        sys.exit(f"{path} exists already")
+free = [c + ":" for c in reversed(string.ascii_uppercase) if not os.path.exists(c + ":\\")]
+drive, spare = args.drive or free[0], args.spare or free[1]
+for letter in (drive, spare):
+    if letter not in free:
+        sys.exit(f"{letter} is in use")
+root = drive + "\\"
+failed = []
+
+
+def check(what, ok, detail=""):
+    print("ok  " if ok else "FAIL", what, detail, flush=True)
+    if not ok:
+        failed.append(what)
+
+
+class Host:
+    """A running vaultdrive-host. Its output is read by threads, so that waiting has an end."""
+
+    def __init__(self, vault, password=PASSWORD):
+        self.started = time.perf_counter()
+        self.process = subprocess.Popen(
+            [args.host, "mount", "--vault", str(vault), "--drive", drive], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        self.lines, self.errors, self.news = [], [], threading.Condition()
+        self.threads = [threading.Thread(target=self.follow, args=pair, daemon=True) for pair in (
+            (self.process.stdout, self.lines), (self.process.stderr, self.errors))]
+        for thread in self.threads:
+            thread.start()
+        self.tell(password)
+
+    def follow(self, stream, lines):
+        for line in stream:
+            with self.news:
+                lines.append(line.strip())
+                self.news.notify_all()
+
+    def tell(self, line):
+        self.process.stdin.write(line + "\n")
+        self.process.stdin.flush()
+
+    def wait(self, line, seconds=30):
+        with self.news:
+            return self.news.wait_for(lambda: line in self.lines, seconds)
+
+    def end(self, seconds=30):
+        code = self.process.wait(seconds)
+        for thread in self.threads:
+            thread.join(5)
+        return code
+
+    def __enter__(self):
+        if not self.wait("MOUNTED " + drive):
+            self.process.kill()
+            sys.exit(f"not mounted: {self.errors}")
+        os.listdir(root)
+        self.ready = time.perf_counter() - self.started
+        return self
+
+    def __exit__(self, *_):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+
+
+def fill():
+    rnd = random.Random(3)
+
+    def put(path, data):
+        path = source / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        os.utime(path, (1.5e9 + len(data), 1.5e9 + len(data)))
+
+    for d in range(5):
+        for i in range(500):
+            put(f"many{d}/document {i:03}.txt", rnd.randbytes(rnd.randrange(3000)))
+    for i in range(20):
+        put(f"docs/scan {i:02}.pdf", rnd.randbytes(MIB))
+    for i in range(3):
+        put(f"photos/IMG_{i}.jpg", rnd.randbytes(5 * MIB + i))
+    for size in (0, 1, 32767, 32768, 32769, 65536):
+        put(f"sizes/{size}.bin", rnd.randbytes(size))
+    put("Caf\u00e9/\u65e5\u672c\u8a9e/Gr\u00fc\u00dfe \U0001f680.txt", b"unicode")
+    put("deep/" + "/".join(f"level {i}" for i in range(12)) + "/end.txt", b"deep")
+    put("n" * 200 + ".txt", b"a long name")
+    (source / "empty folder").mkdir()
+    with open(source / "large.bin", "wb") as f:
+        for _ in range(LARGE // MIB):
+            f.write(rnd.randbytes(MIB))
+
+
+def tree(top):
+    found = {}
+    for folder, dirs, files in os.walk(top, onerror=lambda e: check(f"list {e.filename}", False)):
+        here = os.path.relpath(folder, top)
+        for name in dirs:
+            found[os.path.normpath(os.path.join(here, name))] = None
+        for name in files:
+            path = os.path.join(folder, name)
+            with open(path, "rb") as f:
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
+            stat = os.stat(path)
+            found[os.path.normpath(os.path.join(here, name))] = (stat.st_size, digest)
+    return found
+
+
+def refused(what, action):
+    try:
+        action()
+    except OSError as e:
+        check(f"refused: {what}", True, f"error {e.winerror or e.errno}")
+    else:
+        check(f"refused: {what}", False)
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def check_contents():
+    expected, shown = tree(source), tree(root)
+    odd = {k: v for k, v in shown.items() if k.split("\\")[0] == "odd"}
+    rest = {k: v for k, v in shown.items() if k not in odd}
+    differing = [k for k in expected.keys() | rest.keys() if expected.get(k) != rest.get(k)
+                 or (k in expected) != (k in rest)]
+    check("every folder and file is there with its contents", not differing,
+          f"{len(expected)} entries {differing[:5]}")
+    times = [k for k, v in expected.items() if v
+             and abs(os.stat(source / k).st_mtime - os.stat(root + k).st_mtime) > 2]
+    print("     files whose time differs (the test vault stores none):", len(times))
+
+    names = os.listdir(root + "odd")
+    stored = sorted(read(f"{root}odd\\{name}").decode() for name in names)
+    decomposed = "re\u0301sume\u0301.txt"
+    check("every odd name opens its own file", stored == sorted(
+        ["a:b.txt", "CON", "end.", "Twin.txt", "twin.txt", "plain.txt", decomposed]),
+        ascii(names))
+    check("another case", read(root + "ODD\\PLAIN.TXT") == b"plain.txt")
+    check("decomposed name", read(f"{root}odd\\{decomposed}") == decomposed.encode())
+    check("composed name", read(root + "odd\\r\u00e9sum\u00e9.txt") == decomposed.encode())
+    check("not found", not os.path.exists(root + "nothing") and
+          not os.path.exists(root + "nothing\\below"))
+    listing = subprocess.run(["cmd", "/d", "/c", "dir", root + "many0\\*7.TXT"],
+                             capture_output=True, text=True, errors="replace").stdout
+    check("a pattern in capitals", listing.lower().count("7.txt") == 50)
+    copy = work / "copy.jpg"
+    subprocess.run(["cmd", "/d", "/c", "copy", root + "photos\\IMG_1.jpg", str(copy)],
+                   capture_output=True, check=True)
+    check("a copy is whole and can be changed",
+          read(copy) == read(source / "photos/IMG_1.jpg") and os.access(copy, os.W_OK))
+
+    refused("a new file", lambda: open(root + "new.txt", "wb"))
+    refused("writing", lambda: open(root + "odd\\plain.txt", "r+b"))
+    refused("a new folder", lambda: os.mkdir(root + "new"))
+    refused("deleting", lambda: os.remove(root + "odd\\plain.txt"))
+    refused("renaming", lambda: os.rename(root + "odd\\plain.txt", root + "odd\\x.txt"))
+    refused("opening a folder as a file", lambda: open(root + "docs", "rb"))
+    usage = shutil.disk_usage(root)
+    check("size of the drive", usage.total > 0 and usage.free <= usage.total)
+
+
+def timed(action, *argv):
+    started = time.perf_counter()
+    action(*argv)
+    return time.perf_counter() - started
+
+
+def scan(path):
+    with os.scandir(path) as entries:
+        if len([e.stat() for e in entries]) != 500:
+            sys.exit(f"{path}: not 500 entries")
+
+
+def stream(path):
+    buffer = bytearray(MIB)
+    with open(path, "rb", buffering=0) as f:
+        while f.readinto(buffer):
+            pass
+
+
+def rates(top):
+    """Medians: a listing not asked for before, one asked for again, opening a document, MiB/s."""
+    top = str(top).rstrip("\\") + "\\"
+    first = [timed(scan, f"{top}many{d}") for d in range(5)]
+    again = [timed(scan, f"{top}many{d}") for d in range(5)]
+    documents = [timed(read, f"{top}docs\\scan {i:02}.pdf") for i in range(20)]
+    large = [LARGE / MIB / timed(stream, top + "large.bin") for _ in range(3)]
+    return [statistics.median(x) for x in (first, again, documents, large)]
+
+
+def measure():
+    rates(plain)  # warm
+    with Host(vault) as host:
+        rates(root)  # the ciphertext is warm now
+        host.tell("lock")
+        host.end()
+    p = rates(plain)
+    with Host(vault) as host:  # a new process with empty caches
+        m = rates(root)
+        mounted = host.ready
+        host.tell("lock")
+        host.end()
+    print(json.dumps({"plain": p, "mount": m, "seconds to a listed root": mounted}))
+    rows = [
+        ("first listing of 500 entries", p[0], m[0], m[0] <= 2 * p[0] and m[0] <= 0.150),
+        ("repeated listing", p[1], m[1], m[1] <= 2 * p[1] and m[1] <= 0.150),
+        ("reading a 1 MiB document", p[2], m[2], m[2] <= 2 * p[2]),
+    ]
+    for what, a, b, ok in rows:
+        report(f"{what}: plain {a * 1000:.1f} ms, vault {b * 1000:.1f} ms", ok)
+    report(f"large file: plain {p[3]:.0f} MiB/s, vault {m[3]:.0f} MiB/s", m[3] >= p[3] / 2)
+    report(f"from the start to a listed root: {mounted:.2f} s", mounted <= 5)
+
+
+def report(what, ok):
+    if args.strict:
+        check(what, ok)
+    else:
+        print("ok  " if ok else "SLOW", what, flush=True)
+
+
+def check_locks():
+    with Host(vault) as host:
+        check_contents()
+        file = open(root + "large.bin", "rb", buffering=0)
+        file.read(MIB)
+        host.tell("lock")
+        check("locked with an open file", host.wait("LOCKED", 15) and host.end() == 0)
+        refused("reading after the lock", lambda: file.read(MIB))
+        try:
+            file.close()
+        except OSError:
+            pass
+        check("the drive is gone", not os.path.exists(root))
+        # Kinds only: names from the vault must not get into anybody's log.
+        check("nothing but kinds of events was said", all(
+            e.startswith("event: ") and " " not in e[7:] for e in host.errors), host.errors)
+    with Host(vault) as host:
+        host.process.stdin.close()
+        check("locked when the input ends", host.end() == 0 and not os.path.exists(root))
+    host = Host(vault, "wrong")
+    check("wrong password", host.end() == 3, host.errors)
+
+    subprocess.run(["subst", spare, str(place)], check=True)
+    try:
+        with Host(spare + "\\vault") as host:
+            file = open(root + "large.bin", "rb", buffering=0)
+            file.read(MIB)
+            subprocess.run(["subst", spare, "/d"], check=True)
+            started = time.monotonic()
+            try:
+                os.listdir(root + "many1")
+            except OSError:
+                pass
+            check("vanished storage locks the vault", host.wait("LOCKED storage-lost", 30)
+                  and host.end() == 6, f"after {time.monotonic() - started:.1f} s")
+            refused("reading after the loss", lambda: file.read(MIB))
+            check("the drive is gone again", not os.path.exists(root))
+    finally:
+        if os.path.exists(spare + "\\"):
+            subprocess.run(["subst", spare, "/d"])
+
+
+fill()
+place.mkdir(parents=True)
+shutil.copytree(source, plain)
+subprocess.run([args.testvault, str(vault), PASSWORD, str(source)], check=True)
+check_locks()
+measure()
+print("FAILED: " + ", ".join(failed) if failed else "PASSED")
+sys.exit(bool(failed))

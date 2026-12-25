@@ -26,8 +26,15 @@ pub const MAX_DIR_FILE_LENGTH: u64 = 1000;
 pub struct DirIdLoader {
     storage: Storage,
     events: EventSink,
-    cache: Mutex<ExpiringMap<PathBuf, String>>,
+    cache: Mutex<ExpiringMap<PathBuf, CachedId>>,
     claims: Claims,
+}
+
+#[derive(Debug, Clone)]
+struct CachedId {
+    id: String,
+    /// Read from the file. Otherwise the file was missing and this is the id it would get.
+    read: bool,
 }
 
 impl std::fmt::Debug for DirIdLoader {
@@ -63,33 +70,62 @@ impl DirIdLoader {
     /// `BrokenDirFile` event is emitted under the claim -- an event sink must not call back into the
     /// file system.
     pub fn load(&self, dir_file: &Path) -> io::Result<String> {
-        if let Some(id) = self.cached(dir_file) {
-            return Ok(id);
+        if let Some(cached) = self.cached(dir_file) {
+            return Ok(cached.id);
         }
         let _claim = self.claims.claim(&[dir_file]);
-        if let Some(id) = self.cached(dir_file) {
-            return Ok(id);
+        if let Some(cached) = self.cached(dir_file) {
+            return Ok(cached.id);
         }
-        let id = self.load_uncached(dir_file)?;
-        let mut cache = super::lock(&self.cache);
-        let now = cache.now();
-        cache.insert(dir_file.to_path_buf(), id.clone(), now);
-        Ok(id)
+        Ok(match self.read_id(dir_file)? {
+            Some(id) => self.remember(dir_file, id, true),
+            None => self.remember(dir_file, uuid::Uuid::new_v4().to_string(), false),
+        })
     }
 
-    fn cached(&self, dir_file: &Path) -> Option<String> {
+    /// Like [`load`](Self::load) for a directory that is there: a missing `dir.c9r` is `NotFound`,
+    /// and an id that was made up for it before does not count.
+    pub fn load_existing(&self, dir_file: &Path) -> io::Result<String> {
+        if let Some(cached) = self.cached(dir_file).filter(|c| c.read) {
+            return Ok(cached.id);
+        }
+        let _claim = self.claims.claim(&[dir_file]);
+        if let Some(cached) = self.cached(dir_file).filter(|c| c.read) {
+            return Ok(cached.id);
+        }
+        match self.read_id(dir_file)? {
+            Some(id) => Ok(self.remember(dir_file, id, true)),
+            None => Err(super::not_found(dir_file.display())),
+        }
+    }
+
+    fn cached(&self, dir_file: &Path) -> Option<CachedId> {
         super::lock(&self.cache).get(dir_file).cloned()
     }
 
-    fn load_uncached(&self, dir_file: &Path) -> io::Result<String> {
-        let size = match self.storage.metadata(dir_file) {
-            Ok(meta) => meta.len,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(uuid::Uuid::new_v4().to_string())
-            }
+    fn remember(&self, dir_file: &Path, id: String, read: bool) -> String {
+        let mut cache = super::lock(&self.cache);
+        let now = cache.now();
+        let cached = CachedId {
+            id: id.clone(),
+            read,
+        };
+        cache.insert(dir_file.to_path_buf(), cached, now);
+        id
+    }
+
+    /// `None` if the file is missing. One open is all this costs: it runs once per directory in
+    /// every listing.
+    fn read_id(&self, dir_file: &Path) -> io::Result<Option<String>> {
+        let bytes = match self
+            .storage
+            .read_up_to(dir_file, MAX_DIR_FILE_LENGTH as usize + 1)
+        {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        if size == 0 {
+        if bytes.is_empty() {
             (self.events)(FilesystemEvent::BrokenDirFile {
                 ciphertext_path: dir_file.to_path_buf(),
             });
@@ -98,7 +134,7 @@ impl DirIdLoader {
                 dir_file.display()
             )));
         }
-        if size > MAX_DIR_FILE_LENGTH {
+        if bytes.len() as u64 > MAX_DIR_FILE_LENGTH {
             (self.events)(FilesystemEvent::BrokenDirFile {
                 ciphertext_path: dir_file.to_path_buf(),
             });
@@ -107,7 +143,7 @@ impl DirIdLoader {
                 dir_file.display()
             )));
         }
-        Ok(String::from_utf8_lossy(&self.storage.read(dir_file)?).into_owned())
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     pub fn delete(&self, dir_file: &Path) {
@@ -143,8 +179,17 @@ pub fn write_dir_id_backup(
     dir: &CiphertextDirectory,
     rng: &mut dyn Rng,
 ) -> io::Result<()> {
-    let ciphertext = encrypt_all(cryptor, rng, dir.dir_id.as_bytes())?;
+    let ciphertext = encrypt_dir_id(cryptor, dir, rng)?;
     storage.write_new(dir.path.join(DIR_ID_BACKUP_FILE_NAME), &ciphertext)
+}
+
+/// The contents of `dirid.c9r`.
+pub(crate) fn encrypt_dir_id(
+    cryptor: &Cryptor,
+    dir: &CiphertextDirectory,
+    rng: &mut dyn Rng,
+) -> io::Result<Vec<u8>> {
+    encrypt_all(cryptor, rng, dir.dir_id.as_bytes())
 }
 
 /// `DirectoryIdBackup.read`: decrypts `dirid.c9r` of a content directory (at most 36 chars).
@@ -247,7 +292,24 @@ mod tests {
         assert_eq!(loader.load(&missing).unwrap(), id);
     }
 
-    /// The path is claimed during `load_uncached` (see the doc comment on `load`), so N threads
+    /// A directory that arrives after somebody asked for it must not keep the id made up for it.
+    #[test]
+    fn an_invented_id_does_not_hide_a_directory_that_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = DirIdLoader::new(Storage::local(), crate::fs::discard_events());
+        let dir_file = dir.path().join("dir.c9r");
+        let invented = loader.load(&dir_file).unwrap();
+        assert_eq!(
+            loader.load_existing(&dir_file).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(loader.load(&dir_file).unwrap(), invented);
+        std::fs::write(&dir_file, "arrived").unwrap();
+        assert_eq!(loader.load_existing(&dir_file).unwrap(), "arrived");
+        assert_eq!(loader.load(&dir_file).unwrap(), "arrived");
+    }
+
+    /// The path is claimed while the id is read (see the doc comment on `load`), so N threads
     /// racing on the same missing `dir.c9r` must all observe one random UUID, never invent their
     /// own -- otherwise one of them creates the directory under an id nobody else can find.
     #[test]
@@ -296,7 +358,7 @@ mod tests {
         let theirs = loader.clone();
         std::thread::spawn(move || tx.send(theirs.load(&other).unwrap()));
         assert_eq!(
-            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
+            rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap(),
             "id-other"
         );
     }

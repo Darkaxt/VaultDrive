@@ -1,9 +1,9 @@
 //! `CryptoFileSystemImpl`: the cleartext view of a vault. Every method takes `&self`; the caches
 //! and open files are protected by mutexes so the same instance can serve a FUSE session.
 use super::attrs::{attributes_of, FileAttributes};
-use super::ciphertext_path::{CiphertextFilePath, CiphertextFileType};
-use super::dir_id::{write_dir_id_backup, DirIdLoader};
-use super::dir_stream::{matches_encrypted_content_pattern, DirEntry, DirectoryLister};
+use super::ciphertext_path::{CiphertextDirectory, CiphertextFilePath, CiphertextFileType};
+use super::dir_id::{encrypt_dir_id, DirIdLoader};
+use super::dir_stream::{DirEntry, DirectoryLister};
 use super::events::{discard_events, EventSink};
 use super::open_file::OpenOptions;
 use super::open_files::{FileHandle, OpenCryptoFiles, RngFactory};
@@ -11,7 +11,7 @@ use super::path::CleartextPath;
 use super::path_mapper::CryptoPathMapper;
 use super::stats::CryptoFsStats;
 use super::symlinks::Symlinks;
-use crate::constants::{DIR_ID_BACKUP_FILE_NAME, INUSE_FILE_SUFFIX};
+use crate::constants::DIR_ID_BACKUP_FILE_NAME;
 use crate::crypto::rng::{OsRng, Rng};
 use crate::storage::{staged_path, FileTimes, OpenFlags, Storage};
 use crate::vault::open::OpenedVault;
@@ -20,6 +20,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+mod delete;
+mod nodes;
 
 /// `CryptoFileSystemProperties.DEFAULT_MAX_CLEARTEXT_NAME_LENGTH`
 pub const DEFAULT_MAX_CLEARTEXT_NAME_LENGTH: usize = 10 * 1024;
@@ -451,9 +454,7 @@ impl CryptoFs {
         let write_dir_file = self.storage.write_new(&dir_file, &ciphertext_dir.dir_id);
         let result = write_dir_file.and_then(|()| {
             self.storage.create_dir_all(&ciphertext_dir.path)?;
-            let mut rng = super::lock(&self.rng);
-            write_dir_id_backup(&self.storage, &self.cryptor, &ciphertext_dir, rng.as_mut())?;
-            drop(rng);
+            self.write_dir_id_backup(&ciphertext_dir)?;
             ciphertext_path.persist_long_file_name(&self.storage)
         });
         if let Err(e) = result {
@@ -464,6 +465,16 @@ impl CryptoFs {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// The random numbers are drawn first, so a slow storage holds up nobody else who needs some.
+    fn write_dir_id_backup(&self, dir: &CiphertextDirectory) -> io::Result<()> {
+        let backup = {
+            let mut rng = super::lock(&self.rng);
+            encrypt_dir_id(&self.cryptor, dir, rng.as_mut())?
+        };
+        self.storage
+            .write_new(dir.path.join(DIR_ID_BACKUP_FILE_NAME), backup)
     }
 
     /// `Files.createDirectories`: creates every missing ancestor; an existing non-directory is `NotADirectory`.
@@ -515,6 +526,12 @@ impl CryptoFs {
     pub fn flush_all(&self) -> io::Result<()> {
         self.open_files.close_all()
     }
+
+    /// Takes the vault away from everybody who still uses it: see [`OpenCryptoFiles::revoke_all`].
+    /// The keys go when this file system and the last handle are dropped.
+    pub fn revoke_all(&self) -> io::Result<()> {
+        self.open_files.revoke_all()
+    }
 }
 
 impl Drop for CryptoFs {
@@ -551,12 +568,6 @@ fn remove_file_if_exists(storage: &Storage, path: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether an entry of a content directory is an encrypted file, directory or link. In-use markers
-/// (`.c9u`) and everything else are leftovers once the directory goes.
-fn is_vault_node(name: &str) -> bool {
-    matches_encrypted_content_pattern(name) && !name.ends_with(INUSE_FILE_SUFFIX)
-}
-
 fn is_not_empty_error(e: &io::Error) -> bool {
     // ENOTEMPTY, or EEXIST on some platforms
     matches!(
@@ -566,110 +577,6 @@ fn is_not_empty_error(e: &io::Error) -> bool {
 }
 
 impl CryptoFs {
-    /// `delete`: files and symlinks always, directories only when empty.
-    pub fn delete(&self, path: &CleartextPath) -> io::Result<()> {
-        self.assert_writable()?;
-        if path.is_root() {
-            return Err(super::invalid_input(
-                "The filesystem root cannot be deleted.",
-            ));
-        }
-        let file_type = self.mapper.ciphertext_file_type(path)?;
-        let ciphertext = self.mapper.ciphertext_file_path(path)?;
-        match file_type {
-            CiphertextFileType::Directory => self.delete_directory(path, &ciphertext),
-            CiphertextFileType::File | CiphertextFileType::Symlink => {
-                let open_path = match file_type {
-                    CiphertextFileType::Symlink => ciphertext.symlink_file_path(),
-                    _ => ciphertext.file_path(),
-                };
-                self.open_files.delete(&open_path, || {
-                    remove_recursively(&self.storage, ciphertext.raw_path())
-                })
-            }
-        }
-    }
-
-    /// Depth-first delete of a whole subtree (convenience for `fs rm -r`).
-    pub fn delete_recursive(&self, path: &CleartextPath) -> io::Result<()> {
-        if self.symlink_metadata(path)?.is_dir() {
-            for entry in self.read_dir(path)? {
-                self.delete_recursive(
-                    &path
-                        .join(&entry.cleartext_name)
-                        .map_err(|e| super::invalid_input(e.to_string()))?,
-                )?;
-            }
-        }
-        self.delete(path)
-    }
-
-    fn delete_directory(
-        &self,
-        path: &CleartextPath,
-        ciphertext: &CiphertextFilePath,
-    ) -> io::Result<()> {
-        let ciphertext_dir = self.mapper.ciphertext_dir(path)?.path;
-        let dir_file = ciphertext.dir_file_path();
-        let result = self
-            .delete_ciphertext_dir_including_non_ciphertext_files(&ciphertext_dir, path)
-            .and_then(|_| remove_recursively(&self.storage, ciphertext.raw_path()));
-        match result {
-            Ok(()) => {
-                self.mapper.invalidate_path_mapping(path);
-                self.dir_ids.delete(&dir_file);
-                Ok(())
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(super::not_found(path)),
-            Err(e) if is_not_empty_error(&e) => Err(super::directory_not_empty(path)),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// `CiphertextDirectoryDeleter`: a content dir that only holds non-ciphertext leftovers
-    /// (`dirid.c9r`, `.DS_Store`, …) is emptied and removed; real content keeps it.
-    ///
-    /// Deliberate deviations from Java's `CiphertextDirectoryDeleter`: any encrypted node keeps the
-    /// directory, also one the listing hides (a name file that has not arrived yet, a conflict copy
-    /// that could not be renamed), where Java deletes those; and nothing at all is removed, not even
-    /// `dirid.c9r`, when the delete is refused.
-    fn delete_ciphertext_dir_including_non_ciphertext_files(
-        &self,
-        ciphertext_dir: &Path,
-        cleartext_dir: &CleartextPath,
-    ) -> io::Result<()> {
-        match self.storage.remove_dir(ciphertext_dir) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) if is_not_empty_error(&e) => {
-                let (nodes, leftovers): (Vec<_>, Vec<_>) = self
-                    .storage
-                    .read_dir(ciphertext_dir)?
-                    .into_iter()
-                    .partition(|entry| is_vault_node(&entry.file_name().to_string_lossy()));
-                if !nodes.is_empty() {
-                    if self.lister().list(cleartext_dir)?.is_empty() {
-                        log::warn!(
-                            "{cleartext_dir} looks empty but holds {} encrypted entries that cannot \
-                             be shown; it is not deleted",
-                            nodes.len()
-                        );
-                    }
-                    return Err(e);
-                }
-                // the directory id goes last, so an interrupted delete leaves a recoverable directory
-                let (backup, others): (Vec<_>, Vec<_>) = leftovers
-                    .into_iter()
-                    .partition(|entry| entry.file_name() == DIR_ID_BACKUP_FILE_NAME);
-                for entry in others.into_iter().chain(backup) {
-                    remove_recursively(&self.storage, &entry.path())?;
-                }
-                self.storage.remove_dir(ciphertext_dir)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
     /// `move`: renames the ciphertext node; directories keep their content dir.
     pub fn rename(
         &self,

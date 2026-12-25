@@ -973,6 +973,7 @@ fn ciphertext_position(cryptor: &Cryptor, index: u64) -> io::Result<u64> {
         .ok_or_else(|| super::invalid_input("file offset out of range"))
 }
 
+mod revoked;
 #[cfg(test)]
 mod tests;
 mod times;

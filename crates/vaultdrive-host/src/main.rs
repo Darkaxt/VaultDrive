@@ -1,0 +1,238 @@
+//! `vaultdrive-host mount`: unlocks a vault and shows it as a drive until it is told to stop.
+//!
+//! The password is the first line of standard input. The program prints `MOUNTED X:` once the drive
+//! is there and `LOCKED` when the vault is locked again, which happens on the line `lock`, when the
+//! input ends, or when the storage of the vault disappears (`LOCKED storage-lost`).
+#[cfg(windows)]
+mod app {
+    use clap::{Parser, Subcommand};
+    use std::collections::HashSet;
+    use std::io::{self, IsTerminal, Read, Write};
+    use std::os::windows::io::AsHandle;
+    use std::path::{Path, PathBuf};
+    use std::process::ExitCode;
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::{Arc, Mutex};
+    use vaultdrive_core::constants::VAULTCONFIG_FILENAME;
+    use vaultdrive_core::fs::{CryptoFs, CryptoFsOptions, EventSink, FilesystemEvent};
+    use vaultdrive_core::{open_vault, MasterkeyFileAccess, Storage};
+    use vaultdrive_host::mount::Mount;
+    use vaultdrive_host::session::{Session, LOCK_PATIENCE};
+    use vaultdrive_host::sys;
+    use vaultdrive_host::view::{VaultView, LISTING_TTL};
+    use vaultdrive_host::watch::{StorageWatch, INTERVAL};
+    use zeroize::Zeroizing;
+
+    /// Longer than any password somebody types, and room that never has to grow: growing would leave
+    /// a copy behind.
+    const MAX_PASSWORD: usize = 4096;
+
+    #[derive(Parser)]
+    #[command(
+        version,
+        about = "Shows a Cryptomator vault as a Windows drive (read-only)"
+    )]
+    struct Args {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    #[derive(Subcommand)]
+    enum Command {
+        /// Unlocks a vault with the password in the first line of standard input and mounts it.
+        /// The line `lock`, or the end of the input, locks it again.
+        Mount {
+            /// The folder with vault.cryptomator
+            #[arg(long)]
+            vault: PathBuf,
+            /// The drive letter to use, for example V:
+            #[arg(long, value_parser = drive_letter)]
+            drive: String,
+        },
+    }
+
+    fn drive_letter(text: &str) -> Result<String, String> {
+        match text.trim_end_matches('\\').as_bytes() {
+            [letter, b':'] if letter.is_ascii_alphabetic() => {
+                Ok(format!("{}:", letter.to_ascii_uppercase() as char))
+            }
+            _ => Err("expected a letter and a colon, like V:".into()),
+        }
+    }
+
+    enum Stop {
+        Asked,
+        StorageLost,
+    }
+
+    /// Why nothing was mounted: the exit code and what to say.
+    struct Failure(u8, String);
+
+    const UNLOCK_FAILED: u8 = 3;
+    const NO_WINFSP: u8 = 4;
+    const MOUNT_FAILED: u8 = 5;
+    const STORAGE_LOST: u8 = 6;
+
+    // Not `println!`, which panics if nobody listens any more: the drive must still be taken down.
+    fn say(line: &str) {
+        let _ = writeln!(io::stdout(), "{line}");
+    }
+
+    fn complain(line: &str) {
+        let _ = writeln!(io::stderr(), "{line}");
+    }
+
+    pub fn run() -> ExitCode {
+        let Command::Mount { vault, drive } = Args::parse().command;
+        match mount(&vault, &drive) {
+            Ok(code) => ExitCode::from(code),
+            Err(Failure(code, message)) => {
+                complain(&format!("error: {message}"));
+                ExitCode::from(code)
+            }
+        }
+    }
+
+    fn mount(vault: &Path, drive: &str) -> Result<u8, Failure> {
+        sys::load_winfsp().map_err(|e| {
+            Failure(
+                NO_WINFSP,
+                format!("{e}. VaultDrive needs WinFsp 2 (https://winfsp.dev) to show a drive"),
+            )
+        })?;
+        if Path::new(&format!("{drive}\\")).exists() {
+            return Err(Failure(MOUNT_FAILED, format!("{drive} is already in use")));
+        }
+        let unlock_failed = |e: String| Failure(UNLOCK_FAILED, e);
+        let mut input = Input::new().map_err(|e| unlock_failed(e.to_string()))?;
+        let storage = Storage::local();
+        let opened = {
+            let password = input.line().map_err(|e| unlock_failed(e.to_string()))?;
+            let password = std::str::from_utf8(&password)
+                .map_err(|_| unlock_failed("the password is not UTF-8".into()))?;
+            let access = MasterkeyFileAccess::new(Vec::new());
+            open_vault(&storage, vault, &access, password)
+                .map_err(|e| unlock_failed(e.to_string()))?
+        };
+        let options = CryptoFsOptions {
+            read_only: true,
+            events: report_events(),
+            ..CryptoFsOptions::default()
+        };
+        let view = VaultView::new(CryptoFs::open(opened, options), LISTING_TTL);
+        let session = Arc::new(Session::new(view));
+
+        let (stop, stopped) = channel();
+        let lost = stop.clone();
+        let root_file = vault.join(VAULTCONFIG_FILENAME);
+        let watch = StorageWatch::start(
+            INTERVAL,
+            move || storage.metadata(&root_file).is_ok(),
+            move || {
+                let _ = lost.send(Stop::StorageLost);
+            },
+        );
+        session.report_failures_to(watch.poke());
+
+        let mount = Mount::new(session.clone(), drive)
+            .map_err(|e| Failure(MOUNT_FAILED, format!("cannot mount {drive}: {e}")))?;
+        say(&format!("MOUNTED {drive}"));
+        std::thread::spawn(move || wait_for_lock(input, &stop));
+        let why = stopped.recv().unwrap_or(Stop::Asked);
+
+        // The keys go first; whoever still reads gets an error instead of holding things up.
+        let locked = session.lock(LOCK_PATIENCE);
+        if let Err(e) = &locked.saved {
+            complain(&format!("error: changes may be lost: {e}"));
+        }
+        let code = match why {
+            Stop::Asked => {
+                say("LOCKED");
+                0
+            }
+            Stop::StorageLost => {
+                say("LOCKED storage-lost");
+                STORAGE_LOST
+            }
+        };
+        if !locked.keys_gone {
+            // A read hangs in the storage. Ending the process takes it, the keys and the drive along.
+            complain("warning: a read did not end; the program ends without waiting for it");
+            std::process::exit(code.into());
+        }
+        mount.unmount();
+        Ok(code)
+    }
+
+    fn wait_for_lock(mut input: Input, stop: &Sender<Stop>) {
+        while let Ok(line) = input.line() {
+            if line.as_slice() == b"lock" {
+                break;
+            }
+        }
+        let _ = stop.send(Stop::Asked);
+    }
+
+    /// Standard input without the buffer of the standard library, which would keep the password.
+    struct Input(std::fs::File);
+
+    impl Input {
+        fn new() -> io::Result<Self> {
+            let stdin = io::stdin();
+            if stdin.is_terminal() {
+                return Err(io::Error::other(
+                    "the password is read from a pipe, not from the keyboard, where it could be seen",
+                ));
+            }
+            Ok(Self(stdin.as_handle().try_clone_to_owned()?.into()))
+        }
+
+        /// The next line without its end. The end of the input before any byte is an error.
+        fn line(&mut self) -> io::Result<Zeroizing<Vec<u8>>> {
+            let mut line = Zeroizing::new(Vec::with_capacity(MAX_PASSWORD));
+            let mut byte = Zeroizing::new([0u8]);
+            loop {
+                if self.0.read(&mut *byte)? == 0 {
+                    if line.is_empty() {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    break;
+                }
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if line.len() == MAX_PASSWORD {
+                    return Err(io::Error::other("the line is too long"));
+                }
+                line.push(byte[0]);
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            Ok(line)
+        }
+    }
+
+    /// Prints the kind of each event once. What it is about would put names from the vault where
+    /// they do not belong.
+    fn report_events() -> EventSink {
+        let seen = Mutex::new(HashSet::new());
+        Arc::new(move |event: FilesystemEvent| {
+            let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.insert(event.kind()) {
+                complain(&format!("event: {}", event.kind()));
+            }
+        })
+    }
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    app::run()
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("vaultdrive-host runs on Windows only");
+    std::process::exit(2);
+}

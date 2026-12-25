@@ -33,6 +33,12 @@ pub enum FilesystemEvent {
         cleartext_path: String,
         ciphertext_path: PathBuf,
     },
+    /// A directory that looks empty was not deleted, because it holds encrypted entries that cannot
+    /// be shown.
+    HiddenEntriesKept {
+        cleartext_path: String,
+        entries: usize,
+    },
 }
 
 impl FilesystemEvent {
@@ -44,6 +50,7 @@ impl FilesystemEvent {
             FilesystemEvent::BrokenDirFile { .. } => "BROKEN_DIR_FILE",
             FilesystemEvent::FileWriteConflict { .. } => "FILE_WRITE_CONFLICT",
             FilesystemEvent::BrokenFileNode { .. } => "BROKEN_FILE_NODE",
+            FilesystemEvent::HiddenEntriesKept { .. } => "HIDDEN_ENTRIES_KEPT",
         }
     }
 }
@@ -103,6 +110,16 @@ impl fmt::Display for FilesystemEvent {
                     f,
                     "{cleartext_path}: ciphertext node {} has no dir.c9r, symlink.c9r or contents.c9r",
                     ciphertext_path.display()
+                )
+            }
+            FilesystemEvent::HiddenEntriesKept {
+                cleartext_path,
+                entries,
+            } => {
+                write!(
+                    f,
+                    "{cleartext_path} looks empty but holds {entries} encrypted entries that cannot \
+                     be shown; it is not deleted"
                 )
             }
         }

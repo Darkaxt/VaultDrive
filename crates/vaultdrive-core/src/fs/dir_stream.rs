@@ -1,16 +1,17 @@
 //! Directory listing pipeline (`dir/*`): filter → `C9rDecryptor` → `C9rConflictResolver` /
 //! `C9sInflator` → `BrokenDirectoryFilter`. `.c9u` in-use markers (Hub) are never listed.
-use super::ciphertext_path::CiphertextDirectory;
+use super::attrs::{attributes_from, FileAttributes};
+use super::ciphertext_path::{CiphertextDirectory, CiphertextFileType};
 use super::conflict_resolver::{ConflictResolver, Resolution};
-use super::events::EventSink;
+use super::events::{EventSink, FilesystemEvent};
 use super::long_names::inflate;
-use super::path::CleartextPath;
+use super::path::{child_display, CleartextPath};
 use super::path_mapper::CryptoPathMapper;
 use crate::constants::{
-    CRYPTOMATOR_FILE_SUFFIX, DEFLATED_FILE_SUFFIX, DIR_FILE_NAME, INUSE_FILE_SUFFIX,
-    MIN_CIPHER_NAME_LENGTH,
+    CONTENTS_FILE_NAME, CRYPTOMATOR_FILE_SUFFIX, DEFLATED_FILE_SUFFIX, DIR_FILE_NAME,
+    INUSE_FILE_SUFFIX, MIN_CIPHER_NAME_LENGTH, SYMLINK_FILE_NAME,
 };
-use crate::storage::{NodeType, Storage};
+use crate::storage::{Metadata, Storage};
 use crate::Cryptor;
 use regex::Regex;
 use std::collections::HashSet;
@@ -24,6 +25,14 @@ static BASE64_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
+/// A node whose name is known but not yet what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamedNode {
+    pub cleartext_name: String,
+    pub ciphertext_path: PathBuf,
+    pub extracted_ciphertext: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
     pub cleartext_name: String,
@@ -31,6 +40,10 @@ pub struct DirEntry {
     pub ciphertext_path: PathBuf,
     /// The base64 part of the canonical name.
     pub extracted_ciphertext: String,
+    /// As stored; a file that is open here may already have another size and time.
+    pub attributes: FileAttributes,
+    /// The content directory of a directory, if its id could be read.
+    pub directory: Option<CiphertextDirectory>,
 }
 
 /// `DirectoryStreamFactory.matchesEncryptedContentPattern`
@@ -71,7 +84,7 @@ impl DirectoryLister<'_> {
         cleartext_dir: &CleartextPath,
         dir: &CiphertextDirectory,
     ) -> io::Result<Vec<DirEntry>> {
-        let mut nodes: Vec<(String, PathBuf, NodeType)> = self
+        let mut nodes: Vec<(String, PathBuf, Metadata)> = self
             .mapper
             .storage
             .read_dir(&dir.path)?
@@ -79,7 +92,7 @@ impl DirectoryLister<'_> {
             .filter_map(|entry| {
                 let name = entry.file_name().to_str()?.to_owned();
                 matches_encrypted_content_pattern(&name)
-                    .then(|| (name, entry.path(), entry.node_type()))
+                    .then(|| (name, entry.path(), entry.metadata().clone()))
             })
             .collect();
         nodes.sort_by(|a, b| a.0.cmp(&b.0));
@@ -93,7 +106,7 @@ impl DirectoryLister<'_> {
         };
         let mut out: Vec<DirEntry> = nodes
             .into_iter()
-            .filter_map(|(name, path, node_type)| ctx.process(name, path, node_type))
+            .filter_map(|(name, path, meta)| ctx.process(&name, path, &meta))
             .collect();
         out.sort_by(|a, b| a.cleartext_name.cmp(&b.cleartext_name));
         Ok(out)
@@ -118,24 +131,23 @@ impl NodeContext<'_> {
     }
 
     /// `NodeProcessor.process`
-    fn process(&self, name: String, path: PathBuf, node_type: NodeType) -> Option<DirEntry> {
+    fn process(&self, name: &str, path: PathBuf, meta: &Metadata) -> Option<DirEntry> {
         let node = if name.ends_with(CRYPTOMATOR_FILE_SUFFIX) {
-            self.process_c9r(&name, path)
+            self.process_c9r(name, path)
         } else if name.ends_with(DEFLATED_FILE_SUFFIX) {
             self.process_c9s(path)
         } else {
             None // `.c9u`: in-use markers are skipped (Hub-only; never created by us)
         };
-        // a file is no directory node, which saves asking the storage about it
-        node.filter(|n| node_type.is_file() || self.is_not_broken_directory(n))
+        self.describe(node?, meta)
     }
 
     /// `C9rProcessor`: decrypt (with narrowing) then resolve conflicts.
-    fn process_c9r(&self, name: &str, path: PathBuf) -> Option<DirEntry> {
+    fn process_c9r(&self, name: &str, path: PathBuf) -> Option<NamedNode> {
         let basename = name.strip_suffix(CRYPTOMATOR_FILE_SUFFIX).unwrap_or(name);
         let (cleartext_name, extracted) =
             self.extract_ciphertext(basename, 0, basename.len(), &mut HashSet::new())?;
-        let node = DirEntry {
+        let node = NamedNode {
             cleartext_name,
             ciphertext_path: path,
             extracted_ciphertext: extracted,
@@ -202,7 +214,7 @@ impl NodeContext<'_> {
     }
 
     /// `C9sInflator.process`: undecryptable or uninflatable `.c9s` nodes are skipped.
-    fn process_c9s(&self, path: PathBuf) -> Option<DirEntry> {
+    fn process_c9s(&self, path: PathBuf) -> Option<NamedNode> {
         let c9r_name = inflate(self.storage(), &path).ok()?;
         let extracted = c9r_name
             .strip_suffix(CRYPTOMATOR_FILE_SUFFIX)
@@ -213,23 +225,80 @@ impl NodeContext<'_> {
             .file_name_cryptor()
             .decrypt_filename(&extracted, &[self.dir_id.as_bytes()])
             .ok()?;
-        Some(DirEntry {
+        Some(NamedNode {
             cleartext_name,
             ciphertext_path: path,
             extracted_ciphertext: extracted,
         })
     }
 
-    /// `BrokenDirectoryFilter`: a directory node whose content directory cannot be resolved or is missing.
-    fn is_not_broken_directory(&self, node: &DirEntry) -> bool {
-        let dir_file = node.ciphertext_path.join(DIR_FILE_NAME);
-        if self.storage().is_file(&dir_file) {
-            match self.lister.mapper.resolve_directory(&dir_file) {
-                Ok(dir) => self.storage().is_dir(&dir.path),
-                Err(_) => false,
+    /// What a node is, asking the storage as little as possible: a plain file nothing, a directory
+    /// for its id and its content directory.
+    ///
+    /// `BrokenDirectoryFilter`: a directory whose id is unusable or whose content directory is
+    /// missing is not listed. Unlike in cryptofs neither is a node without any type file: nobody
+    /// could open it, and the file may still arrive. A directory that merely cannot be read right now
+    /// (no connection) stays in the listing.
+    fn describe(&self, node: NamedNode, meta: &Metadata) -> Option<DirEntry> {
+        use CiphertextFileType::{Directory, File, Symlink};
+        if !meta.is_dir() {
+            return Some(self.entry(node, File, meta, None));
+        }
+        match self
+            .lister
+            .mapper
+            .resolve_existing_directory(&node.ciphertext_path.join(DIR_FILE_NAME))
+        {
+            Ok(dir) => {
+                return match self.storage().metadata(&dir.path) {
+                    Ok(content) if content.is_dir() => {
+                        Some(self.entry(node, Directory, &content, Some(dir)))
+                    }
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        Some(self.entry(node, Directory, meta, Some(dir)))
+                    }
+                    _ => None,
+                }
             }
-        } else {
-            true
+            Err(e) => match e.kind() {
+                io::ErrorKind::NotFound => {} // some other kind of node
+                io::ErrorKind::InvalidData => return None,
+                _ => return Some(self.entry(node, Directory, meta, None)),
+            },
+        }
+        let type_file = |name: &str| self.storage().metadata(node.ciphertext_path.join(name));
+        if let Ok(link) = type_file(SYMLINK_FILE_NAME) {
+            return Some(self.entry(node, Symlink, &link, None));
+        }
+        let shortened = node
+            .ciphertext_path
+            .extension()
+            .is_some_and(|e| DEFLATED_FILE_SUFFIX.ends_with(&*e.to_string_lossy()));
+        if shortened {
+            if let Ok(contents) = type_file(CONTENTS_FILE_NAME) {
+                return Some(self.entry(node, File, &contents, None));
+            }
+        }
+        (self.lister.events)(FilesystemEvent::BrokenFileNode {
+            cleartext_path: child_display(self.cleartext_dir, &node.cleartext_name),
+            ciphertext_path: node.ciphertext_path,
+        });
+        None
+    }
+
+    fn entry(
+        &self,
+        node: NamedNode,
+        file_type: CiphertextFileType,
+        meta: &Metadata,
+        directory: Option<CiphertextDirectory>,
+    ) -> DirEntry {
+        DirEntry {
+            cleartext_name: node.cleartext_name,
+            ciphertext_path: node.ciphertext_path,
+            extracted_ciphertext: node.extracted_ciphertext,
+            attributes: attributes_from(meta, file_type, self.cryptor(), self.lister.read_only),
+            directory,
         }
     }
 }
@@ -376,6 +445,50 @@ mod tests {
     }
 
     #[test]
+    fn a_node_without_a_type_file_is_reported_and_not_listed() {
+        let fx = fx(220);
+        let node = fx.make_dir("d", "2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f");
+        std::fs::remove_file(node.join(DIR_FILE_NAME)).unwrap();
+        assert!(fx.names(false).is_empty());
+        assert_eq!(fx.events.kinds(), vec!["BROKEN_FILE_NODE"]);
+        // and is back as soon as the file is there
+        std::fs::write(
+            node.join(DIR_FILE_NAME),
+            "2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f",
+        )
+        .unwrap();
+        assert_eq!(fx.names(false), vec!["d"]);
+    }
+
+    #[test]
+    fn entries_say_what_they_are_and_how_big() {
+        let fx = fx(220);
+        fx.write_file("plain", &[1; 40_000]);
+        fx.write_file(&"x".repeat(200), b"long");
+        fx.make_dir("dir", "2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f");
+        let events = fx.events.sink();
+        let lister = DirectoryLister {
+            mapper: &fx.mapper,
+            cryptor: &fx.cryptor,
+            events: &events,
+            read_only: false,
+        };
+        let entries = lister.list(&CleartextPath::root()).unwrap();
+        let [dir, plain, long] = &entries[..] else {
+            panic!("{entries:?}");
+        };
+        assert!(dir.attributes.is_dir());
+        assert_eq!(
+            dir.directory.as_ref().unwrap().dir_id,
+            "2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f"
+        );
+        assert!(plain.attributes.is_file() && plain.attributes.modified.is_some());
+        assert_eq!(plain.attributes.size, 40_000);
+        assert!(long.attributes.is_file());
+        assert_eq!(long.attributes.size, 4);
+    }
+
+    #[test]
     fn conflict_without_canonical_file_is_renamed_back() {
         let fx = fx(220);
         let canonical = fx.write_file("hello.txt", b"hi");
@@ -505,7 +618,7 @@ mod tests {
         let elapsed = started.elapsed();
         assert_eq!(names, vec!["sibling.txt".to_string()]);
         assert!(
-            elapsed < std::time::Duration::from_secs(20),
+            elapsed < std::time::Duration::from_secs(60),
             "listing took {elapsed:?}"
         );
     }

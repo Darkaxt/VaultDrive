@@ -14,10 +14,11 @@ det-rng = []
 
 [dependencies]
 aes-siv = "0.8"
-aes-gcm = "0.11"
-aes = "0.9"
-ctr = "0.10"
-hmac = "0.13"
+# `zeroize`: the key schedules made for each chunk are wiped like the keys themselves
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+aes = { version = "0.9", features = ["zeroize"] }
+ctr = { version = "0.10", features = ["zeroize"] }
+hmac = { version = "0.13", features = ["zeroize"] }
 sha1 = "0.11"
 sha2 = "0.11"
 scrypt = "0.12"

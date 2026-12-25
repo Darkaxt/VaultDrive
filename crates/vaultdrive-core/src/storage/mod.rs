@@ -57,12 +57,12 @@ impl Metadata {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
     path: PathBuf,
-    node_type: NodeType,
+    metadata: Metadata,
 }
 
 impl DirEntry {
-    pub fn new(path: PathBuf, node_type: NodeType) -> Self {
-        Self { path, node_type }
+    pub fn new(path: PathBuf, metadata: Metadata) -> Self {
+        Self { path, metadata }
     }
     pub fn path(&self) -> PathBuf {
         self.path.clone()
@@ -74,7 +74,12 @@ impl DirEntry {
             .unwrap_or_default()
     }
     pub fn node_type(&self) -> NodeType {
-        self.node_type
+        self.metadata.node_type
+    }
+    /// What the listing said about the node itself (a link is not followed). The size of a file that
+    /// is being written may lag behind.
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
     }
 }
 

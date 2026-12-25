@@ -1,0 +1,38 @@
+[package]
+name = "vaultdrive-host"
+description = "Shows an unlocked vault as a Windows drive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vaultdrive-core = { path = "../vaultdrive-core" }
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.11"
+unicode-normalization = "0.1"
+zeroize = "1.9"
+
+[target.'cfg(windows)'.dependencies]
+# https://github.com/SnowflakePowered/winfsp-rs. Without `system`, which would need an installed
+# WinFsp to build; `sys::load_winfsp` finds the installed library at run time.
+winfsp = { version = "0.13.3", default-features = false, features = ["delayload"] }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { version = "0.13.3", default-features = false, features = ["delayload"] }
+
+[dev-dependencies]
+# those of the helpers shared with the tests of the core
+data-encoding = "2.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"

@@ -1,0 +1,365 @@
+//! The vault as the drive shows it: directories by the names of [`names`](crate::names), a short
+//! memory of listings, and the files that are open.
+//!
+//! Entries are reached from listing to listing and opened by their node, never by an encrypted
+//! path, so every name another client stored works, whatever its case or composition.
+use crate::lock;
+use crate::names::{fold_wide, NameIndex};
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use vaultdrive_core::fs::{CryptoFs, DirEntry, FileHandle, OpenOptions};
+use vaultdrive_core::{CiphertextDirectory, CiphertextFileType, CleartextPath, FileAttributes};
+
+/// How long a listing is good for. What another device changed shows up after this at the latest.
+pub const LISTING_TTL: Duration = Duration::from_secs(10);
+/// Listings that are kept at most.
+const MAX_LISTINGS: usize = 2048;
+const SEPARATOR: u16 = b'\\' as u16;
+
+/// A directory that can be listed.
+#[derive(Debug)]
+pub struct Directory {
+    content: CiphertextDirectory,
+    /// Names the directory in events and is the base of its links.
+    path: CleartextPath,
+}
+
+/// Where a link in the vault leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkTarget {
+    File,
+    /// Not followed: a link to a directory above it would make the drive endless.
+    Directory,
+    /// Nothing is there, or it cannot be read.
+    Broken,
+}
+
+/// One entry of a listing.
+#[derive(Debug)]
+pub struct Item {
+    /// The name on the drive.
+    pub name: Vec<u16>,
+    /// The vault has another name for it.
+    pub aliased: bool,
+    /// Those of the target if this is a link to a file.
+    pub attributes: FileAttributes,
+    pub link: Option<LinkTarget>,
+    entry: DirEntry,
+}
+
+impl Item {
+    pub fn is_directory(&self) -> bool {
+        self.attributes.is_dir()
+    }
+
+    /// The same as long as the entry keeps its name and place.
+    pub fn ciphertext_path(&self) -> &std::path::Path {
+        &self.entry.ciphertext_path
+    }
+}
+
+/// A directory as it was at one moment, sorted by name.
+#[derive(Debug)]
+pub struct Listing {
+    pub items: Vec<Arc<Item>>,
+    index: NameIndex,
+}
+
+impl Listing {
+    /// The position of a name in any case.
+    pub fn position(&self, name: &[u16]) -> Option<usize> {
+        self.index.find(&fold_wide(name)?)
+    }
+}
+
+/// Something on the drive.
+#[derive(Debug)]
+pub struct Node {
+    /// `None` for the root.
+    pub item: Option<Arc<Item>>,
+    /// The path on the drive in its real spelling.
+    pub path: Vec<u16>,
+    parent: Arc<Directory>,
+}
+
+impl Node {
+    pub fn is_directory(&self) -> bool {
+        self.item.as_ref().is_none_or(|i| i.is_directory())
+    }
+}
+
+#[derive(Debug)]
+pub enum Found {
+    Node(Node),
+    NoSuchName,
+    /// Something before the last name is missing or no directory.
+    NoSuchPath,
+}
+
+/// A node somebody opened. The file behind it is opened by the first read, so looking at a file
+/// never downloads it.
+#[derive(Debug)]
+pub struct OpenNode {
+    pub node: Node,
+    file: Mutex<Option<u64>>,
+}
+
+impl From<Node> for OpenNode {
+    fn from(node: Node) -> Self {
+        Self {
+            node,
+            file: Mutex::new(None),
+        }
+    }
+}
+
+/// The files that are open. They are kept here and not in [`OpenNode`], which the system may hold on
+/// to for longer than the vault stays unlocked.
+#[derive(Debug, Default)]
+struct OpenFiles {
+    last_id: u64,
+    files: HashMap<u64, Arc<FileHandle>>,
+    closed: bool,
+}
+
+type Slot = Arc<Mutex<Option<(Instant, Arc<Listing>)>>>;
+
+#[derive(Debug)]
+pub struct VaultView {
+    fs: CryptoFs,
+    root: Arc<Directory>,
+    listing_ttl: Duration,
+    /// By content directory. Whoever needs a listing first makes it while the others wait for it.
+    listings: Mutex<HashMap<PathBuf, Slot>>,
+    open: Mutex<OpenFiles>,
+}
+
+impl VaultView {
+    pub fn new(fs: CryptoFs, listing_ttl: Duration) -> Self {
+        let root = Arc::new(Directory {
+            content: fs.root_directory(),
+            path: CleartextPath::root(),
+        });
+        Self {
+            fs,
+            root,
+            listing_ttl,
+            listings: Mutex::default(),
+            open: Mutex::default(),
+        }
+    }
+
+    pub fn vault_path(&self) -> &std::path::Path {
+        self.fs.vault_path()
+    }
+
+    /// Finds a path like `\Documents\letter.pdf`.
+    pub fn find(&self, path: &[u16]) -> io::Result<Found> {
+        let names: Vec<&[u16]> = path
+            .split(|unit| *unit == SEPARATOR)
+            .filter(|name| !name.is_empty())
+            .collect();
+        let mut parent = self.root.clone();
+        let mut real_path = Vec::with_capacity(path.len());
+        let Some((last, above)) = names.split_last() else {
+            return Ok(Found::Node(Node {
+                item: None,
+                path: vec![SEPARATOR],
+                parent,
+            }));
+        };
+        for name in above {
+            let Some(item) = self.find_in(&parent, name)? else {
+                return Ok(Found::NoSuchPath);
+            };
+            if !item.is_directory() {
+                return Ok(Found::NoSuchPath);
+            }
+            real_path.push(SEPARATOR);
+            real_path.extend_from_slice(&item.name);
+            parent = Arc::new(self.enter(&parent, &item)?);
+        }
+        let Some(item) = self.find_in(&parent, last)? else {
+            return Ok(Found::NoSuchName);
+        };
+        real_path.push(SEPARATOR);
+        real_path.extend_from_slice(&item.name);
+        Ok(Found::Node(Node {
+            item: Some(item),
+            path: real_path,
+            parent,
+        }))
+    }
+
+    fn find_in(&self, dir: &Directory, name: &[u16]) -> io::Result<Option<Arc<Item>>> {
+        let listing = self.listing(dir)?;
+        Ok(listing.position(name).map(|i| listing.items[i].clone()))
+    }
+
+    fn enter(&self, parent: &Directory, item: &Item) -> io::Result<Directory> {
+        Ok(Directory {
+            content: self.fs.directory_of(&item.entry)?,
+            // a name that is no path component only matters to events and links
+            path: parent
+                .path
+                .join(&item.entry.cleartext_name)
+                .unwrap_or_else(|_| parent.path.clone()),
+        })
+    }
+
+    /// The entries of a directory.
+    pub fn list(&self, node: &Node) -> io::Result<Arc<Listing>> {
+        match &node.item {
+            None => self.listing(&self.root),
+            Some(item) => self.listing(&self.enter(&node.parent, item)?),
+        }
+    }
+
+    fn listing(&self, dir: &Directory) -> io::Result<Arc<Listing>> {
+        let slot = {
+            let mut listings = lock(&self.listings);
+            if listings.len() >= MAX_LISTINGS && !listings.contains_key(&dir.content.path) {
+                listings.retain(|_, slot| Arc::strong_count(slot) > 1); // being made right now
+            }
+            listings
+                .entry(dir.content.path.clone())
+                .or_default()
+                .clone()
+        };
+        let mut slot = lock(&slot);
+        if let Some((made, listing)) = &*slot {
+            if made.elapsed() < self.listing_ttl {
+                return Ok(listing.clone());
+            }
+        }
+        *slot = None;
+        let made = Instant::now();
+        let listing = Arc::new(self.read_listing(dir)?);
+        *slot = Some((made, listing.clone()));
+        Ok(listing)
+    }
+
+    fn read_listing(&self, dir: &Directory) -> io::Result<Listing> {
+        // sorted by the stored name, which decides who of two twins keeps it
+        let entries = self.fs.read_directory(&dir.content, &dir.path)?;
+        let index = NameIndex::new(entries.iter().map(|e| e.cleartext_name.as_str()));
+        let items = entries
+            .into_iter()
+            .zip(index.shown())
+            .map(|(entry, shown)| {
+                let (attributes, link) = self.resolve(dir, &entry);
+                Arc::new(Item {
+                    name: shown.name.encode_utf16().collect(),
+                    aliased: shown.aliased,
+                    attributes,
+                    link,
+                    entry,
+                })
+            })
+            .collect();
+        Ok(Listing { items, index })
+    }
+
+    /// What an entry looks like: a link like the file it leads to, or else like an empty file.
+    fn resolve(&self, dir: &Directory, entry: &DirEntry) -> (FileAttributes, Option<LinkTarget>) {
+        if entry.attributes.file_type != CiphertextFileType::Symlink {
+            return (entry.attributes.clone(), None);
+        }
+        let target = dir
+            .path
+            .join(&entry.cleartext_name)
+            .map_err(io::Error::other)
+            .and_then(|path| self.fs.metadata(&path));
+        let empty = FileAttributes {
+            size: 0,
+            ..entry.attributes.clone()
+        };
+        match target {
+            Ok(target) if target.is_file() => (target, Some(LinkTarget::File)),
+            Ok(target) if target.is_dir() => (empty, Some(LinkTarget::Directory)),
+            _ => (empty, Some(LinkTarget::Broken)),
+        }
+    }
+
+    /// Reads from a file; 0 bytes at its end.
+    pub fn read(&self, open: &OpenNode, buf: &mut [u8], position: u64) -> io::Result<usize> {
+        self.file(open)?.read_at(buf, position)
+    }
+
+    /// The size of a file, up to date if it has been read from.
+    pub fn size(&self, open: &OpenNode) -> u64 {
+        let listed = open.node.item.as_ref().map_or(0, |i| i.attributes.size);
+        let id = *lock(&open.file);
+        id.and_then(|id| lock(&self.open).files.get(&id).cloned())
+            .map_or(listed, |file| file.size())
+    }
+
+    /// The file behind a node, which is opened now if it is not yet.
+    fn file(&self, open: &OpenNode) -> io::Result<Arc<FileHandle>> {
+        let mut id = lock(&open.file);
+        if let Some(file) = id.and_then(|id| lock(&self.open).files.get(&id).cloned()) {
+            return Ok(file);
+        }
+        let file = Arc::new(self.open_file(&open.node)?);
+        let mut table = lock(&self.open);
+        if table.closed {
+            return Err(io::Error::other("the vault is locked"));
+        }
+        table.last_id += 1;
+        *id = Some(table.last_id);
+        let new_id = table.last_id;
+        table.files.insert(new_id, file.clone());
+        Ok(file)
+    }
+
+    fn open_file(&self, node: &Node) -> io::Result<FileHandle> {
+        let Some(item) = &node.item else {
+            return Err(io::ErrorKind::IsADirectory.into());
+        };
+        match item.link {
+            None => self.fs.open_entry(&item.entry),
+            Some(LinkTarget::File) => {
+                let path = node
+                    .parent
+                    .path
+                    .join(&item.entry.cleartext_name)
+                    .map_err(io::Error::other)?;
+                self.fs.open_file(&path, OpenOptions::read_only())
+            }
+            Some(LinkTarget::Directory) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "links to directories are not followed",
+            )),
+            Some(LinkTarget::Broken) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the link leads nowhere",
+            )),
+        }
+    }
+
+    pub fn close(&self, open: &OpenNode) {
+        let file = lock(&open.file)
+            .take()
+            .and_then(|id| lock(&self.open).files.remove(&id));
+        drop(file); // closes the ciphertext, with no lock held
+    }
+
+    /// Closes every file and refuses to open more; an error means that changes were lost.
+    pub fn revoke(&self) -> io::Result<()> {
+        let files = {
+            let mut table = lock(&self.open);
+            table.closed = true;
+            std::mem::take(&mut table.files)
+        };
+        let saved = self.fs.revoke_all();
+        drop(files);
+        saved
+    }
+
+    pub fn open_files(&self) -> usize {
+        lock(&self.open).files.len()
+    }
+}

@@ -212,6 +212,12 @@ impl CryptoPathMapper {
         Ok(self.resolve_directory_id(&dir_id))
     }
 
+    /// Like [`resolve_directory`](Self::resolve_directory); `NotFound` if there is no `dir.c9r`.
+    pub fn resolve_existing_directory(&self, dir_file: &Path) -> io::Result<CiphertextDirectory> {
+        let dir_id = self.dir_ids.load_existing(dir_file)?;
+        Ok(self.resolve_directory_id(&dir_id))
+    }
+
     pub fn resolve_directory_id(&self, dir_id: &str) -> CiphertextDirectory {
         Self::directory_for_id(&self.data_root, &self.cryptor, dir_id)
     }

@@ -972,3 +972,112 @@ fn a_symlink_that_could_not_be_read_again_is_not_created() {
     fs.create_symlink(&link, &longest).unwrap();
     assert_eq!(fs.read_link(&link).unwrap(), longest);
 }
+
+/// A file system on a storage that can be told to misbehave.
+fn faulty_fs(
+    options: CryptoFsOptions,
+) -> (
+    tempfile::TempDir,
+    CryptoFs,
+    Arc<crate::storage::testing::Faults>,
+) {
+    use crate::storage::testing::{virtual_root, TestStorage};
+    let (dir, _, _) = testutil::new_vault(220);
+    let backend = TestStorage::new(dir.path());
+    let faults = backend.faults.clone();
+    let opened = open_vault_with_key(
+        &Storage::new(backend),
+        &virtual_root(),
+        testutil::masterkey(),
+    )
+    .unwrap();
+    (dir, CryptoFs::open(opened, options), faults)
+}
+
+/// The directory stays because of the new entry, so it must stay complete.
+#[test]
+fn a_directory_that_gets_an_entry_while_it_is_deleted_keeps_its_id() {
+    let (_dir, fs, faults) = faulty_fs(CryptoFsOptions::default());
+    fs.create_dir(&path("/d")).unwrap();
+    let dir = fs.mapper().ciphertext_dir(&path("/d")).unwrap();
+    *faults.arrives_with_removed_dir_id.lock().unwrap() =
+        Some(fs.mapper().ciphertext_file_name(&dir.dir_id, "new.txt"));
+    assert_eq!(
+        fs.delete(&path("/d")).unwrap_err().kind(),
+        io::ErrorKind::DirectoryNotEmpty
+    );
+    assert_eq!(
+        crate::fs::dir_id::read_dir_id_backup(&fs.storage, &fs.cryptor, &dir.path).unwrap(),
+        dir.dir_id
+    );
+    assert_eq!(fs.read_dir(&path("/d")).unwrap().len(), 1);
+}
+
+#[test]
+fn a_directory_kept_for_its_hidden_entries_is_reported() {
+    let events = crate::fs::EventCollector::new();
+    let (_dir, fs, _) = faulty_fs(CryptoFsOptions {
+        events: events.sink(),
+        ..Default::default()
+    });
+    fs.create_dir(&path("/d")).unwrap();
+    let dir = fs.mapper().ciphertext_dir(&path("/d")).unwrap();
+    let foreign = format!("{}.c9r", "A".repeat(24));
+    fs.storage.write(dir.path.join(foreign), b"?").unwrap();
+    fs.delete(&path("/d")).unwrap_err();
+    assert_eq!(
+        events.take(),
+        vec![crate::fs::FilesystemEvent::HiddenEntriesKept {
+            cleartext_path: "/d".into(),
+            entries: 1
+        }]
+    );
+}
+
+/// Cryptomator for Android stores names as they come. A path never leads to such an entry, its node
+/// does.
+#[test]
+fn entries_with_a_decomposed_name_are_reached_through_their_node() {
+    let (_dir, fs) = test_fs(220, false);
+    let root = fs.root_directory();
+    fs.create_dir(&path("/caf\u{e9}")).unwrap();
+    fs.write_file(&path("/caf\u{e9}/r\u{e9}sum\u{e9}"), b"text", false)
+        .unwrap();
+    let rename = |dir: &CiphertextDirectory, composed: &str, decomposed: &str| {
+        let name = |n| {
+            dir.path
+                .join(fs.mapper().ciphertext_file_name(&dir.dir_id, n))
+        };
+        std::fs::rename(name(composed), name(decomposed)).unwrap();
+    };
+    let inner = fs.mapper().ciphertext_dir(&path("/caf\u{e9}")).unwrap();
+    rename(&inner, "r\u{e9}sum\u{e9}", "re\u{301}sume\u{301}");
+    rename(&root, "caf\u{e9}", "cafe\u{301}");
+
+    let entries = fs.read_directory(&root, &CleartextPath::root()).unwrap();
+    assert_eq!(entries[0].cleartext_name, "cafe\u{301}");
+    let dir = fs.directory_of(&entries[0]).unwrap();
+    let entries = fs.read_directory(&dir, &path("/caf\u{e9}")).unwrap();
+    assert_eq!(entries[0].cleartext_name, "re\u{301}sume\u{301}");
+    let file = fs.open_entry(&entries[0]).unwrap();
+    let mut buf = [0; 4];
+    file.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"text");
+    assert_eq!(
+        fs.directory_of(&entries[0]).unwrap_err().kind(),
+        io::ErrorKind::NotADirectory
+    );
+}
+
+/// A drive that is gone must not make directories disappear from a listing.
+#[test]
+fn a_storage_that_fails_is_an_error_and_not_an_empty_directory() {
+    let (_dir, fs, faults) = faulty_fs(CryptoFsOptions::default());
+    fs.write_file(&path("/f"), b"content", false).unwrap();
+    faults.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    fs.read_dir(&CleartextPath::root()).unwrap_err();
+    faults
+        .gone
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(fs.read_dir(&CleartextPath::root()).unwrap().len(), 1);
+}

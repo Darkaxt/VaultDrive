@@ -116,6 +116,10 @@ mod io_errors {
             format!("{path}: no such file or directory"),
         )
     }
+    /// The vault was locked while something was still open.
+    pub(crate) fn locked() -> io::Error {
+        io::Error::other("the vault is locked")
+    }
     pub(crate) fn already_exists(path: impl Display) -> io::Error {
         io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -176,7 +180,7 @@ mod io_errors {
 
 pub(crate) use io_errors::{
     already_exists, directory_not_empty, fs_loop, invalid_data, invalid_input, is_a_directory,
-    name_too_long, not_a_directory, not_a_link, not_found, read_only_fs, write_conflict,
+    locked, name_too_long, not_a_directory, not_a_link, not_found, read_only_fs, write_conflict,
 };
 
 #[cfg(test)]

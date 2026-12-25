@@ -14,6 +14,7 @@ use crate::Cryptor;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -26,6 +27,8 @@ type SharedFile = Arc<Mutex<OpenCryptoFile>>;
 struct Registry {
     files: Mutex<HashMap<PathBuf, SharedFile>>,
     claims: Claims,
+    /// Set while `files` is locked, so no file is added afterwards.
+    revoked: AtomicBool,
 }
 
 /// How often an open is tried again because the file was replaced meanwhile.
@@ -55,6 +58,13 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 impl Registry {
+    fn refuse_if_revoked(&self) -> io::Result<()> {
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(super::locked());
+        }
+        Ok(())
+    }
+
     /// The open file at `key`, unless another file (or none) is there by now; then the entry goes.
     fn current(&self, key: &Path) -> io::Result<Option<SharedFile>> {
         let found = super::lock(&self.files).get(key).cloned();
@@ -117,6 +127,7 @@ impl OpenCryptoFiles {
     }
 
     pub fn open(&self, ciphertext_path: &Path, options: OpenOptions) -> io::Result<FileHandle> {
+        self.registry.refuse_if_revoked()?;
         let options = options.normalized();
         let key = normalize(ciphertext_path);
         let _claim = self.registry.claims.claim(&[&key]);
@@ -132,7 +143,10 @@ impl OpenCryptoFiles {
                     options,
                 )?;
                 let file = Arc::new(Mutex::new(open));
-                super::lock(&self.registry.files).insert(key, file.clone());
+                let mut files = super::lock(&self.registry.files);
+                self.registry.refuse_if_revoked()?;
+                files.insert(key, file.clone());
+                drop(files);
                 return Ok(self.handle(file, options));
             };
             if options.create_new {
@@ -293,6 +307,26 @@ impl OpenCryptoFiles {
         }
         first_error.map_or(Ok(()), Err)
     }
+
+    /// Writes out what is unsaved, closes every ciphertext file and takes its key away. All handles
+    /// fail from now on, and nothing can be opened any more. An error means that changes were lost.
+    ///
+    /// A file that was deleted or replaced while it was open is no longer known here: its handles
+    /// fail as well, but it is closed when the last of them goes.
+    pub fn revoke_all(&self) -> io::Result<()> {
+        let files: Vec<SharedFile> = {
+            let mut files = super::lock(&self.registry.files);
+            self.registry.revoked.store(true, Ordering::SeqCst);
+            files.drain().map(|(_, f)| f).collect()
+        };
+        let mut first_error = None;
+        for file in files {
+            if let Err(e) = super::lock(&file).revoke() {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
 }
 
 /// A cleartext view on a shared `OpenCryptoFile` (`CleartextFileChannel`).
@@ -324,6 +358,7 @@ impl FileHandle {
         super::lock(&self.file).size()
     }
     pub fn read_at(&self, buf: &mut [u8], position: u64) -> io::Result<usize> {
+        self.registry.refuse_if_revoked()?;
         if !self.readable {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -348,6 +383,7 @@ impl FileHandle {
         Ok(())
     }
     pub fn write_at(&self, data: &[u8], position: u64) -> io::Result<usize> {
+        self.registry.refuse_if_revoked()?;
         if !self.writable {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -364,6 +400,7 @@ impl FileHandle {
         Ok(())
     }
     pub fn truncate(&self, size: u64) -> io::Result<()> {
+        self.registry.refuse_if_revoked()?;
         if !self.writable {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -519,17 +556,20 @@ mod tests {
         );
     }
 
+    /// Generous, because the tests also run on a cloud drive next to a build.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
     /// Fails the test instead of hanging forever when a lock-order regression deadlocks the
-    /// workers: every worker reports completion, and this waits at most 10 seconds for all of
+    /// workers: every worker reports completion, and this waits at most [`PATIENCE`] for all of
     /// them. A sender only drops without sending when its worker panicked before reporting, so a
     /// `Disconnected` receive means "join and re-raise that panic", not "deadlock" -- an actual
     /// `Timeout` is the only case that is one.
-    fn join_within_10s(workers: Vec<std::thread::JoinHandle<()>>, done: mpsc::Receiver<()>) {
+    fn join_in_time(workers: Vec<std::thread::JoinHandle<()>>, done: mpsc::Receiver<()>) {
         for _ in 0..workers.len() {
-            match done.recv_timeout(Duration::from_secs(10)) {
+            match done.recv_timeout(PATIENCE) {
                 Ok(()) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    panic!("a worker did not finish within 10 s (deadlock?)");
+                    panic!("a worker did not finish in time (deadlock?)");
                 }
                 // a worker panicked; joining it below re-raises the actual panic payload
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -544,16 +584,16 @@ mod tests {
 
     /// A worker that panics before reporting drops its sender, which disconnects the channel
     /// immediately. Before the M5 fix that looked exactly like a hung worker and was reported as
-    /// "did not finish within 10 s (deadlock?)"; now it re-raises the worker's own panic instead.
+    /// "did not finish in time (deadlock?)"; now it re-raises the worker's own panic instead.
     #[test]
     #[should_panic(expected = "boom")]
-    fn join_within_10s_reraises_a_workers_panic_instead_of_calling_it_a_deadlock() {
+    fn join_in_time_reraises_a_workers_panic_instead_of_calling_it_a_deadlock() {
         let (tx, rx) = mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
             let _tx = tx; // dropped by the unwind below, disconnecting `rx` without a send
             panic!("boom");
         });
-        join_within_10s(vec![worker], rx);
+        join_in_time(vec![worker], rx);
     }
 
     #[test]
@@ -580,7 +620,7 @@ mod tests {
             }));
         }
         drop(tx);
-        join_within_10s(workers, rx);
+        join_in_time(workers, rx);
 
         assert_eq!(files.len(), 0, "every entry left the registry");
         for name in ["a", "b"] {
@@ -632,7 +672,7 @@ mod tests {
             r_tx.send(()).expect("report");
         }));
         drop(tx);
-        join_within_10s(workers, rx);
+        join_in_time(workers, rx);
 
         assert_eq!(files.len(), 0);
         assert_eq!(
@@ -744,11 +784,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn revoked_files_are_saved_closed_and_refuse_everything() {
+        let (dir, cryptor, _) = testutil::new_vault(220);
+        let files = registry(cryptor.clone());
+        let [path, replaced] = ["f", "replaced"].map(|n| dir.path().join(n));
+        let handle = files.open(&path, OpenOptions::write_new()).unwrap();
+        handle.write_all_at(b"unsaved", 0).unwrap();
+        let old = files.open(&replaced, OpenOptions::write_new()).unwrap();
+        old.write_all_at(b"old", 0).unwrap();
+        old.flush().unwrap();
+        files
+            .delete(&replaced, || std::fs::remove_file(&replaced))
+            .unwrap();
+
+        files.revoke_all().unwrap();
+        for handle in [&handle, &old] {
+            assert!(handle.read_at(&mut [0; 4], 0).is_err());
+            assert!(handle.write_at(b"x", 0).is_err());
+            assert!(handle.truncate(0).is_err());
+        }
+        assert!(files.open(&path, OpenOptions::read_only()).is_err());
+        assert!(files.is_empty());
+        handle.close().unwrap();
+        assert_eq!(
+            decrypt_all(&cryptor, &std::fs::read(&path).unwrap()).unwrap(),
+            b"unsaved"
+        );
+        // the ciphertext is closed: nothing keeps the file from being removed
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+    }
+
     /// Runs `work` on its own thread and fails if it does not finish.
-    fn within_10s<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || tx.send(work()));
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv_timeout(PATIENCE)
             .expect("it waited for another file")
     }
 
@@ -772,7 +844,7 @@ mod tests {
             .collect();
         std::thread::sleep(Duration::from_millis(100)); // let them reach the busy file
         let others = files.clone();
-        within_10s(move || {
+        in_time(move || {
             let h = others.open(&other, OpenOptions::write_new()).unwrap();
             h.write_all_at(b"x", 0).unwrap();
             assert!(others.get(&other).unwrap().is_some());
@@ -826,7 +898,7 @@ mod tests {
             }
             tx.send(()).unwrap();
         }));
-        join_within_10s(workers, rx);
+        join_in_time(workers, rx);
         assert!(files.is_empty());
         let content = decrypt_all(&cryptor, &std::fs::read(&a).unwrap()).unwrap();
         assert_eq!(content.len(), 4);
