@@ -125,3 +125,6 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 - Ruling: the host prints kinds of events only, once each - names from the vault do not belong in a log.
 - Ruling: unlocking for a read-only drive still writes the `.bkup` files like Cryptomator does, if it can.
 - Tracked deferrals: a refused write to an aliased entry, sizes of unsaved files in listings, the list of files open for writing at a forced lock → Stage 4 (#21), verified by its write tests; the time to mount the full migrated vault → Stage 8 (#25), measured there; here it is measured with a generated vault.
+- Evidence without a drive (cc95102, 2026-12-25), gated: `cargo test` for the core and the host 434 passed (2 ignored, as before), clippy clean with `-D warnings`, release build; without WinFsp the host says so and ends with exit code 4.
+- Audit deferred to 2026-12-26T22:51Z: quota (request for cc95102). Nothing of this stage is installed before its verdict; the check script runs the build only on generated vaults.
+- Blocker: WinFsp is not installed on the test PC, and installing it needs the owner's approval. Open until then: everything `tools/mount-e2e.py` checks and measures, on a local disk and on the streaming drive.
