@@ -42,6 +42,7 @@ fn copy(fs: &CryptoFs, from: &Path, to: &CleartextPath) -> Result<(), Box<dyn Er
         } else {
             let mut file = std::fs::File::open(entry.path())?;
             fs.write_from_reader(&target, &mut file, false)?;
+            fs.set_times(&target, Some(entry.metadata()?.modified()?), None)?;
         }
     }
     Ok(())

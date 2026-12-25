@@ -15,6 +15,8 @@ pub struct Faults {
     /// How many more bytes file writes accept before they fail.
     pub writable_bytes: AtomicUsize,
     pub fail_renames: AtomicBool,
+    /// How often a file was read from.
+    pub reads: AtomicUsize,
     pub hide_file_ids: AtomicBool,
     /// Puts a file with this name next to a `dirid.c9r` that is removed, like a sync client whose
     /// change arrives at that moment.
@@ -28,6 +30,7 @@ impl Default for Faults {
         Self {
             writable_bytes: AtomicUsize::new(NO_LIMIT),
             fail_renames: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
             hide_file_ids: AtomicBool::new(false),
             arrives_with_removed_dir_id: Mutex::new(None),
             gone: AtomicBool::new(false),
@@ -79,6 +82,7 @@ struct TestFile {
 
 impl StorageFile for TestFile {
     fn read_at(&self, buf: &mut [u8], position: u64) -> io::Result<usize> {
+        self.faults.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read_at(buf, position)
     }
     fn write_at(&self, buf: &[u8], position: u64) -> io::Result<usize> {

@@ -157,12 +157,15 @@ impl CtrMacContentCryptor {
         out
     }
 
-    pub fn decrypt_chunk(
+    /// Decrypts into the start of `out`, which must have room for the contents, and returns their
+    /// length. `out` never gets anything that is not authentic.
+    pub fn decrypt_chunk_into(
         &self,
         ciphertext_chunk: &[u8],
         chunk_number: u64,
         header: &FileHeader,
-    ) -> Result<Vec<u8>> {
+        out: &mut [u8],
+    ) -> Result<usize> {
         if ciphertext_chunk.len() < NONCE_SIZE + MAC_SIZE || ciphertext_chunk.len() > CHUNK_SIZE {
             return Err(CoreError::InvalidArgument(format!(
                 "Invalid ciphertext chunk size: {}, expected range [{}, {}]",
@@ -181,9 +184,10 @@ impl CtrMacContentCryptor {
                 ))
             })?;
         let (chunk_nonce, ciphertext) = nonce_and_ciphertext.split_at(NONCE_SIZE);
-        let mut cleartext = ciphertext.to_vec();
-        apply_ctr(header.content_key(), chunk_nonce, &mut cleartext);
-        Ok(cleartext)
+        let out = &mut out[..ciphertext.len()];
+        out.copy_from_slice(ciphertext);
+        apply_ctr(header.content_key(), chunk_nonce, out);
+        Ok(ciphertext.len())
     }
 }
 
@@ -201,6 +205,28 @@ mod tests {
     const CHUNK1_EMPTY: &str = "a0a1a2a3a4a5a6a7a8a9aaabacadaeafbce25e58d844216c94d19cc661b42e587eb94d34f0308748c7ba61dffc6b4f34";
     const CHUNK7_FULL_SHA256: &str =
         "e65c9046e7ff61828986c3d8e47e17cbc7dd623677ee89bfd150cc9a304100fb";
+
+    fn decrypt(
+        cc: &CtrMacContentCryptor,
+        ciphertext: &[u8],
+        chunk_number: u64,
+        header: &FileHeader,
+    ) -> Result<Vec<u8>> {
+        let mut out = vec![0x55; CHUNK_SIZE];
+        match cc.decrypt_chunk_into(ciphertext, chunk_number, header, &mut out) {
+            Ok(len) => {
+                out.truncate(len);
+                Ok(out)
+            }
+            Err(e) => {
+                assert!(
+                    out.iter().all(|b| *b == 0x55),
+                    "unauthentic contents came out"
+                );
+                Err(e)
+            }
+        }
+    }
 
     fn masterkey() -> Masterkey {
         let mut raw = [0u8; 64];
@@ -280,14 +306,10 @@ mod tests {
         let header = hc.decrypt_header(&hex(ENC_HEADER)).unwrap();
         let cc = CtrMacContentCryptor::new(&masterkey());
         assert_eq!(
-            cc.decrypt_chunk(&hex(CHUNK0_HELLO_WORLD), 0, &header)
-                .unwrap(),
+            decrypt(&cc, &hex(CHUNK0_HELLO_WORLD), 0, &header).unwrap(),
             b"hello world"
         );
-        assert_eq!(
-            cc.decrypt_chunk(&hex(CHUNK1_EMPTY), 1, &header).unwrap(),
-            b""
-        );
+        assert_eq!(decrypt(&cc, &hex(CHUNK1_EMPTY), 1, &header).unwrap(), b"");
     }
 
     #[test]
@@ -296,17 +318,17 @@ mod tests {
         let header = hc.decrypt_header(&hex(ENC_HEADER)).unwrap();
         let cc = CtrMacContentCryptor::new(&masterkey());
         assert!(matches!(
-            cc.decrypt_chunk(&hex(CHUNK0_HELLO_WORLD), 1, &header),
+            decrypt(&cc, &hex(CHUNK0_HELLO_WORLD), 1, &header),
             Err(CoreError::AuthenticationFailed(_))
         ));
         let mut tampered = hex(CHUNK0_HELLO_WORLD);
         tampered[20] ^= 1;
         assert!(matches!(
-            cc.decrypt_chunk(&tampered, 0, &header),
+            decrypt(&cc, &tampered, 0, &header),
             Err(CoreError::AuthenticationFailed(_))
         ));
         assert!(matches!(
-            cc.decrypt_chunk(&[0u8; 47], 0, &header),
+            decrypt(&cc, &[0u8; 47], 0, &header),
             Err(CoreError::InvalidArgument(_))
         ));
     }
@@ -318,6 +340,6 @@ mod tests {
         let header = hc.create(&mut rng);
         let cc = CtrMacContentCryptor::new(&masterkey());
         let ct = cc.encrypt_chunk(&full_chunk(), 42, &header, &mut rng);
-        assert_eq!(cc.decrypt_chunk(&ct, 42, &header).unwrap(), full_chunk());
+        assert_eq!(decrypt(&cc, &ct, 42, &header).unwrap(), full_chunk());
     }
 }

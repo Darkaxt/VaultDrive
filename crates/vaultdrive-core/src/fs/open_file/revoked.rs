@@ -4,6 +4,7 @@ use crate::crypto::header::FileHeader;
 use crate::fs::locked;
 use crate::storage::{FileId, FileTimes, Metadata, StorageFile};
 use std::io;
+use std::sync::Arc;
 
 /// Stands where the ciphertext file was, so that it is closed now and not with the last handle.
 struct Revoked;
@@ -42,7 +43,8 @@ impl OpenCryptoFile {
         let saved = self.flush().and_then(|()| self.persist_own_times());
         self.chunks.clear();
         self.header = FileHeader::new(Vec::new(), 0, Default::default());
-        self.file = Box::new(Revoked);
+        self.ahead = Default::default();
+        self.file = Arc::new(Revoked);
         self.path = None;
         self.writable = false;
         saved

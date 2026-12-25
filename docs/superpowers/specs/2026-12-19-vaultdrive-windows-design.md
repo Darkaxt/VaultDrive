@@ -107,6 +107,8 @@ Risks to manage: kernel-to-user round trips per call, scrypt or key derivation o
 
 Thresholds (measured against the same tree in a plain folder on the same streaming drive, warm cache — see S5; first-open downloads reported separately): listing a 500-entry directory ≤ 2× plain and ≤ 150 ms; opening a 1 MB document ≤ 2× plain; sequential read of a large file ≥ 50% of plain throughput; cold mount of the full migrated vault ≤ 5 s to a listable root. Stage 3 may revise the numbers once with measurements, recorded here.
 
+Revision (Stage 3, 2026-12-25): "opening a 1 MB document ≤ 2× plain" holds for a document the virus scanner has seen on the drive; the first opening after a mount has a limit of its own, 50 ms. Measured: the first opening of any file, large or small, takes 5 to 7 ms longer, on a local disk as on the streaming drive, and the next one 0.2 ms. The drive reads nothing when a file is opened, so this is attributed to the scanner's look at a new file; the plain files it was compared with had been scanned when they were written. It does not make the drive unresponsive, so no exclusion is proposed for it.
+
 ## Google Drive for Desktop (Stage 0, #17)
 
 Measured on 2026-12-21 with Drive for Desktop 135.0.1 (Windows 11), throwaway Cryptomator-shaped data in My Drive; results in `docs/stage0/`.

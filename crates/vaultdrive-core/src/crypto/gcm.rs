@@ -3,7 +3,8 @@ use crate::crypto::header::{FileHeader, CONTENT_KEY_LEN, PAYLOAD_LEN};
 use crate::crypto::masterkey::Masterkey;
 use crate::crypto::rng::Rng;
 use crate::error::{CoreError, Result};
-use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
+use aes_gcm::aead::inout::InOutBuf;
+use aes_gcm::aead::{Aead, AeadInOut, KeyInit, Nonce, Payload, Tag};
 use aes_gcm::Aes256Gcm;
 use zeroize::Zeroizing;
 
@@ -138,12 +139,15 @@ impl GcmContentCryptor {
         out
     }
 
-    pub fn decrypt_chunk(
+    /// Decrypts into the start of `out`, which must have room for the contents, and returns their
+    /// length. `out` never gets anything that is not authentic.
+    pub fn decrypt_chunk_into(
         &self,
         ciphertext_chunk: &[u8],
         chunk_number: u64,
         header: &FileHeader,
-    ) -> Result<Vec<u8>> {
+        out: &mut [u8],
+    ) -> Result<usize> {
         if ciphertext_chunk.len() < GCM_NONCE_SIZE + GCM_TAG_SIZE
             || ciphertext_chunk.len() > CHUNK_SIZE
         {
@@ -155,16 +159,20 @@ impl GcmContentCryptor {
             )));
         }
         let (chunk_nonce, ciphertext_and_tag) = ciphertext_chunk.split_at(GCM_NONCE_SIZE);
+        let (ciphertext, tag) =
+            ciphertext_and_tag.split_at(ciphertext_and_tag.len() - GCM_TAG_SIZE);
+        let buffers = InOutBuf::new(ciphertext, &mut out[..ciphertext.len()])
+            .expect("both have the same length");
         let cipher = Aes256Gcm::new_from_slice(header.content_key()).expect("32-byte key");
         cipher
-            .decrypt(
+            .decrypt_inout_detached(
                 &nonce(chunk_nonce),
-                Payload {
-                    msg: ciphertext_and_tag,
-                    aad: &Self::aad(chunk_number, header),
-                },
+                &Self::aad(chunk_number, header),
+                buffers,
+                &Tag::<Aes256Gcm>::try_from(tag).expect("16-byte tag"),
             )
-            .map_err(|_| CoreError::AuthenticationFailed("Content tag mismatch.".into()))
+            .map_err(|_| CoreError::AuthenticationFailed("Content tag mismatch.".into()))?;
+        Ok(ciphertext.len())
     }
 }
 
@@ -183,6 +191,28 @@ mod tests {
     const CHUNK1_EMPTY: &str = "d8d9dadbdcdddedfa0a1a2a389d46c02b523fb8a3877bbf295d9547a";
     const CHUNK7_FULL_SHA256: &str =
         "d2455024dcaf35935ed35ef3bb040eb9c5d3b3492a415a4bfecbc9e6d8f8f93e";
+
+    fn decrypt(
+        cc: &GcmContentCryptor,
+        ciphertext: &[u8],
+        chunk_number: u64,
+        header: &FileHeader,
+    ) -> Result<Vec<u8>> {
+        let mut out = vec![0x55; CHUNK_SIZE];
+        match cc.decrypt_chunk_into(ciphertext, chunk_number, header, &mut out) {
+            Ok(len) => {
+                out.truncate(len);
+                Ok(out)
+            }
+            Err(e) => {
+                assert!(
+                    out.iter().all(|b| *b == 0x55),
+                    "unauthentic contents came out"
+                );
+                Err(e)
+            }
+        }
+    }
 
     fn masterkey() -> Masterkey {
         let mut raw = [0u8; 64];
@@ -270,14 +300,10 @@ mod tests {
         let header = hc.decrypt_header(&hex(ENC_HEADER)).unwrap();
         let cc = GcmContentCryptor;
         assert_eq!(
-            cc.decrypt_chunk(&hex(CHUNK0_HELLO_WORLD), 0, &header)
-                .unwrap(),
+            decrypt(&cc, &hex(CHUNK0_HELLO_WORLD), 0, &header).unwrap(),
             b"hello world"
         );
-        assert_eq!(
-            cc.decrypt_chunk(&hex(CHUNK1_EMPTY), 1, &header).unwrap(),
-            b""
-        );
+        assert_eq!(decrypt(&cc, &hex(CHUNK1_EMPTY), 1, &header).unwrap(), b"");
     }
 
     #[test]
@@ -286,17 +312,17 @@ mod tests {
         let header = hc.decrypt_header(&hex(ENC_HEADER)).unwrap();
         let cc = GcmContentCryptor;
         assert!(matches!(
-            cc.decrypt_chunk(&hex(CHUNK0_HELLO_WORLD), 1, &header),
+            decrypt(&cc, &hex(CHUNK0_HELLO_WORLD), 1, &header),
             Err(CoreError::AuthenticationFailed(_))
         ));
         let mut tampered = hex(CHUNK0_HELLO_WORLD);
         tampered[15] ^= 1;
         assert!(matches!(
-            cc.decrypt_chunk(&tampered, 0, &header),
+            decrypt(&cc, &tampered, 0, &header),
             Err(CoreError::AuthenticationFailed(_))
         ));
         assert!(matches!(
-            cc.decrypt_chunk(&[0u8; 27], 0, &header),
+            decrypt(&cc, &[0u8; 27], 0, &header),
             Err(CoreError::InvalidArgument(_))
         ));
     }
@@ -308,6 +334,6 @@ mod tests {
         let header = hc.create(&mut rng);
         let cc = GcmContentCryptor;
         let ct = cc.encrypt_chunk(&full_chunk(), 42, &header, &mut rng);
-        assert_eq!(cc.decrypt_chunk(&ct, 42, &header).unwrap(), full_chunk());
+        assert_eq!(decrypt(&cc, &ct, 42, &header).unwrap(), full_chunk());
     }
 }

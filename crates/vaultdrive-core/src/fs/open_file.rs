@@ -228,7 +228,8 @@ pub struct OpenCryptoFile {
     /// The path to name in events, also after `path` is gone.
     last_path: PathBuf,
     cleartext_path: Option<String>,
-    file: Box<dyn StorageFile>,
+    file: Arc<dyn StorageFile>,
+    ahead: runs::ReadAhead,
     file_id: Option<FileId>,
     writable: bool,
     header: FileHeader,
@@ -333,7 +334,8 @@ impl OpenCryptoFile {
             path: Some(path.to_path_buf()),
             last_path: path.to_path_buf(),
             cleartext_path: None,
-            file,
+            file: file.into(),
+            ahead: runs::ReadAhead::default(),
             file_id,
             writable: options.write,
             header,
@@ -414,7 +416,8 @@ impl OpenCryptoFile {
         if ids_differ(self.file_id, file_id) || !self.header_matches(&*file)? {
             return Ok(false);
         }
-        self.file = file;
+        self.file = file.into();
+        self.ahead = runs::ReadAhead::default();
         self.writable = true;
         Ok(true)
     }
@@ -453,11 +456,29 @@ impl OpenCryptoFile {
         }
         let limit = (readable - position).min(dst.len() as u64) as usize;
         let chunk_size = self.cryptor.file_content_cryptor().cleartext_chunk_size() as u64;
+        let last = (position + limit.saturating_sub(1) as u64) / chunk_size;
+        let (mut run, ahead) = self.continue_reading(position, limit);
         let mut read = 0usize;
         while read < limit {
             let pos = position + read as u64;
             let index = pos / chunk_size;
             let offset = (pos % chunk_size) as usize;
+            let cached = self.chunks.contains(index);
+            if !cached && !run.contains(index) && (index < last || ahead > 0) {
+                run = self.next_run(index, last, ahead)?;
+            }
+            if !cached && run.contains(index) {
+                if offset == 0 && limit - read >= chunk_size as usize {
+                    let out = &mut dst[read..read + chunk_size as usize];
+                    let len = self.decrypt_into(&run, index, out)?;
+                    read += len;
+                    if len < out.len() {
+                        break; // inconsistent ciphertext: shorter than its size claims
+                    }
+                    continue;
+                }
+                self.cache_from(&run, index)?;
+            }
             let chunk = self.chunk(index)?;
             let available = chunk.data.len().saturating_sub(offset);
             if available == 0 {
@@ -467,6 +488,7 @@ impl OpenCryptoFile {
             dst[read..read + len].copy_from_slice(&chunk.data[offset..offset + len]);
             read += len;
         }
+        self.pause_reading(position + read as u64, run, ahead);
         self.stats.add_bytes_read(read as u64);
         Ok(read)
     }
@@ -893,45 +915,13 @@ impl OpenCryptoFile {
     fn chunk(&mut self, index: u64) -> io::Result<&mut Chunk> {
         self.stats.add_chunk_cache_access();
         if !self.chunks.contains(index) {
-            self.stats.add_chunk_cache_miss();
-            let chunk = self.load_chunk(index)?;
-            self.put_chunk(index, chunk)?;
+            let run = self.read_run(index, index)?;
+            self.cache_from(&run, index)?;
         }
         self.chunks.touch(index);
         self.chunks
             .get_mut(index)
             .ok_or_else(|| io::Error::other(format!("chunk {index} vanished from the cache")))
-    }
-
-    /// `ChunkLoader.load`: beyond EOF the chunk is empty.
-    fn load_chunk(&mut self, index: u64) -> io::Result<Chunk> {
-        let position = ciphertext_position(&self.cryptor, index)?;
-        let content = self.cryptor.file_content_cryptor();
-        let overhead = content.ciphertext_chunk_size() - content.cleartext_chunk_size();
-        let mut buf = vec![0u8; content.ciphertext_chunk_size()];
-        let read = read_fully_at(&*self.file, &mut buf, position)?;
-        let seen = Fingerprint::of(&buf[..read]);
-        let data = if read <= overhead {
-            // Nothing there, an encrypted empty chunk as Java's streams write it, or the start of
-            // one whose write failed.
-            Zeroizing::new(Vec::new())
-        } else {
-            content
-                .decrypt_chunk(&buf[..read], index, &self.header)
-                .map_err(|e| {
-                    (self.events)(FilesystemEvent::DecryptionFailed {
-                        ciphertext_path: self.last_path.clone(),
-                        reason: e.to_string(),
-                    });
-                    super::invalid_data(format!("Unauthentic ciphertext in chunk {index}: {e}"))
-                })?
-        };
-        self.stats.add_bytes_decrypted(data.len() as u64);
-        Ok(Chunk {
-            data,
-            dirty: false,
-            seen,
-        })
     }
 
     /// `ChunkCache.putChunk` + eviction: the least recently used chunk is saved before it leaves the
@@ -974,6 +964,7 @@ fn ciphertext_position(cryptor: &Cryptor, index: u64) -> io::Result<u64> {
 }
 
 mod revoked;
+mod runs;
 #[cfg(test)]
 mod tests;
 mod times;

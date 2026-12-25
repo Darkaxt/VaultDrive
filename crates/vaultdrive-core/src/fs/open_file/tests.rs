@@ -273,3 +273,107 @@ proptest! {
         prop_assert_eq!(decrypt_all(&cryptor, &std::fs::read(&path).unwrap()).unwrap(), model);
     }
 }
+
+#[test]
+fn a_large_read_asks_the_storage_once_per_run_and_sees_unsaved_changes() {
+    use crate::storage::testing::{virtual_root, TestStorage};
+    use std::sync::atomic::Ordering;
+    const CHUNK: usize = 32 * 1024;
+    let cryptor = cryptor(CipherCombo::SivGcm);
+    let mut data = pattern(70 * CHUNK + 100);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("f"),
+        encrypt_all(&cryptor, &mut DetRng::default(), &data).unwrap(),
+    )
+    .unwrap();
+    let backend = TestStorage::new(dir.path());
+    let faults = backend.faults.clone();
+    let mut f = OpenCryptoFile::open(
+        Storage::new(backend),
+        cryptor.clone(),
+        Box::new(DetRng::default()),
+        Arc::new(CryptoFsStats::default()),
+        discard_events(),
+        &virtual_root().join("f"),
+        OpenOptions::read_write(),
+    )
+    .unwrap();
+    let reads = || faults.reads.swap(0, Ordering::SeqCst);
+    let mut buf = vec![0u8; data.len() + 10];
+    reads();
+    assert_eq!(f.read_at(&mut buf, 0).unwrap(), data.len());
+    assert!(buf[..data.len()] == data);
+    // 32 + 32 + 7 chunks; the end of the file may take a request of its own
+    assert!((3..=4).contains(&reads()));
+
+    // Changed chunks in the middle: they are saved and leave the cache while the read goes on.
+    for chunk in [5, 9, 40] {
+        let at = chunk * CHUNK + 17;
+        data[at..at + 3].copy_from_slice(b"new");
+        f.write_at(b"new", at as u64).unwrap();
+    }
+    for start in [0, 1, 3 * CHUNK + 5, 9 * CHUNK] {
+        let n = f.read_at(&mut buf, start as u64).unwrap();
+        assert!(buf[..n] == data[start..], "from {start}");
+    }
+
+    f.flush().unwrap();
+    // A damaged chunk makes the read fail, but not reads of what is around it.
+    drop(f);
+    let mut stored = std::fs::read(dir.path().join("f")).unwrap();
+    let content = cryptor.file_content_cryptor();
+    let header = cryptor.file_header_cryptor().header_size();
+    stored[header + 20 * content.ciphertext_chunk_size() + 1000] ^= 1;
+    std::fs::write(dir.path().join("f"), stored).unwrap();
+    let mut f = open(&cryptor, &dir.path().join("f"), OpenOptions::read_only()).unwrap();
+    let e = f.read_at(&mut buf, 0).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(f.read_at(&mut buf[..20 * CHUNK], 0).unwrap(), 20 * CHUNK);
+    let n = f.read_at(&mut buf, 21 * CHUNK as u64).unwrap();
+    assert!(buf[..n] == data[21 * CHUNK..]);
+}
+
+#[test]
+fn reading_on_gives_the_same_as_reading_anywhere() {
+    const CHUNK: usize = 32 * 1024;
+    let cryptor = cryptor(CipherCombo::SivGcm);
+    let mut data = pattern(70 * CHUNK + 100);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f");
+    let stored = encrypt_all(&cryptor, &mut DetRng::default(), &data).unwrap();
+    std::fs::write(&path, stored).unwrap();
+    for step in [4096, 50_000, 2 * CHUNK, 32 * CHUNK, 33 * CHUNK + 1] {
+        let mut f = open(&cryptor, &path, OpenOptions::read_only()).unwrap();
+        let mut buf = vec![0u8; step];
+        // with a jump back and one forward, which leave what was read ahead behind
+        for start in [0, 3 * CHUNK + 7, 40 * CHUNK] {
+            let mut at = start;
+            loop {
+                let n = f.read_at(&mut buf, at as u64).unwrap();
+                assert!(buf[..n] == data[at..at + n], "{step} bytes at {at}");
+                at += n;
+                if n == 0 || (start != 40 * CHUNK && at > start + 45 * CHUNK) {
+                    break;
+                }
+            }
+            assert!(start != 40 * CHUNK || at == data.len());
+        }
+    }
+
+    // Once the file is open for writing, nothing that was read ahead counts any more.
+    let mut f = open(&cryptor, &path, OpenOptions::read_only()).unwrap();
+    let mut buf = vec![0u8; 4 * CHUNK];
+    for i in 0..3 {
+        f.read_at(&mut buf, i * 4 * CHUNK as u64).unwrap();
+    }
+    assert!(f.reopen_writable().unwrap());
+    for chunk in 12..30 {
+        data[chunk * CHUNK] ^= 1;
+        f.write_at(&[data[chunk * CHUNK]], (chunk * CHUNK) as u64)
+            .unwrap();
+    }
+    let mut rest = vec![0u8; data.len()];
+    let n = f.read_at(&mut rest, 12 * CHUNK as u64).unwrap();
+    assert!(rest[..n] == data[12 * CHUNK..]);
+}

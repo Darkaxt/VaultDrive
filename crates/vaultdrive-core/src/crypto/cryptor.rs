@@ -151,11 +151,29 @@ impl ContentCryptor {
         chunk_number: u64,
         header: &FileHeader,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        let cleartext = match self {
-            ContentCryptor::Gcm(c) => c.decrypt_chunk(ciphertext_chunk, chunk_number, header)?,
-            ContentCryptor::CtrMac(c) => c.decrypt_chunk(ciphertext_chunk, chunk_number, header)?,
-        };
-        Ok(Zeroizing::new(cleartext))
+        let mut out = Zeroizing::new(vec![0u8; ciphertext_chunk.len()]);
+        let len = self.decrypt_chunk_into(ciphertext_chunk, chunk_number, header, &mut out)?;
+        out.truncate(len);
+        Ok(out)
+    }
+
+    /// [`Self::decrypt_chunk`] into the start of `out`, which must have room for the contents.
+    /// Returns their length. `out` never gets anything that is not authentic.
+    pub fn decrypt_chunk_into(
+        &self,
+        ciphertext_chunk: &[u8],
+        chunk_number: u64,
+        header: &FileHeader,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        match self {
+            ContentCryptor::Gcm(c) => {
+                c.decrypt_chunk_into(ciphertext_chunk, chunk_number, header, out)
+            }
+            ContentCryptor::CtrMac(c) => {
+                c.decrypt_chunk_into(ciphertext_chunk, chunk_number, header, out)
+            }
+        }
     }
 
     /// Cleartext size of a file body (ciphertext size WITHOUT the header). Mirrors `FileContentCryptor.cleartextSize`,

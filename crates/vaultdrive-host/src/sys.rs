@@ -115,11 +115,12 @@ impl Drop for Local {
 }
 
 /// The access rights of everything on the drive: the user who unlocked the vault, administrators and
-/// the system. Self-relative, as WinFsp wants it.
+/// the system may read. Without the right to write, programs learn when they open a file that it
+/// cannot be changed; the volume alone would only refuse the write. Self-relative, as WinFsp wants it.
 pub fn security_descriptor() -> io::Result<Vec<u8>> {
     let user = current_user_sid()?;
     let text = HSTRING::from(format!(
-        "O:{user}G:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)"
+        "O:{user}G:{user}D:P(A;;FRFX;;;{user})(A;;FRFX;;;SY)(A;;FRFX;;;BA)"
     ));
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     let mut size = 0u32;

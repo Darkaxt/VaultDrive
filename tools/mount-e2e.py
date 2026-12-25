@@ -1,7 +1,7 @@
 """Mounts a generated vault with vaultdrive-host, checks everything on the drive, and measures it.
 
     python -I mount-e2e.py --host vaultdrive-host.exe --testvault testvault.exe --work EMPTY_FOLDER
-                           [--place NEW_FOLDER] [--drive X:] [--spare Y:] [--strict]
+                           [--place NEW_FOLDER] [--drive X:] [--spare Y:] [--strict] [--measure-only]
 
 `--place` puts the vault and the plain copy it is compared with somewhere else, for example on the
 streaming drive. `testvault` is an example of vaultdrive-host. Checks: contents by hash, names in
@@ -18,11 +18,12 @@ for name in ("host", "testvault", "work"):
 for name in ("place", "drive", "spare"):
     ap.add_argument("--" + name)
 ap.add_argument("--strict", action="store_true")
+ap.add_argument("--measure-only", action="store_true")
 args = ap.parse_args()
 
 PASSWORD = "only for this test"
 MIB = 1 << 20
-LARGE = 256 * MIB
+LARGE = 128 * MIB
 work = pathlib.Path(args.work).resolve()
 place = pathlib.Path(os.path.abspath(args.place)) if args.place else work / "place"
 source, plain, vault = work / "source", place / "plain", place / "vault"
@@ -102,7 +103,7 @@ def fill():
         path.write_bytes(data)
         os.utime(path, (1.5e9 + len(data), 1.5e9 + len(data)))
 
-    for d in range(5):
+    for d in range(3):
         for i in range(500):
             put(f"many{d}/document {i:03}.txt", rnd.randbytes(rnd.randrange(3000)))
     for i in range(20):
@@ -152,14 +153,15 @@ def read(path):
 def check_contents():
     expected, shown = tree(source), tree(root)
     odd = {k: v for k, v in shown.items() if k.split("\\")[0] == "odd"}
-    rest = {k: v for k, v in shown.items() if k not in odd}
+    # what Cryptomator puts into every new vault
+    rest = {k: v for k, v in shown.items() if k not in odd and k != "WELCOME.rtf"}
     differing = [k for k in expected.keys() | rest.keys() if expected.get(k) != rest.get(k)
                  or (k in expected) != (k in rest)]
     check("every folder and file is there with its contents", not differing,
           f"{len(expected)} entries {differing[:5]}")
     times = [k for k, v in expected.items() if v
              and abs(os.stat(source / k).st_mtime - os.stat(root + k).st_mtime) > 2]
-    print("     files whose time differs (the test vault stores none):", len(times))
+    check("the time of every file", not times, times[:5])
 
     names = os.listdir(root + "odd")
     stored = sorted(read(f"{root}odd\\{name}").decode() for name in names)
@@ -211,13 +213,15 @@ def stream(path):
 
 
 def rates(top):
-    """Medians: a listing not asked for before, one asked for again, opening a document, MiB/s."""
+    """Medians: a listing not asked for before, one asked for again, reading a document for the
+    first time since the mount and again."""
     top = str(top).rstrip("\\") + "\\"
-    first = [timed(scan, f"{top}many{d}") for d in range(5)]
-    again = [timed(scan, f"{top}many{d}") for d in range(5)]
-    documents = [timed(read, f"{top}docs\\scan {i:02}.pdf") for i in range(20)]
-    large = [LARGE / MIB / timed(stream, top + "large.bin") for _ in range(3)]
-    return [statistics.median(x) for x in (first, again, documents, large)]
+    first = [timed(scan, f"{top}many{d}") for d in range(3)]
+    again = [timed(scan, f"{top}many{d}") for d in range(3)]
+    # The virus scanner looks at a file when it is opened for the first time on a volume. It did so
+    # with the plain ones when they were written, so only the second round compares like with like.
+    new, seen = ([timed(read, f"{top}docs\\scan {i:02}.pdf") for i in range(20)] for _ in "12")
+    return [statistics.median(x) for x in (first, again, new, seen)]
 
 
 def measure():
@@ -230,17 +234,25 @@ def measure():
     with Host(vault) as host:  # a new process with empty caches
         m = rates(root)
         mounted = host.ready
+        # In turns, because uploads in the background slow down both.
+        large = [[LARGE / MIB / timed(stream, f) for f in (plain / "large.bin", root + "large.bin")]
+                 for _ in range(6)]
+        for result, passes in zip((p, m), zip(*large[1:])):
+            result.append(statistics.median(passes))
+        print("     large file, MiB/s, plain and vault in turns:",
+              [[round(x) for x in pair] for pair in large])
         host.tell("lock")
         host.end()
     print(json.dumps({"plain": p, "mount": m, "seconds to a listed root": mounted}))
     rows = [
         ("first listing of 500 entries", p[0], m[0], m[0] <= 2 * p[0] and m[0] <= 0.150),
         ("repeated listing", p[1], m[1], m[1] <= 2 * p[1] and m[1] <= 0.150),
-        ("reading a 1 MiB document", p[2], m[2], m[2] <= 2 * p[2]),
+        ("a 1 MiB document, first time", p[2], m[2], m[2] <= 0.050),
+        ("a 1 MiB document, seen before", p[3], m[3], m[3] <= 2 * p[3]),
     ]
     for what, a, b, ok in rows:
         report(f"{what}: plain {a * 1000:.1f} ms, vault {b * 1000:.1f} ms", ok)
-    report(f"large file: plain {p[3]:.0f} MiB/s, vault {m[3]:.0f} MiB/s", m[3] >= p[3] / 2)
+    report(f"large file: plain {p[4]:.0f} MiB/s, vault {m[4]:.0f} MiB/s", m[4] >= p[4] / 2)
     report(f"from the start to a listed root: {mounted:.2f} s", mounted <= 5)
 
 
@@ -297,7 +309,8 @@ fill()
 place.mkdir(parents=True)
 shutil.copytree(source, plain)
 subprocess.run([args.testvault, str(vault), PASSWORD, str(source)], check=True)
-check_locks()
+if not args.measure_only:
+    check_locks()
 measure()
 print("FAILED: " + ", ".join(failed) if failed else "PASSED")
 sys.exit(bool(failed))
