@@ -224,3 +224,23 @@ fn a_failed_last_save_does_not_print_a_name() {
     assert!(message.contains("may be lost"));
     assert!(!message.contains("letter"), "{message}");
 }
+
+#[test]
+fn a_file_that_took_the_place_of_a_link_in_another_case_can_be_written() {
+    let (_dir, view) = vault(|fs| {
+        put(fs, "/target.txt", "target");
+        put(fs, "/new.txt", "new");
+        fs.create_symlink(&CleartextPath::parse("/Report.txt"), "target.txt")
+            .unwrap();
+    });
+    let file = open(&view, "/new.txt");
+    view.write(&file, b"N", 0, false, false).unwrap();
+    view.rename(&file, &wide("/report.txt"), true).unwrap();
+    view.write(&file, b"E", 1, false, false).unwrap();
+    view.cleanup(&file).unwrap();
+    view.close(&file);
+    let shown = node(&view, "/report.txt").item.unwrap();
+    assert_eq!(shown.name, "report.txt".encode_utf16().collect::<Vec<_>>());
+    assert_eq!(text(&view, "/report.txt"), "NEw");
+    assert_eq!(text(&view, "/target.txt"), "target");
+}

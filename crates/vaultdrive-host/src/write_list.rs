@@ -178,7 +178,9 @@ fn replay_open_handle(file: &mut File) -> io::Result<BTreeSet<String>> {
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     let mut active = BTreeSet::new();
-    for line in text.lines() {
+    // A last line without its end was cut off, and what it announces never happened.
+    let whole = text.rsplit_once('\n').map_or("", |(whole, _)| whole);
+    for line in whole.lines() {
         if let Some(rest) = line.strip_prefix('+') {
             if !rest.is_empty() {
                 active.insert(rest.to_string());
@@ -296,6 +298,24 @@ mod tests {
         let (second, check) = HostWriteList::in_dir(&store, &vault).unwrap();
         assert_eq!(check, 1);
         assert_eq!(second.check_entries().unwrap(), vec!["d/AA/BBBB/live.c9r"]);
+    }
+
+    #[test]
+    fn a_line_that_was_cut_off_is_no_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        let store = dir.path().join("lists");
+        let (list, _) = HostWriteList::in_dir(&store, &vault).unwrap();
+        list.add(&vault.join("d/AA/BBBB/f.c9r")).unwrap();
+        let open_path = lock(&list.state).open_path.clone();
+        drop(list);
+        let mut text = std::fs::read_to_string(&open_path).unwrap();
+        text.push_str("+d/AA/BB");
+        std::fs::write(&open_path, text).unwrap();
+        let (list, check) = HostWriteList::in_dir(&store, &vault).unwrap();
+        assert_eq!(check, 1);
+        assert_eq!(list.check_entries().unwrap(), ["d/AA/BBBB/f.c9r"]);
     }
 
     #[cfg(windows)]

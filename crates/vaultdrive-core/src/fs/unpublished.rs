@@ -53,7 +53,9 @@ pub struct Unpublished {
     state: Mutex<State>,
 }
 
-/// Normalized path key matching `open_files::normalize`.
+/// The key of a file in this table and in the registry of open files. Only makes the path absolute;
+/// `..` components are kept as they are. Callers must pass paths that the `CryptoPathMapper` produced,
+/// which never contain `..`.
 pub(crate) fn normalize(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }

@@ -8,6 +8,7 @@ use super::claims::Claims;
 use super::events::EventSink;
 use super::open_file::{OpenCryptoFile, OpenOptions, ReadsAhead};
 use super::stats::CryptoFsStats;
+use super::unpublished::normalize;
 use super::write_list::{noop_write_list, WriteList};
 use crate::crypto::rng::Rng;
 use crate::storage::{FileId, FileTimes, Storage};
@@ -56,12 +57,6 @@ impl std::fmt::Debug for OpenCryptoFiles {
             .field("open", &self.len())
             .finish_non_exhaustive()
     }
-}
-
-/// Only makes the path absolute; `..` components are kept as they are. Callers must pass paths
-/// that the `CryptoPathMapper` produced, which never contain `..`.
-fn normalize(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 impl Registry {
@@ -536,6 +531,10 @@ impl FileHandle {
     }
     pub fn file_id(&self) -> Option<FileId> {
         super::lock(&self.file).file_id()
+    }
+    /// Whether it is a new file that does not have its real name yet.
+    pub fn is_unpublished(&self) -> bool {
+        super::lock(&self.file).is_unpublished()
     }
     /// Whether somebody else's file was found under this one's name.
     pub fn lost_its_name(&self) -> bool {

@@ -423,7 +423,12 @@ impl VaultView {
         let file = lock(&open.file)
             .take()
             .and_then(|id| lock(&self.open).files.remove(&id));
+        // A new file that cannot even be saved now loses its name.
+        let unsaved = file.as_ref().is_some_and(|f| f.is_unpublished());
         drop(file); // closes the ciphertext, with no lock held
+        if unsaved {
+            self.invalidate_dir(&open.node().parent.content().path);
+        }
     }
 
     /// Closes every file and refuses to open more; an error means that changes were lost. Returns

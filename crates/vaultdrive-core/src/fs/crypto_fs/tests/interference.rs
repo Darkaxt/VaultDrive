@@ -256,3 +256,41 @@ fn what_was_to_be_replaced_is_still_there_after_a_failure() {
         assert!(fs.scan_leftovers().unwrap().is_empty());
     }
 }
+
+#[test]
+fn the_name_of_a_new_file_that_could_not_be_saved_is_free_again() {
+    let list = Arc::new(MemoryWriteList::new());
+    let (_dir, fs, faults) = faulty_fs(CryptoFsOptions {
+        write_list: list.clone(),
+        ..Default::default()
+    });
+    fs.create_dir(&path("/sub")).unwrap();
+    let h = draft(&fs, "/sub/a.txt", b"first");
+    faults.writable_bytes.store(0, Ordering::SeqCst);
+    h.cleanup().unwrap_err();
+    assert_eq!(names(&fs, "/sub"), ["a.txt"], "still open");
+    h.close().unwrap_err();
+    faults
+        .writable_bytes
+        .store(crate::storage::testing::NO_LIMIT, Ordering::SeqCst);
+    assert!(names(&fs, "/sub").is_empty());
+    assert_eq!(list.snapshot().len(), 1);
+    assert_eq!(fs.scan_leftovers().unwrap().len(), 1);
+    write(&fs, "/sub/a.txt", b"second");
+    assert_eq!(text(&fs, "/sub/a.txt"), b"second");
+    fs.delete(&path("/sub/a.txt")).unwrap();
+    assert!(names(&fs, "/sub").is_empty());
+}
+
+#[test]
+fn a_folder_with_a_temporary_file_in_use_is_not_deleted() {
+    let (_dir, fs) = test_fs(220, false);
+    fs.create_dir(&path("/sub")).unwrap();
+    let content = fs.mapper().ciphertext_dir(&path("/sub")).unwrap().path;
+    let busy = content.join(".0123abcd.vdtmp");
+    std::fs::write(&busy, b"a copy on its way").unwrap();
+    fs.unpublished.track_staged(&busy);
+    let err = fs.delete(&path("/sub")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::DirectoryNotEmpty);
+    assert!(busy.exists());
+}

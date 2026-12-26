@@ -370,7 +370,9 @@ impl VaultView {
     pub fn cleanup(&self, open: &OpenNode) -> io::Result<()> {
         if let Some(handle) = self.open_handle(open) {
             let before = handle.current_path();
-            handle.cleanup()?;
+            handle.cleanup().inspect_err(|_| {
+                self.invalidate_dir(&open.node().parent.content().path);
+            })?;
             let after = handle.current_path();
             let node = open.node();
             if before != after {
@@ -490,40 +492,7 @@ impl VaultView {
                 return Err(denied("directories neither replace nor are replaced"));
                 // as on NTFS
             }
-            if existing.entry.cleartext_name == dst_name {
-                self.fs.rename_entry(
-                    node.parent.content(),
-                    &src_item.entry,
-                    dst_parent.content(),
-                    &dst_parent.path,
-                    &dst_name,
-                    true,
-                )?;
-            } else {
-                // Step 1: atomically replace the existing entry's exact stored node.
-                self.fs.replace_entry_node(
-                    node.parent.content(),
-                    &src_item.entry,
-                    dst_parent.content(),
-                    &dst_parent.path,
-                    &existing.entry,
-                )?;
-                // Step 2: rename that node to the wanted spelling without replacing.
-                if self
-                    .fs
-                    .node_exists_exact(dst_parent.content(), &dst_name)?
-                    .is_none()
-                {
-                    let _ = self.fs.rename_entry(
-                        dst_parent.content(),
-                        &existing.entry,
-                        dst_parent.content(),
-                        &dst_parent.path,
-                        &dst_name,
-                        false,
-                    );
-                }
-            }
+            self.replace_file(&node, src_item, &dst_parent, &existing, &dst_name)?;
         } else {
             self.fs.rename_entry(
                 node.parent.content(),
@@ -571,6 +540,47 @@ impl VaultView {
             self.forget_links();
         }
         self.follow_rename(&src_item.entry.ciphertext_path, open);
+        Ok(())
+    }
+
+    /// Puts the file or link `src` in the place of `existing`, which is spelled `new_name` or differs
+    /// from it in case or composition.
+    fn replace_file(
+        &self,
+        node: &Node,
+        src: &Item,
+        dst_parent: &Directory,
+        existing: &Item,
+        new_name: &str,
+    ) -> io::Result<()> {
+        let dst = dst_parent.content();
+        if existing.entry.cleartext_name == new_name {
+            return self.fs.rename_entry(
+                node.parent.content(),
+                &src.entry,
+                dst,
+                &dst_parent.path,
+                new_name,
+                true,
+            );
+        }
+        // Step 1: atomically replace the existing entry's exact stored node.
+        self.fs.replace_entry_node(
+            node.parent.content(),
+            &src.entry,
+            dst,
+            &dst_parent.path,
+            &existing.entry,
+        )?;
+        // Step 2: rename that node, which is what `src` was, to the wanted spelling.
+        if self.fs.node_exists_exact(dst, new_name)?.is_none() {
+            let mut moved = src.entry.clone();
+            moved.ciphertext_path = existing.entry.ciphertext_path.clone();
+            moved.cleartext_name = existing.entry.cleartext_name.clone();
+            let _ = self
+                .fs
+                .rename_entry(dst, &moved, dst, &dst_parent.path, new_name, false);
+        }
         Ok(())
     }
 

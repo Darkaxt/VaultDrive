@@ -206,8 +206,7 @@ impl CryptoFs {
         };
         let (nodes, leftovers): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            is_vault_node(&name)
-                || (is_temp_name(&name) && !self.unpublished.is_own_staged(&entry.path()))
+            is_vault_node(&name) || is_temp_name(&name) // also one that is in use right now
         });
         if nodes.is_empty() {
             return Ok(leftovers);

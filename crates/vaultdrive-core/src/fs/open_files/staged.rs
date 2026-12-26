@@ -209,7 +209,10 @@ impl OpenCryptoFiles {
         let key = normalize(real_file_path);
         let _claim = self.registry.claims.claim(&[&key]);
         let Some(file) = self.registry.current(&key)? else {
-            return Ok(()); // it is gone already, and `current` dropped what was known of it
+            if let Some(ctx) = &self.registry.publisher {
+                ctx.unpublished.remove(&key);
+            }
+            return Ok(()); // it is gone already
         };
         let mut open = crate::fs::lock(&file);
         self.registry
@@ -324,6 +327,12 @@ impl FileHandle {
             });
         };
         if let Err(e) = file.flush_and_sync(false) {
+            if is_final_close {
+                // Nobody can save it any more. What there is stays as a leftover, and the name is free.
+                if let (Some(ctx), Some(p)) = (&self.registry.publisher, path) {
+                    ctx.unpublished.remove(p);
+                }
+            }
             self.emit_save_failed(Some(&entry.staged_path), &e);
             return Err(e);
         }

@@ -73,6 +73,18 @@ impl CryptoFs {
         self.open_entry_with(entry, OpenOptions::read_only())
     }
 
+    /// What every open is followed by; `shown` is the name for conflict events.
+    fn count_open(&self, handle: &FileHandle, options: OpenOptions, shown: String) {
+        if options.write {
+            self.stats.increment_accesses_written();
+            handle.set_cleartext_path(shown);
+        }
+        if options.read {
+            self.stats.increment_accesses_read();
+        }
+        self.stats.increment_accesses();
+    }
+
     /// Opens an existing listed file with `options` (read, write, truncate) (D7).
     pub fn open_entry_with(
         &self,
@@ -106,14 +118,7 @@ impl CryptoFs {
                 return Err(fs::write_conflict(&entry.cleartext_name));
             }
         }
-        if options.write {
-            self.stats.increment_accesses_written();
-            handle.set_cleartext_path(entry.cleartext_name.clone());
-        }
-        if options.read {
-            self.stats.increment_accesses_read();
-        }
-        self.stats.increment_accesses();
+        self.count_open(&handle, options, entry.cleartext_name.clone());
         Ok(handle)
     }
 
@@ -237,14 +242,7 @@ impl CryptoFs {
                     e
                 }
             })?;
-            if options.write {
-                self.stats.increment_accesses_written();
-                handle.set_cleartext_path(display);
-            }
-            if options.read {
-                self.stats.increment_accesses_read();
-            }
-            self.stats.increment_accesses();
+            self.count_open(&handle, options, display);
             let entry = self
                 .lister()
                 .find(parent, name)?
@@ -270,14 +268,7 @@ impl CryptoFs {
             staged_path: staged.clone(),
         };
         let handle = self.open_files.open_staged(&file_path, unpub, options)?;
-        if options.write {
-            self.stats.increment_accesses_written();
-            handle.set_cleartext_path(display);
-        }
-        if options.read {
-            self.stats.increment_accesses_read();
-        }
-        self.stats.increment_accesses();
+        self.count_open(&handle, options, display);
         let meta = self.storage.metadata(&staged).ok();
         let attributes = match &meta {
             Some(m) => attributes_from(
