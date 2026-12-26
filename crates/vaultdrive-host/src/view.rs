@@ -368,7 +368,7 @@ impl VaultView {
         };
         let saved = self.fs.revoke_all();
         drop(files);
-        self.fs.wait_for_reads();
+        self.fs.end_reads_ahead();
         saved
     }
 

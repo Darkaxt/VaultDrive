@@ -527,9 +527,10 @@ impl CryptoFs {
         self.open_files.revoke_all()
     }
 
-    /// Waits for the reads ahead that still hold a ciphertext file, however long the storage takes.
-    pub fn wait_for_reads(&self) {
-        self.open_files.reads_ahead().wait_until_none();
+    /// Ends reading ahead: waits for what still holds a ciphertext file, however long the storage
+    /// takes, and lets nothing new begin.
+    pub fn end_reads_ahead(&self) {
+        self.open_files.reads_ahead().end();
     }
 }
 

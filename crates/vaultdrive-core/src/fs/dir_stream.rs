@@ -105,7 +105,8 @@ impl DirectoryLister<'_> {
         Ok(out)
     }
 
-    /// The entry stored under exactly this name, without listing the directory.
+    /// The entry stored under exactly this name, without listing the directory. `None` only if there
+    /// is no such node; one that cannot be read is an error, so that nobody takes another instead.
     pub fn find(&self, dir: &CiphertextDirectory, name: &str) -> io::Result<Option<DirEntry>> {
         let path = self
             .mapper
@@ -125,7 +126,10 @@ impl DirectoryLister<'_> {
         };
         // only names the parent in events
         let shown_as = CleartextPath::root();
-        Ok(self.context(&shown_as, dir).describe(node, &meta))
+        match self.context(&shown_as, dir).describe(node, &meta) {
+            Some(entry) => Ok(Some(entry)),
+            None => Err(super::invalid_data("the entry cannot be read")),
+        }
     }
 
     fn context<'a>(

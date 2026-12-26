@@ -7,8 +7,15 @@ const MAX_RUNNING: usize = 8;
 
 #[derive(Debug, Default)]
 pub struct ReadsAhead {
-    running: Mutex<usize>,
+    state: Mutex<State>,
     ended: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    running: usize,
+    /// No new ones: the vault is being locked.
+    ended: bool,
 }
 
 /// One read; it counts until this is dropped.
@@ -16,25 +23,27 @@ pub(super) struct Running(Arc<ReadsAhead>);
 
 impl ReadsAhead {
     pub(super) fn begin(self: &Arc<Self>) -> Option<Running> {
-        let mut running = crate::fs::lock(&self.running);
-        (*running < MAX_RUNNING).then(|| {
-            *running += 1;
+        let mut state = crate::fs::lock(&self.state);
+        (!state.ended && state.running < MAX_RUNNING).then(|| {
+            state.running += 1;
             Running(self.clone())
         })
     }
 
-    /// Returns when the last one has ended and closed its file.
-    pub fn wait_until_none(&self) {
-        let mut running = crate::fs::lock(&self.running);
-        while *running > 0 {
-            running = self.ended.wait(running).unwrap_or_else(|e| e.into_inner());
+    /// Allows no more of them, also for files nobody finds any more because they were replaced, and
+    /// returns when the last one has closed its file.
+    pub fn end(&self) {
+        let mut state = crate::fs::lock(&self.state);
+        state.ended = true;
+        while state.running > 0 {
+            state = self.ended.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        *crate::fs::lock(&self.0.running) -= 1;
+        crate::fs::lock(&self.0.state).running -= 1;
         self.0.ended.notify_all();
     }
 }
@@ -77,7 +86,7 @@ mod tests {
         let (done, is_done) = mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                files.reads_ahead().wait_until_none();
+                files.reads_ahead().end();
                 done.send(()).unwrap();
             });
             assert!(is_done.recv_timeout(Duration::from_millis(100)).is_err());
@@ -94,6 +103,7 @@ mod tests {
         running.pop();
         assert!(reads.begin().is_some());
         running.clear();
-        reads.wait_until_none();
+        reads.end();
+        assert!(reads.begin().is_none(), "begun after the end");
     }
 }

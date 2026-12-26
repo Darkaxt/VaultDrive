@@ -279,6 +279,23 @@ fn links_with_decomposed_names_do_not_lead_to_composed_siblings() {
     assert!(looped.file().is_err());
 }
 
+/// The decomposed target is there but damaged; the link must not open the composed file instead.
+#[test]
+fn a_link_to_a_damaged_file_leads_nowhere_else() {
+    let (_dir, view) = changed("nested", LONG, |fs| {
+        let path = |p: &str| CleartextPath::parse(p);
+        fs.write_file(&path("/\u{e9}"), b"another file", false)
+            .unwrap();
+        let root = fs.root_directory();
+        let name = fs.mapper().ciphertext_file_name(&root.dir_id, "e\u{301}");
+        std::fs::create_dir(root.path.join(name)).unwrap(); // a node without any type file
+        fs.create_symlink(&path("/link"), "e\u{301}").unwrap();
+    });
+    let link = node(&view, "\\link").item.unwrap();
+    assert_eq!(link.link, Some(LinkTarget::Broken));
+    assert!(read(&view, "\\link").is_err());
+}
+
 #[test]
 fn looking_at_a_file_does_not_open_it() {
     let (_dir, view) = view("symlinks");
