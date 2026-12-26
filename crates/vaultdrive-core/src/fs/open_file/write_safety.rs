@@ -49,7 +49,12 @@ impl OpenCryptoFile {
         options: OpenOptions,
     ) -> io::Result<Self> {
         let on_disk = staged.as_deref().unwrap_or(logical_path);
-        let mut open = Self::open(storage, cryptor, rng, stats, events, on_disk, options)?;
+        // Defer truncate until `write_list` and `path` are installed (Point 7).
+        let open_opts = OpenOptions {
+            truncate: false,
+            ..options
+        };
+        let mut open = Self::open(storage, cryptor, rng, stats, events, on_disk, open_opts)?;
         open.write_list = write_list;
         open.path = Some(logical_path.to_path_buf());
         open.last_path = logical_path.to_path_buf();
@@ -64,6 +69,9 @@ impl OpenCryptoFile {
                 }
                 return Err(e);
             }
+        }
+        if options.normalized().truncate {
+            open.truncate(0)?;
         }
         Ok(open)
     }
@@ -135,23 +143,39 @@ impl OpenCryptoFile {
         self.handle_closed = true;
     }
 
-    /// Reopens the underlying OS ciphertext handle if it was closed after cleanup.
+    /// Reopens the underlying OS ciphertext handle if it was closed after cleanup, verifying that
+    /// the file on disk is still the same file (id and header) and refusing if replaced (Point 3).
     pub(crate) fn ensure_open(&mut self) -> io::Result<()> {
         if !self.handle_closed {
             return Ok(());
         }
+        if self.conflicted || self.replaced {
+            return Err(self.refusal());
+        }
         let Some(path) = self.disk_path().map(Path::to_path_buf) else {
             return Err(crate::fs::locked());
         };
-        let file = self.storage.open(
+        let file = match self.storage.open(
             &path,
             OpenFlags {
                 write: self.writable,
                 create: false,
                 create_new: false,
             },
-        )?;
-        self.file_id = file.file_id()?;
+        ) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.replaced = true;
+                return Err(self.conflict());
+            }
+            Err(e) => return Err(e),
+        };
+        let new_id = file.file_id()?;
+        if super::ids_differ(self.file_id, new_id) || !self.header_matches(&*file)? {
+            drop(file);
+            self.replaced = true;
+            return Err(self.conflict());
+        }
         self.file = file.into();
         self.handle_closed = false;
         Ok(())

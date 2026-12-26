@@ -43,6 +43,16 @@ pub enum FilesystemEvent {
     LeftoverTempFile {
         ciphertext_path: PathBuf,
     },
+    /// Unsaved changes could not be written, synced or published on cleanup or close.
+    SaveFailed {
+        ciphertext_path: PathBuf,
+        reason: String,
+    },
+    /// A file or directory marked for deletion could not be deleted on cleanup.
+    DeleteFailed {
+        ciphertext_path: PathBuf,
+        reason: String,
+    },
 }
 
 impl FilesystemEvent {
@@ -56,6 +66,8 @@ impl FilesystemEvent {
             FilesystemEvent::BrokenFileNode { .. } => "BROKEN_FILE_NODE",
             FilesystemEvent::HiddenEntriesKept { .. } => "HIDDEN_ENTRIES_KEPT",
             FilesystemEvent::LeftoverTempFile { .. } => "LEFTOVER_TEMP_FILE",
+            FilesystemEvent::SaveFailed { .. } => "SAVE_FAILED",
+            FilesystemEvent::DeleteFailed { .. } => "DELETE_FAILED",
         }
     }
 }
@@ -131,6 +143,26 @@ impl fmt::Display for FilesystemEvent {
                 write!(
                     f,
                     "leftover temporary file {}",
+                    ciphertext_path.display()
+                )
+            }
+            FilesystemEvent::SaveFailed {
+                ciphertext_path,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "changes to {} could not be saved: {reason}",
+                    ciphertext_path.display()
+                )
+            }
+            FilesystemEvent::DeleteFailed {
+                ciphertext_path,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "{} could not be deleted: {reason}",
                     ciphertext_path.display()
                 )
             }

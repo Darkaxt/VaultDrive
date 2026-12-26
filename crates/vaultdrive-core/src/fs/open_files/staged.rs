@@ -1,7 +1,7 @@
 //! Staged (unpublished) file lifecycle, cleanup-time publish/sync and write-list integration
 //! for [`OpenCryptoFiles`] and [`FileHandle`] (D1–D5, D10).
 use super::{normalize, FileHandle, OpenCryptoFiles, SharedFile};
-use crate::fs::events::EventSink;
+use crate::fs::events::{EventSink, FilesystemEvent};
 use crate::fs::open_file::{OpenCryptoFile, OpenOptions};
 use crate::fs::path_mapper::CryptoPathMapper;
 use crate::fs::unpublished::{publish_staged, Unpublished, UnpublishedEntry};
@@ -228,6 +228,28 @@ impl OpenCryptoFiles {
         Ok(())
     }
 
+    /// Deletes a published file, closing our own OS ciphertext handle first so streaming drives
+    /// do not deny the delete, then detaches and removes it from the registry (Point 1).
+    pub(crate) fn delete_closing(
+        &self,
+        ciphertext_path: &Path,
+        delete: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let key = normalize(ciphertext_path);
+        let _claim = self.registry.claims.claim(&[&key]);
+        let file = crate::fs::lock(&self.registry.files).get(&key).cloned();
+        let mut open = file.as_ref().map(|f| crate::fs::lock(f));
+        if let Some(open) = &mut open {
+            open.close_handle();
+        }
+        delete()?;
+        if let Some(mut open) = open {
+            open.detach_deleted();
+        }
+        crate::fs::lock(&self.registry.files).remove(&key);
+        Ok(())
+    }
+
     /// Returns the open file if it is currently in the map, without touching storage.
     pub(crate) fn get_cached(&self, ciphertext_path: &Path) -> Option<SharedFile> {
         let key = normalize(ciphertext_path);
@@ -236,6 +258,11 @@ impl OpenCryptoFiles {
 }
 
 impl FileHandle {
+    /// Current logical ciphertext file path of this handle (e.g. conflict path after publish).
+    pub fn current_path(&self) -> Option<PathBuf> {
+        crate::fs::lock(&self.file).path().map(Path::to_path_buf)
+    }
+
     /// WinFsp `cleanup`: when the last active handle is cleaned up, flushes, writes times, syncs
     /// to disk, publishes if unpublished, and closes the OS ciphertext handle (D2, D5, D10).
     pub fn cleanup(&self) -> io::Result<()> {
@@ -282,9 +309,14 @@ impl FileHandle {
                 .and_then(|ctx| ctx.unpublished.get(p))
         });
         let Some(entry) = unpublished_entry else {
-            return file.flush_and_sync(true);
+            return file.flush_and_sync(true).inspect_err(|e| {
+                self.emit_save_failed(file.disk_path().or(path), e);
+            });
         };
-        file.flush_and_sync(false)?;
+        if let Err(e) = file.flush_and_sync(false) {
+            self.emit_save_failed(Some(&entry.staged_path), &e);
+            return Err(e);
+        }
         file.close_handle();
         let Some(ctx) = &self.registry.publisher else {
             return Ok(());
@@ -292,11 +324,13 @@ impl FileHandle {
         let published_path = match publish_staged(&ctx.storage, &ctx.mapper, &ctx.events, &entry) {
             Ok(p) => p,
             Err(e) => {
+                // Keep in `unpublished` while handles are open (Point 9); keep on write_list always.
                 if is_final_close {
                     if let Some(p) = path {
                         ctx.unpublished.remove(p);
                     }
                 }
+                self.emit_save_failed(Some(&entry.staged_path), &e);
                 return Err(e);
             }
         };
@@ -318,6 +352,15 @@ impl FileHandle {
             }
         }
         Ok(())
+    }
+
+    fn emit_save_failed(&self, path: Option<&Path>, err: &io::Error) {
+        if let Some(ctx) = &self.registry.publisher {
+            (ctx.events)(FilesystemEvent::SaveFailed {
+                ciphertext_path: path.map(Path::to_path_buf).unwrap_or_default(),
+                reason: err.to_string(),
+            });
+        }
     }
 
     /// Releases this handle on `close()` or `Drop`.

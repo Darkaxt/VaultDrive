@@ -8,10 +8,11 @@
 use super::capabilities::max_cleartext_file_name_length;
 use super::ciphertext_path::CiphertextFilePath;
 use super::events::{EventSink, FilesystemEvent};
+use super::long_names::remove_empty_c9s_dir;
 use super::path::{child_display, CleartextPath};
 use super::path_mapper::CryptoPathMapper;
 use crate::constants::DEFLATED_FILE_SUFFIX;
-use crate::storage::{NodeType, Storage};
+use crate::storage::{is_active_staged, NodeType, Storage};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -136,90 +137,76 @@ impl Unpublished {
     }
 
     /// Scans `data_root` (`<vault>/d`) for `.vdtmp` files not created by this process (D4).
-    /// Reports each via `events` and returns their paths without deleting them.
+    /// Unreadable folders are skipped; candidates are re-checked at the end so transient
+    /// `write_atomic` temps of this process are never reported.
     pub fn scan_leftovers(
         &self,
         storage: &Storage,
         data_root: &Path,
         events: &EventSink,
     ) -> io::Result<Vec<PathBuf>> {
-        let mut found = Vec::new();
+        let mut candidates = Vec::new();
         let top = match storage.read_dir(data_root) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
-            Err(e) => return Err(e),
+            Err(_) => return Ok(Vec::new()),
         };
         for bucket in top {
             if bucket.node_type() != NodeType::Dir {
                 continue;
             }
-            let dirs = match storage.read_dir(bucket.path()) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
+            let Ok(dirs) = storage.read_dir(bucket.path()) else {
+                continue;
             };
             for content_dir in dirs {
                 if content_dir.node_type() != NodeType::Dir {
                     continue;
                 }
-                self.scan_dir(storage, &content_dir.path(), events, &mut found)?;
+                self.scan_dir(storage, &content_dir.path(), &mut candidates);
+            }
+        }
+        let mut found = Vec::new();
+        for path in candidates {
+            if !self.is_own_staged(&path)
+                && !is_active_staged(&path)
+                && storage.symlink_metadata(&path).is_ok()
+            {
+                events(FilesystemEvent::LeftoverTempFile {
+                    ciphertext_path: path.clone(),
+                });
+                found.push(path);
             }
         }
         Ok(found)
     }
 
-    fn scan_dir(
-        &self,
-        storage: &Storage,
-        dir: &Path,
-        events: &EventSink,
-        found: &mut Vec<PathBuf>,
-    ) -> io::Result<()> {
-        let entries = match storage.read_dir(dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+    fn scan_dir(&self, storage: &Storage, dir: &Path, candidates: &mut Vec<PathBuf>) {
+        let Ok(entries) = storage.read_dir(dir) else {
+            return;
         };
         for entry in entries {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             let path = entry.path();
-            if is_temp_name(name) && !self.is_own_staged(&path) {
-                events(FilesystemEvent::LeftoverTempFile {
-                    ciphertext_path: path.clone(),
-                });
-                found.push(path);
+            if is_temp_name(name) && !self.is_own_staged(&path) && !is_active_staged(&path) {
+                candidates.push(path);
             } else if entry.node_type() == NodeType::Dir && name.ends_with(DEFLATED_FILE_SUFFIX) {
-                self.scan_c9s(storage, &path, events, found)?;
+                self.scan_c9s(storage, &path, candidates);
             }
         }
-        Ok(())
     }
 
-    fn scan_c9s(
-        &self,
-        storage: &Storage,
-        c9s_dir: &Path,
-        events: &EventSink,
-        found: &mut Vec<PathBuf>,
-    ) -> io::Result<()> {
-        let entries = match storage.read_dir(c9s_dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+    fn scan_c9s(&self, storage: &Storage, c9s_dir: &Path, candidates: &mut Vec<PathBuf>) {
+        let Ok(entries) = storage.read_dir(c9s_dir) else {
+            return;
         };
         for entry in entries {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             let path = entry.path();
-            if is_temp_name(name) && !self.is_own_staged(&path) {
-                events(FilesystemEvent::LeftoverTempFile {
-                    ciphertext_path: path.clone(),
-                });
-                found.push(path);
+            if is_temp_name(name) && !self.is_own_staged(&path) && !is_active_staged(&path) {
+                candidates.push(path);
             }
         }
-        Ok(())
     }
 }
 
@@ -261,7 +248,7 @@ fn try_publish_to(
         .persist_long_file_name(storage)
         .and_then(|()| storage.rename_noreplace(staged, target.file_path()));
     if res.is_err() {
-        let _ = storage.remove_dir_all(target.raw_path());
+        remove_empty_c9s_dir(storage, target.raw_path());
     }
     res
 }

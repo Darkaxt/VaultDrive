@@ -1,6 +1,6 @@
 //! `LongFileNameProvider`: names longer than the shortening threshold are stored as
 //! `BASE64URL(SHA1(name)).c9s/` directories holding the full name in `name.c9s`.
-use crate::constants::{DEFLATED_FILE_SUFFIX, INFLATED_FILE_NAME};
+use crate::constants::{DEFLATED_FILE_SUFFIX, DIR_FILE_NAME, INFLATED_FILE_NAME};
 use crate::storage::Storage;
 use data_encoding::BASE64URL;
 use sha1::{Digest, Sha1};
@@ -34,6 +34,35 @@ impl DeflatedFileName {
 
 pub fn is_deflated(name: &str) -> bool {
     name.ends_with(DEFLATED_FILE_SUFFIX)
+}
+
+/// Removes an empty `.c9s` node directory (and its `name.c9s`), leaving both alone if any other
+/// file (e.g. a concurrently synced `contents.c9r`) is inside.
+pub(crate) fn remove_empty_c9s_dir(storage: &Storage, c9s_dir: &Path) {
+    remove_empty_node_dir(storage, c9s_dir, &[INFLATED_FILE_NAME]);
+}
+
+/// Removes a newly created directory node on rollback, only if it holds nothing beyond `dir.c9r`
+/// and `name.c9s`.
+pub(crate) fn remove_empty_dir_node(storage: &Storage, node_dir: &Path) {
+    remove_empty_node_dir(storage, node_dir, &[DIR_FILE_NAME, INFLATED_FILE_NAME]);
+}
+
+fn remove_empty_node_dir(storage: &Storage, dir: &Path, allowed: &[&str]) {
+    let entries = match storage.read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    if entries.iter().any(|e| {
+        let name = e.file_name();
+        !allowed.iter().any(|a| name == *a)
+    }) {
+        return;
+    }
+    for entry in entries {
+        let _ = storage.remove_file(entry.path());
+    }
+    let _ = storage.remove_dir(dir);
 }
 
 /// The deflated *name* of a long file name: `BASE64URL(SHA1(longName)).c9s`.

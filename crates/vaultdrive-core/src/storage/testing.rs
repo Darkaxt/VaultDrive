@@ -33,6 +33,9 @@ pub struct Faults {
     durable: Mutex<HashMap<PathBuf, Vec<u8>>>,
     /// Total `sync_all` calls observed.
     pub syncs: AtomicUsize,
+    /// When a `name.c9s` file is renamed into this `.c9s` directory, puts a foreign `contents.c9r`
+    /// there, simulating a sync client racing with a shortened-name publish.
+    pub arrives_on_c9s_name: Mutex<Option<(PathBuf, Vec<u8>)>>,
 }
 
 impl Default for Faults {
@@ -48,6 +51,7 @@ impl Default for Faults {
             hang_from: AtomicU64::new(u64::MAX),
             durable: Mutex::new(HashMap::new()),
             syncs: AtomicUsize::new(0),
+            arrives_on_c9s_name: Mutex::new(None),
         }
     }
 }
@@ -231,6 +235,18 @@ impl StorageBackend for TestStorage {
         let (f, t) = (self.map(from)?, self.map(to)?);
         LocalStorage.rename(&f, &t)?;
         self.faults.rename_durable(&f, &t);
+        if to.file_name() == Some(std::ffi::OsStr::new(crate::constants::INFLATED_FILE_NAME)) {
+            if let Some(parent) = to.parent() {
+                let mut guard = self.faults.arrives_on_c9s_name.lock().unwrap();
+                if guard.as_ref().is_some_and(|(p, _)| p == parent) {
+                    let (_, bytes) = guard.take().unwrap();
+                    let _ = std::fs::write(
+                        t.parent().unwrap().join(crate::constants::CONTENTS_FILE_NAME),
+                        bytes,
+                    );
+                }
+            }
+        }
         Ok(())
     }
     fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {

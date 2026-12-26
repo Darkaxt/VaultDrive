@@ -1,14 +1,18 @@
 //! Deleting files, links and directories.
 use super::nodes::entry_file_path;
 use super::{is_not_empty_error, remove_recursively, CryptoFs};
-use crate::constants::{DIR_FILE_NAME, DIR_ID_BACKUP_FILE_NAME, INUSE_FILE_SUFFIX, SYMLINK_FILE_NAME};
+use crate::constants::{
+    CONTENTS_FILE_NAME, DEFLATED_FILE_SUFFIX, DIR_FILE_NAME, DIR_ID_BACKUP_FILE_NAME,
+    INUSE_FILE_SUFFIX, SYMLINK_FILE_NAME,
+};
 use crate::fs::dir_stream::matches_encrypted_content_pattern;
+use crate::fs::unpublished::is_temp_name;
 use crate::fs::{
     self, CiphertextDirectory, CiphertextFilePath, CiphertextFileType, CleartextPath, DirEntry,
-    FilesystemEvent,
+    FileHandle, FilesystemEvent,
 };
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Whether an entry of a content directory is an encrypted file, directory or link. In-use markers
 /// (`.c9u`) and everything else are leftovers once the directory goes.
@@ -44,6 +48,31 @@ impl CryptoFs {
                 })
             }
         }
+    }
+
+    /// Deletes an open file or a listed entry without publishing an unpublished file first (Point 1).
+    /// If `handle` is present, deletes the handle's exact current node (e.g. a conflict name it was
+    /// published to), never an unrelated file that appeared under the old name.
+    pub fn delete_open_or_entry(
+        &self,
+        handle: Option<&FileHandle>,
+        entry: &DirEntry,
+        shown_as: &CleartextPath,
+    ) -> io::Result<()> {
+        self.assert_writable()?;
+        if let Some(handle) = handle {
+            let Some(current) = handle.current_path() else {
+                return Ok(()); // already deleted/detached
+            };
+            if self.unpublished.contains(&current) {
+                return self.open_files.delete_unpublished(&current);
+            }
+            let raw = raw_node_for_file(&current);
+            return self
+                .open_files
+                .delete_closing(&current, || remove_recursively(&self.storage, &raw));
+        }
+        self.delete_entry(entry, shown_as)
     }
 
     /// Deletes a listed entry by its stored node (D3, D7).
@@ -143,7 +172,11 @@ impl CryptoFs {
             .storage
             .read_dir(&dir.path)?
             .into_iter()
-            .partition(|entry| is_vault_node(&entry.file_name().to_string_lossy()));
+            .partition(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                is_vault_node(&name)
+                    || (is_temp_name(&name) && !self.unpublished.is_own_staged(&entry.path()))
+            });
         if !nodes.is_empty() {
             if self.lister().list(cleartext_dir)?.is_empty() {
                 (self.options.events)(FilesystemEvent::HiddenEntriesKept {
@@ -167,4 +200,16 @@ impl CryptoFs {
             }
         })
     }
+}
+
+/// Maps a ciphertext file path (`<node>.c9r` or `<node>.c9s/contents.c9r`) back to its raw node.
+fn raw_node_for_file(file_path: &Path) -> PathBuf {
+    if file_path.file_name() == Some(std::ffi::OsStr::new(CONTENTS_FILE_NAME)) {
+        if let Some(parent) = file_path.parent() {
+            if parent.to_string_lossy().ends_with(DEFLATED_FILE_SUFFIX) {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    file_path.to_path_buf()
 }

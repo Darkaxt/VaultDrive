@@ -4,12 +4,46 @@
 //! Paths are plain keys below whatever root the back end defines; the core only joins and splits
 //! them. Errors are [`io::Error`]s, and the core relies on the kinds `NotFound`, `AlreadyExists`,
 //! `DirectoryNotEmpty` and `NotADirectory`.
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::SystemTime;
+
+static ACTIVE_STAGED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+struct ActiveStagedGuard(PathBuf);
+
+impl ActiveStagedGuard {
+    fn track(path: &Path) -> Self {
+        let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        ACTIVE_STAGED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone());
+        Self(key)
+    }
+}
+
+impl Drop for ActiveStagedGuard {
+    fn drop(&mut self) {
+        ACTIVE_STAGED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// Whether `path` is an in-flight temporary file created by `write_atomic` in this process.
+pub(crate) fn is_active_staged(path: &Path) -> bool {
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    ACTIVE_STAGED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&key)
+}
 
 pub mod local;
 #[cfg(test)]
@@ -280,6 +314,7 @@ impl Storage {
     pub fn write_atomic(&self, path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Result<()> {
         let path = path.as_ref();
         let staged = staged_path(path);
+        let _guard = ActiveStagedGuard::track(&staged);
         self.write_new_synced(&staged, bytes)
             .and_then(|()| self.rename(&staged, path))
             .inspect_err(|_| {
