@@ -1,4 +1,4 @@
-//! The drive: answers WinFsp from a [`Session`]. Read-only.
+//! The drive: answers WinFsp from a [`Session`] (D9–D13).
 use crate::lock;
 use crate::names::same_but_for_case;
 use crate::session::Session;
@@ -9,17 +9,21 @@ use std::ffi::c_void;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use vaultdrive_core::FileAttributes;
 use windows::Win32::Foundation::{
     NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_DEVICE_NOT_READY,
-    STATUS_END_OF_FILE, STATUS_FILE_CORRUPT_ERROR, STATUS_FILE_IS_A_DIRECTORY,
-    STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY,
-    STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_FILE_CORRUPT_ERROR,
+    STATUS_FILE_IS_A_DIRECTORY, STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED,
+    STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_SHARING_VIOLATION,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY};
+use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::{
-    DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo, VolumeInfo,
-    WideNameInfo,
+    DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, ModificationDescriptor,
+    OpenFileInfo, VolumeInfo, WideNameInfo,
 };
 use winfsp::host::{FileSystemHost, VolumeParams};
 use winfsp::{FspError, U16CStr};
@@ -33,6 +37,11 @@ const WANTS_DIRECTORY: u32 = 0x1;
 const WANTS_FILE: u32 = 0x40;
 /// `FILE_READ_DATA` and `FILE_EXECUTE` of the access rights.
 const READS_DATA: u32 = 0x1 | 0x20;
+/// `FILE_WRITE_DATA` and `FILE_APPEND_DATA`.
+const WRITES_DATA: u32 = 0x2 | 0x4;
+/// Any access right that mutates data, attributes or deletes (`WRITE_DATA | APPEND_DATA | WRITE_ATTRIBUTES | DELETE`).
+const MODIFIES: u32 = 0x2 | 0x4 | 0x100 | 0x1_0000;
+const UNIX_EPOCH_FILETIME: i128 = 116_444_736_000_000_000;
 
 /// A mounted vault. The drive goes when this is dropped.
 pub struct Mount {
@@ -50,7 +59,8 @@ impl Mount {
     /// succeeded before.
     pub fn new(session: Arc<Session>, drive: &str) -> io::Result<Self> {
         winfsp::winfsp_init().map_err(|e| io::Error::other(format!("WinFsp: {e:?}")))?;
-        let vault = session.with(|view| Ok(view.vault_path().to_path_buf()))?;
+        let (vault, read_only) =
+            session.with(|view| Ok((view.vault_path().to_path_buf(), view.is_read_only())))?;
         let mut params = VolumeParams::new();
         params
             .sector_size(SECTOR)
@@ -66,15 +76,16 @@ impl Mount {
             .case_preserved_names(true)
             .unicode_on_disk(true)
             .persistent_acls(true)
-            .read_only_volume(true)
-            .post_cleanup_when_modified_only(true)
+            .read_only_volume(read_only)
+            .post_cleanup_when_modified_only(false)
             .filesystem_name("VaultDrive");
         let context = Drive {
-            security: sys::security_descriptor()?,
+            security: sys::security_descriptor(read_only)?,
             label: vault
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            read_only,
             session,
         };
         let mut host = FileSystemHost::<Drive>::new(params, context)?;
@@ -95,6 +106,7 @@ struct Drive {
     session: Arc<Session>,
     security: Vec<u8>,
     label: String,
+    read_only: bool,
 }
 
 /// What the kernel holds on to. No key and no open file is in here, see [`Session::lock`].
@@ -120,6 +132,14 @@ impl Drive {
         self.session.with(work).map_err(|e| status(&e))
     }
 
+    fn assert_writable(&self) -> winfsp::Result<()> {
+        if self.read_only {
+            Err(STATUS_MEDIA_WRITE_PROTECTED.into())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Without a buffer only the size is wanted. One that is too small is an error of its own: the
     /// binding cannot pass on the size with `STATUS_BUFFER_OVERFLOW`, and success would make the
     /// system trust an empty buffer. WinFsp offers 1 KiB, several times what is needed.
@@ -134,11 +154,9 @@ impl Drive {
     }
 
     fn describe(&self, open: &OpenNode, info: &mut FileInfo) -> winfsp::Result<()> {
-        let size = self.with(|view| Ok(view.size(open)))?;
-        fill_info(open.node.item.as_deref(), info);
-        if !open.node.is_directory() {
-            set_size(info, size);
-        }
+        let attrs = self.with(|view| view.file_info(open))?;
+        let node = open.node();
+        fill_info_from(node.item.as_deref(), &attrs, info);
         Ok(())
     }
 }
@@ -174,13 +192,24 @@ impl FileSystemContext for Drive {
         if !node.is_directory() && create_options & WANTS_DIRECTORY != 0 {
             return Err(STATUS_NOT_A_DIRECTORY.into());
         }
+        if granted_access & MODIFIES != 0 {
+            self.assert_writable()?;
+            if node.item.as_ref().is_some_and(|i| i.aliased) {
+                return Err(STATUS_ACCESS_DENIED.into());
+            }
+        }
         // Now, and not at the first read: whoever sees a size of 0 never reads.
         if let Some(item) = node.item.as_ref().filter(|i| !i.is_directory()) {
-            if granted_access & READS_DATA != 0 {
+            if granted_access & (READS_DATA | WRITES_DATA) != 0 {
                 item.file().map_err(|e| status(&e))?;
             }
         }
-        fill_info(node.item.as_deref(), info.as_mut());
+        let open = OpenNode::from(node.clone());
+        if let Ok(attrs) = self.with(|view| view.file_info(&open)) {
+            fill_info_from(node.item.as_deref(), &attrs, info.as_mut());
+        } else {
+            fill_info(node.item.as_deref(), info.as_mut());
+        }
         // The kernel accepts the real spelling only if it differs in nothing but case. Without any
         // it would call the file by its name in capitals.
         let requested = path.as_slice();
@@ -190,9 +219,140 @@ impl FileSystemContext for Drive {
             info.set_normalized_name(requested, None);
         }
         Ok(Box::new(Opened {
-            open: node.into(),
+            open,
             listing: Mutex::new(None),
         }))
+    }
+
+    fn create(
+        &self,
+        path: &U16CStr,
+        create_options: u32,
+        _granted_access: u32,
+        _file_attributes: u32,
+        _security_descriptor: Option<&[c_void]>,
+        _allocation_size: u64,
+        _extra_buffer: Option<&[u8]>,
+        _extra_buffer_is_reparse_point: bool,
+        info: &mut OpenFileInfo,
+    ) -> winfsp::Result<Self::FileContext> {
+        self.assert_writable()?;
+        let is_dir = create_options & WANTS_DIRECTORY != 0;
+        let open = self.with(|view| {
+            if is_dir {
+                view.create_dir(path.as_slice())
+            } else {
+                view.create_file(path.as_slice(), true)
+            }
+        })?;
+        let node = open.node();
+        fill_info(node.item.as_deref(), info.as_mut());
+        let requested = path.as_slice();
+        if same_but_for_case(requested, &node.path) {
+            info.set_normalized_name(&node.path, None);
+        } else {
+            info.set_normalized_name(requested, None);
+        }
+        Ok(Box::new(Opened {
+            open,
+            listing: Mutex::new(None),
+        }))
+    }
+
+    fn overwrite(
+        &self,
+        context: &Self::FileContext,
+        _file_attributes: u32,
+        _replace_file_attributes: bool,
+        _allocation_size: u64,
+        _extra_buffer: Option<&[u8]>,
+        info: &mut FileInfo,
+    ) -> winfsp::Result<()> {
+        self.assert_writable()?;
+        self.with(|view| view.set_file_size(&context.open, 0, false))?;
+        self.describe(&context.open, info)
+    }
+
+    fn write(
+        &self,
+        context: &Self::FileContext,
+        buffer: &[u8],
+        offset: u64,
+        write_to_eof: bool,
+        constrained_io: bool,
+        info: &mut FileInfo,
+    ) -> winfsp::Result<u32> {
+        self.assert_writable()?;
+        let written = self.with(|view| {
+            view.write(&context.open, buffer, offset, write_to_eof, constrained_io)
+        })?;
+        self.describe(&context.open, info)?;
+        Ok(written as u32)
+    }
+
+    fn flush(
+        &self,
+        context: Option<&Self::FileContext>,
+        info: &mut FileInfo,
+    ) -> winfsp::Result<()> {
+        match context {
+            Some(ctx) => {
+                self.with(|view| view.flush(&ctx.open))?;
+                self.describe(&ctx.open, info)
+            }
+            None => self.with(|view| view.flush_all()),
+        }
+    }
+
+    fn set_file_size(
+        &self,
+        context: &Self::FileContext,
+        new_size: u64,
+        set_allocation_size: bool,
+        info: &mut FileInfo,
+    ) -> winfsp::Result<()> {
+        self.assert_writable()?;
+        self.with(|view| view.set_file_size(&context.open, new_size, set_allocation_size))?;
+        self.describe(&context.open, info)
+    }
+
+    fn set_basic_info(
+        &self,
+        context: &Self::FileContext,
+        _file_attributes: u32,
+        _creation_time: u64,
+        last_access_time: u64,
+        last_write_time: u64,
+        _last_change_time: u64,
+        info: &mut FileInfo,
+    ) -> winfsp::Result<()> {
+        self.assert_writable()?;
+        let modified = from_filetime(last_write_time);
+        let accessed = from_filetime(last_access_time);
+        // D11: hidden, system and read-only attributes are accepted and ignored.
+        self.with(|view| view.set_times(&context.open, modified, accessed))?;
+        self.describe(&context.open, info)
+    }
+
+    fn set_delete(
+        &self,
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        delete_file: bool,
+    ) -> winfsp::Result<()> {
+        self.assert_writable()?;
+        if delete_file {
+            self.with(|view| view.can_delete(&context.open))?;
+        }
+        Ok(())
+    }
+
+    fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+        if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
+            let _ = self.session.with(|view| view.delete(&context.open));
+        } else {
+            let _ = self.session.with(|view| view.cleanup(&context.open));
+        }
     }
 
     fn close(&self, context: Self::FileContext) {
@@ -202,19 +362,15 @@ impl FileSystemContext for Drive {
         });
     }
 
-    fn create(
+    fn rename(
         &self,
-        _: &U16CStr,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: Option<&[c_void]>,
-        _: u64,
-        _: Option<&[u8]>,
-        _: bool,
-        _: &mut OpenFileInfo,
-    ) -> winfsp::Result<Self::FileContext> {
-        Err(STATUS_MEDIA_WRITE_PROTECTED.into())
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        new_file_name: &U16CStr,
+        replace_if_exists: bool,
+    ) -> winfsp::Result<()> {
+        self.assert_writable()?;
+        self.with(|view| view.rename(&context.open, new_file_name.as_slice(), replace_if_exists))
     }
 
     fn get_file_info(
@@ -231,6 +387,22 @@ impl FileSystemContext for Drive {
         descriptor: Option<&mut [c_void]>,
     ) -> winfsp::Result<u64> {
         self.copy_security(descriptor)
+    }
+
+    fn set_security(
+        &self,
+        context: &Self::FileContext,
+        security_information: u32,
+        modification_descriptor: ModificationDescriptor,
+    ) -> winfsp::Result<()> {
+        self.assert_writable()?;
+        if self.with(|view| Ok(view.is_aliased(&context.open)))? {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        if !sys::is_same_owner(security_information, modification_descriptor.as_mut_ptr()) {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        Ok(())
     }
 
     fn read(
@@ -253,14 +425,14 @@ impl FileSystemContext for Drive {
         marker: DirMarker<'_>,
         buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
-        let node = &context.open.node;
+        let node = context.open.node();
         // Always through the session: a listing held here must not outlive the lock.
         let listing = self.with(|view| {
             let mut held = lock(&context.listing);
             Ok(match &*held {
                 Some(listing) if !marker.is_none() => listing.clone(),
                 // from the start: a fresh one
-                _ => held.insert(view.list(node)?).clone(),
+                _ => held.insert(view.list(&node)?).clone(),
             })
         })?;
         // The root has no `.` and `..`.
@@ -320,19 +492,27 @@ fn attributes_of(is_directory: bool) -> u32 {
     if is_directory {
         FILE_ATTRIBUTE_DIRECTORY.0
     } else {
-        // Not "read-only", though the drive is: copies made from here would inherit it.
+        // Not "read-only", though the drive may be: copies made from here would inherit it.
         FILE_ATTRIBUTE_ARCHIVE.0
     }
 }
 
 /// `None` is the root.
 fn fill_info(item: Option<&Item>, info: &mut FileInfo) {
+    let Some(item) = item else {
+        *info = FileInfo::default();
+        info.file_attributes = attributes_of(true);
+        return;
+    };
+    fill_info_from(Some(item), &item.attributes, info);
+}
+
+fn fill_info_from(item: Option<&Item>, attributes: &FileAttributes, info: &mut FileInfo) {
     *info = FileInfo::default();
     let Some(item) = item else {
         info.file_attributes = attributes_of(true);
         return;
     };
-    let attributes = &item.attributes;
     info.file_attributes = attributes_of(item.is_directory());
     if !item.is_directory() {
         set_size(info, attributes.size);
@@ -357,7 +537,6 @@ fn id_of(path: &Path) -> u64 {
 
 /// 100 ns steps since 1601.
 fn filetime(time: Option<SystemTime>) -> u64 {
-    const UNIX_EPOCH_FILETIME: i128 = 116_444_736_000_000_000;
     let Some(time) = time else { return 0 };
     let since_1970 = match time.duration_since(UNIX_EPOCH) {
         Ok(after) => (after.as_nanos() / 100) as i128,
@@ -366,10 +545,35 @@ fn filetime(time: Option<SystemTime>) -> u64 {
     u64::try_from(UNIX_EPOCH_FILETIME + since_1970).unwrap_or(0)
 }
 
+/// Converts a WinFsp FILETIME to `SystemTime`; 0 and `u64::MAX` mean "do not change".
+fn from_filetime(ft: u64) -> Option<SystemTime> {
+    if ft == 0 || ft == u64::MAX {
+        return None;
+    }
+    let delta = ft as i128 - UNIX_EPOCH_FILETIME;
+    if delta >= 0 {
+        let nanos = (delta as u128).checked_mul(100)?;
+        let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
+        let sub = (nanos % 1_000_000_000) as u32;
+        UNIX_EPOCH.checked_add(Duration::new(secs, sub))
+    } else {
+        let nanos = ((-delta) as u128).checked_mul(100)?;
+        let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
+        let sub = (nanos % 1_000_000_000) as u32;
+        UNIX_EPOCH.checked_sub(Duration::new(secs, sub))
+    }
+}
+
 fn status(e: &io::Error) -> FspError {
     let known: Option<NTSTATUS> = match e.kind() {
         io::ErrorKind::NotFound => Some(STATUS_OBJECT_NAME_NOT_FOUND),
+        io::ErrorKind::AlreadyExists => Some(STATUS_OBJECT_NAME_COLLISION),
+        io::ErrorKind::DirectoryNotEmpty => Some(STATUS_DIRECTORY_NOT_EMPTY),
         io::ErrorKind::PermissionDenied => Some(STATUS_ACCESS_DENIED),
+        io::ErrorKind::ReadOnlyFilesystem => Some(STATUS_MEDIA_WRITE_PROTECTED),
+        io::ErrorKind::StorageFull => Some(STATUS_DISK_FULL),
+        io::ErrorKind::ResourceBusy => Some(STATUS_SHARING_VIOLATION),
+        io::ErrorKind::InvalidInput => Some(STATUS_OBJECT_NAME_INVALID),
         // what is stored is not what was written
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
             Some(STATUS_FILE_CORRUPT_ERROR)
@@ -390,7 +594,6 @@ fn status(e: &io::Error) -> FspError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn times_count_from_1601() {
@@ -398,12 +601,16 @@ mod tests {
         assert_eq!(filetime(Some(UNIX_EPOCH)), 116_444_736_000_000_000);
         let t = UNIX_EPOCH + Duration::from_secs(1);
         assert_eq!(filetime(Some(t)), 116_444_736_010_000_000);
+        assert_eq!(from_filetime(116_444_736_010_000_000), Some(t));
+        assert_eq!(from_filetime(0), None);
+        assert_eq!(from_filetime(u64::MAX), None);
         let before = UNIX_EPOCH - Duration::from_secs(1);
         assert_eq!(filetime(Some(before)), 116_444_735_990_000_000);
+        assert_eq!(from_filetime(116_444_735_990_000_000), Some(before));
     }
 
     #[test]
-    fn damaged_files_and_a_locked_vault_have_errors_of_their_own() {
+    fn error_codes_map_to_expected_ntstatus() {
         let code = |kind| match status(&io::Error::from(kind)) {
             FspError::NTSTATUS(code) => code,
             other => panic!("{other:?}"),
@@ -413,6 +620,19 @@ mod tests {
             STATUS_FILE_CORRUPT_ERROR.0
         );
         assert_eq!(code(io::ErrorKind::NotConnected), STATUS_DEVICE_NOT_READY.0);
+        assert_eq!(
+            code(io::ErrorKind::AlreadyExists),
+            STATUS_OBJECT_NAME_COLLISION.0
+        );
+        assert_eq!(
+            code(io::ErrorKind::DirectoryNotEmpty),
+            STATUS_DIRECTORY_NOT_EMPTY.0
+        );
+        assert_eq!(code(io::ErrorKind::StorageFull), STATUS_DISK_FULL.0);
+        assert_eq!(
+            code(io::ErrorKind::ReadOnlyFilesystem),
+            STATUS_MEDIA_WRITE_PROTECTED.0
+        );
         assert_eq!(code(io::ErrorKind::Other), STATUS_IO_DEVICE_ERROR.0);
         let sharing_violation = io::Error::from_raw_os_error(32);
         assert!(matches!(status(&sharing_violation), FspError::WIN32(32)));

@@ -48,10 +48,13 @@ def check(what, ok, detail=""):
 class Host:
     """A running vaultdrive-host. Its output is read by threads, so that waiting has an end."""
 
-    def __init__(self, vault, password=PASSWORD):
+    def __init__(self, vault, password=PASSWORD, read_only=False):
         self.started = time.perf_counter()
+        cmd = [args.host, "mount", "--vault", str(vault), "--drive", drive]
+        if read_only:
+            cmd.append("--read-only")
         self.process = subprocess.Popen(
-            [args.host, "mount", "--vault", str(vault), "--drive", drive], stdin=subprocess.PIPE,
+            cmd, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
         self.lines, self.errors, self.news = [], [], threading.Condition()
         self.threads = [threading.Thread(target=self.follow, args=pair, daemon=True) for pair in (
@@ -234,12 +237,12 @@ def rates(top):
 
 def measure():
     rates(plain)  # warm
-    with Host(vault) as host:
+    with Host(vault, read_only=True) as host:
         rates(root)  # the ciphertext is warm now
         host.tell("lock")
         check("locked after warming up", host.end() == 0)
     p = rates(plain)
-    with Host(vault) as host:  # a new process with empty caches
+    with Host(vault, read_only=True) as host:  # a new process with empty caches
         m = rates(root)
         mounted = host.ready
         # In turns, because uploads in the background slow down both.
@@ -262,6 +265,111 @@ def measure():
         report(f"{what}: plain {a * 1000:.1f} ms, vault {b * 1000:.1f} ms", ok)
     report(f"large file: plain {p[4]:.0f} MiB/s, vault {m[4]:.0f} MiB/s", m[4] >= p[4] / 2)
     report(f"from the start to a listed root: {mounted:.2f} s", mounted <= 5)
+    measure_writes()
+
+
+def write_workload(top):
+    """Run the same write workload in a plain folder or on the mounted vault."""
+    top = pathlib.Path(top)
+    w = top / "stage4_work"
+    w.mkdir()
+    (w / "a.txt").write_bytes(b"hello")
+    with open(w / "a.txt", "ab") as f:
+        f.write(b" world")
+    with open(w / "a.txt", "r+b") as f:
+        f.truncate(5)
+    (w / "over.txt").write_bytes(b"old contents")
+    (w / "over.txt").write_bytes(b"new")
+    # Atomic save as editors do it: write temp, close, replace target.
+    tmp = w / "over.txt.tmp"
+    tmp.write_bytes(b"atomic save v2")
+    os.replace(tmp, w / "over.txt")
+    # Long name + nested folder + delete.
+    sub = w / "sub" / "nested"
+    sub.mkdir(parents=True)
+    long_name = "L" * 180 + ".txt"
+    (sub / long_name).write_bytes(b"long name data")
+    (w / "gone.txt").write_bytes(b"delete me")
+    os.remove(w / "gone.txt")
+    # Case-only rename.
+    (w / "case.txt").write_bytes(b"case")
+    os.rename(w / "case.txt", w / "Case.txt")
+
+
+def check_writes():
+    plain_cmp = place / "plain_rw"
+    plain_cmp.mkdir()
+    write_workload(plain_cmp)
+    with Host(vault, read_only=False) as host:
+        write_workload(root)
+        check("write workload matches plain folder",
+              tree(plain_cmp / "stage4_work") == tree(root + "stage4_work"))
+        # Aliased entries in `odd/` refuse changes.
+        odd_names = os.listdir(root + "odd")
+        aliased = next(n for n in odd_names if " [" in n)
+        refused("write to aliased entry", lambda: open(f"{root}odd\\{aliased}", "r+b"))
+        refused("delete aliased entry", lambda: os.remove(f"{root}odd\\{aliased}"))
+        refused("rename aliased entry",
+                lambda: os.rename(f"{root}odd\\{aliased}", f"{root}odd\\renamed.txt"))
+        host.tell("lock")
+        check("locked after write checks", host.end() == 0)
+
+    # Kill mid-write: large new file, overwritten file, middle edit.
+    with Host(vault, read_only=False) as host:
+        (pathlib.Path(root) / "kill_over.bin").write_bytes(b"O" * 100_000)
+        (pathlib.Path(root) / "kill_mid.bin").write_bytes(b"M" * 100_000)
+        f_new = open(root + "kill_new.bin", "wb", buffering=0)
+        f_new.write(b"N" * 80_000)
+        f_over = open(root + "kill_over.bin", "wb", buffering=0)
+        f_over.write(b"X" * 40_000)
+        f_mid = open(root + "kill_mid.bin", "r+b", buffering=0)
+        f_mid.seek(32_768)
+        f_mid.write(b"Z" * 16_384)
+        host.process.kill()
+        host.end()
+        for f in (f_new, f_over, f_mid):
+            try:
+                f.close()
+            except OSError:
+                pass
+
+    with Host(vault, read_only=False) as host:
+        check("kill mid-write reported CHECK on next unlock",
+              any(line.startswith("CHECK ") for line in host.lines), host.lines)
+        check("partial new file has no real name after kill",
+              not os.path.exists(root + "kill_new.bin"))
+        check("untouched files intact after kill",
+              read(root + "stage4_work\\over.txt") == b"atomic save v2")
+        host.tell("lock")
+        check("locked after kill recovery", host.end() == 0)
+
+
+def measure_writes():
+    def write_small(folder):
+        d = pathlib.Path(folder) / "bench_small"
+        d.mkdir(exist_ok=True)
+        payload = b"x" * 4096
+        for i in range(200):
+            (d / f"f{i:03}.bin").write_bytes(payload)
+
+    def write_large(folder):
+        p = pathlib.Path(folder) / "bench_large.bin"
+        block = b"y" * MIB
+        with open(p, "wb", buffering=0) as f:
+            for _ in range(64):
+                f.write(block)
+
+    plain_bench = place / "plain_bench"
+    plain_bench.mkdir(exist_ok=True)
+    p_small = timed(write_small, plain_bench)
+    p_large = 64 / timed(write_large, plain_bench)
+    with Host(vault, read_only=False) as host:
+        v_small = timed(write_small, root)
+        v_large = 64 / timed(write_large, root)
+        host.tell("lock")
+        check("locked after write benchmark", host.end() == 0)
+    print(f"     write 200x4KiB: plain {p_small:.2f} s, vault {v_small:.2f} s")
+    print(f"     write 64 MiB:   plain {p_large:.0f} MiB/s, vault {v_large:.0f} MiB/s")
 
 
 def report(what, ok):
@@ -272,7 +380,7 @@ def report(what, ok):
 
 
 def check_locks():
-    with Host(vault) as host:
+    with Host(vault, read_only=True) as host:
         check_contents()
         file = open(root + "large.bin", "rb", buffering=0)
         file.read(MIB)
@@ -289,15 +397,15 @@ def check_locks():
         # Kinds only: names from the vault must not get into anybody's log.
         check("nothing but kinds of events was said", all(
             e.startswith("event: ") and " " not in e[7:] for e in host.errors), host.errors)
-    with Host(vault) as host:
+    with Host(vault, read_only=True) as host:
         host.process.stdin.close()
         check("locked when the input ends", host.end() == 0 and not os.path.exists(root))
-    host = Host(vault, "wrong")
+    host = Host(vault, "wrong", read_only=True)
     check("wrong password", host.end() == 3, host.errors)
 
     subprocess.run(["subst", spare, str(place)], check=True)
     try:
-        with Host(spare + "\\vault") as host:
+        with Host(spare + "\\vault", read_only=True) as host:
             file = open(root + "large.bin", "rb", buffering=0)
             file.read(MIB)
             subprocess.run(["subst", spare, "/d"], check=True)
@@ -321,6 +429,7 @@ shutil.copytree(source, plain)
 subprocess.run([args.testvault, str(vault), PASSWORD, str(source)], check=True)
 if not args.measure_only:
     check_locks()
+    check_writes()
 measure()
 print("FAILED: " + ", ".join(failed) if failed else "PASSED")
 sys.exit(bool(failed))

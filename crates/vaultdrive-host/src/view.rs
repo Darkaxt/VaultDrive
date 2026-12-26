@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use vaultdrive_core::fs::{CryptoFs, DirEntry, FileHandle, LinkEnd};
 use vaultdrive_core::{CiphertextDirectory, CiphertextFileType, CleartextPath, FileAttributes};
 
+mod write;
+
 /// How long a listing is good for. What another device changed shows up after this at the latest.
 pub const LISTING_TTL: Duration = Duration::from_secs(10);
 /// Listings that are kept at most.
@@ -100,7 +102,7 @@ impl Listing {
 }
 
 /// Something on the drive.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Node {
     /// `None` for the root.
     pub item: Option<Arc<Item>>,
@@ -123,18 +125,28 @@ pub enum Found {
     NoSuchPath,
 }
 
-/// A node somebody opened. The file behind it is opened by the first read, so looking at a file
-/// never downloads it.
+/// A node somebody opened. The file behind it is opened by the first read or write, so looking at
+/// a file never downloads it.
 #[derive(Debug)]
 pub struct OpenNode {
-    pub node: Node,
+    node: Mutex<Node>,
     file: Mutex<Option<u64>>,
+}
+
+impl OpenNode {
+    pub fn node(&self) -> Node {
+        lock(&self.node).clone()
+    }
+
+    pub(crate) fn set_node(&self, node: Node) {
+        *lock(&self.node) = node;
+    }
 }
 
 impl From<Node> for OpenNode {
     fn from(node: Node) -> Self {
         Self {
-            node,
+            node: Mutex::new(node),
             file: Mutex::new(None),
         }
     }
@@ -318,9 +330,10 @@ impl VaultView {
         self.file(open)?.read_at(buf, position)
     }
 
-    /// The size of a file, up to date if it has been read from.
+    /// The size of a file, up to date if it has been read or written.
     pub fn size(&self, open: &OpenNode) -> u64 {
-        let listed = open.node.item.as_ref().map_or(0, |i| i.attributes.size);
+        let node = open.node();
+        let listed = node.item.as_ref().map_or(0, |i| i.attributes.size);
         let id = *lock(&open.file);
         id.and_then(|id| lock(&self.open).files.get(&id).cloned())
             .map_or(listed, |file| file.size())
@@ -332,7 +345,8 @@ impl VaultView {
         if let Some(file) = id.and_then(|id| lock(&self.open).files.get(&id).cloned()) {
             return Ok(file);
         }
-        let file = Arc::new(self.open_file(&open.node)?);
+        let node = open.node();
+        let file = Arc::new(self.open_file(&node)?);
         let mut table = lock(&self.open);
         if table.closed {
             return Err(io::Error::other("the vault is locked"));

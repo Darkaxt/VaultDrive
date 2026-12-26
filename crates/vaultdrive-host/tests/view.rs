@@ -8,13 +8,14 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use vaultdrive_core::fs::{CryptoFs, CryptoFsOptions};
 use vaultdrive_core::{open_vault_with_key, CleartextPath, Masterkey, Storage};
 use vaultdrive_host::session::Session;
 use vaultdrive_host::view::{Found, LinkTarget, Node, OpenNode, VaultView};
 use vaultdrive_host::watch::StorageWatch;
+use vaultdrive_host::write_list::HostWriteList;
 
 const LONG: Duration = Duration::from_secs(3600);
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -413,4 +414,197 @@ fn a_failure_finds_out_that_the_storage_is_gone() {
     list().unwrap_err();
     noticed.recv_timeout(PATIENCE).unwrap();
     assert!(session.lock(PATIENCE).keys_gone);
+}
+
+fn writable_view(name: &str, change: impl FnOnce(&CryptoFs)) -> (TempDir, VaultView) {
+    let (dir, opened) = open_fixture(name);
+    change(&CryptoFs::open(opened, CryptoFsOptions::default()));
+    let view = VaultView::new(open_again(dir.path(), CryptoFsOptions::default()), LONG);
+    (dir, view)
+}
+
+#[test]
+fn d9_aliased_entries_refuse_changes_while_inside_aliased_folder_works() {
+    let (_dir, view) = writable_view("nested", |fs| {
+        let odd = CleartextPath::parse("/odd");
+        fs.create_dir(&odd).unwrap();
+        fs.write_file(&odd.join("a:b.txt").unwrap(), b"orig", false)
+            .unwrap();
+        fs.create_dir(&odd.join("dir:").unwrap()).unwrap();
+    });
+    let listed = names(&view, "\\odd");
+    let aliased_file = &listed.iter().find(|(n, a)| *a && n.starts_with("a_b")).unwrap().0;
+    let aliased_dir = &listed.iter().find(|(n, a)| *a && n.starts_with("dir_")).unwrap().0;
+
+    let open = OpenNode::from(node(&view, &format!("\\odd\\{aliased_file}")));
+    assert_eq!(
+        view.write(&open, b"x", 0, false, false).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        view.set_file_size(&open, 0, false).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        view.set_times(&open, Some(SystemTime::now()), None)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        view.can_delete(&open).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        view.delete(&open).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        view.rename(&open, &wide("\\odd\\clean.txt"), false)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    view.close(&open);
+
+    // New names that would need an alias cannot be created.
+    for bad in ["\\odd\\x:y.txt", "\\odd\\CON", "\\odd\\dot."] {
+        assert_eq!(
+            view.create_file(&wide(bad), true).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "{bad}"
+        );
+    }
+
+    // Entries inside an aliased folder can be created, written, renamed and deleted.
+    let inside = format!("\\odd\\{aliased_dir}\\note.txt");
+    let created = view.create_file(&wide(&inside), true).unwrap();
+    view.write(&created, b"inside", 0, false, false).unwrap();
+    view.cleanup(&created).unwrap();
+    view.close(&created);
+    assert_eq!(text_of(&view, &inside), "inside");
+
+    let moved_from = OpenNode::from(node(&view, &inside));
+    let moved_to = format!("\\odd\\{aliased_dir}\\renamed.txt");
+    view.rename(&moved_from, &wide(&moved_to), false).unwrap();
+    view.delete(&moved_from).unwrap();
+    assert!(matches!(view.find(&wide(&moved_to)).unwrap(), Found::NoSuchName));
+}
+
+#[test]
+fn d9_file_links_write_through_and_rename_or_delete_the_link_itself() {
+    let (_dir, view) = writable_view("symlinks", |_| {});
+    let link = OpenNode::from(node(&view, "\\relative-link"));
+    view.write(&link, b"updated", 0, false, false).unwrap();
+    view.cleanup(&link).unwrap();
+    view.close(&link);
+    assert!(text_of(&view, "\\target.txt").starts_with("updated"));
+
+    let link2 = OpenNode::from(node(&view, "\\relative-link"));
+    view.rename(&link2, &wide("\\moved-link"), false).unwrap();
+    assert!(matches!(view.find(&wide("\\relative-link")).unwrap(), Found::NoSuchName));
+    assert!(text_of(&view, "\\moved-link").starts_with("updated"));
+    view.delete(&link2).unwrap();
+    assert!(matches!(view.find(&wide("\\moved-link")).unwrap(), Found::NoSuchName));
+    assert!(text_of(&view, "\\target.txt").starts_with("updated"));
+}
+
+#[test]
+fn d12_unsaved_sizes_and_times_show_in_listings_and_other_handles() {
+    let (_dir, view) = writable_view("nested", |_| {});
+    let writer = view.create_file(&wide("\\live.bin"), true).unwrap();
+    view.write(&writer, b"1234567890", 0, false, false).unwrap();
+
+    // Listing reflects unsaved size immediately.
+    let listing = view.list(&node(&view, "\\")).unwrap();
+    let item = listing
+        .items
+        .iter()
+        .find(|i| text(&i.name) == "live.bin")
+        .unwrap();
+    assert_eq!(item.attributes.size, 10);
+
+    // A second handle that never read or wrote sees the live size and mtime.
+    let observer = OpenNode::from(node(&view, "\\live.bin"));
+    assert_eq!(view.file_info(&observer).unwrap().size, 10);
+    let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    view.set_times(&writer, Some(t), None).unwrap();
+    assert_eq!(view.file_info(&observer).unwrap().modified, Some(t));
+
+    view.close(&observer);
+    view.cleanup(&writer).unwrap();
+    view.close(&writer);
+    assert_eq!(text_of(&view, "\\live.bin"), "1234567890");
+}
+
+#[test]
+fn d7_d10_create_rename_truncate_delete_and_decomposed_names() {
+    const DECOMPOSED: &str = "re\u{301}sume\u{301}.txt";
+    let (_dir, view) = writable_view("nested", |fs| {
+        fs.write_file(&CleartextPath::parse("/stand-in"), b"old", false)
+            .unwrap();
+        let root = fs.root_directory();
+        let from = fs.ciphertext_path(&CleartextPath::parse("/stand-in")).unwrap();
+        let name = fs.mapper().ciphertext_file_name(&root.dir_id, DECOMPOSED);
+        std::fs::rename(from, root.path.join(name)).unwrap();
+    });
+
+    // Decomposed name can be modified and renamed through its node.
+    let dec = OpenNode::from(node(&view, "\\r\u{e9}sum\u{e9}.txt"));
+    view.write(&dec, b"new!", 0, false, false).unwrap();
+    view.cleanup(&dec).unwrap();
+    view.close(&dec);
+    assert_eq!(text_of(&view, &format!("\\{DECOMPOSED}")), "new!");
+
+    // Case-only rename, truncate, extend, and directory delete checks.
+    let dir_node = view.create_dir(&wide("\\work")).unwrap();
+    let f = view.create_file(&wide("\\work\\a.txt"), true).unwrap();
+    view.write(&f, b"abcdef", 0, false, false).unwrap();
+    view.set_file_size(&f, 3, false).unwrap();
+    view.cleanup(&f).unwrap();
+    view.close(&f);
+    assert_eq!(text_of(&view, "\\work\\a.txt"), "abc");
+
+    let f2 = OpenNode::from(node(&view, "\\work\\a.txt"));
+    view.rename(&f2, &wide("\\work\\A.txt"), false).unwrap();
+    assert_eq!(text(&node(&view, "\\work\\a.txt").path), "\\work\\A.txt");
+    assert_eq!(
+        view.can_delete(&dir_node).unwrap_err().kind(),
+        io::ErrorKind::DirectoryNotEmpty
+    );
+    view.delete(&f2).unwrap();
+    view.can_delete(&dir_node).unwrap();
+    view.delete(&dir_node).unwrap();
+}
+
+#[test]
+fn d14_forced_lock_with_vanished_storage_keeps_unsaved_on_write_list() {
+    let (dir, opened) = open_fixture("nested");
+    drop(opened);
+    let list_dir = TempDir::new().unwrap();
+    let (list, check) = HostWriteList::in_dir(list_dir.path(), dir.path()).unwrap();
+    assert_eq!(check, 0);
+    let list = Arc::new(list);
+    let fs = open_again(
+        dir.path(),
+        CryptoFsOptions {
+            write_list: list.clone(),
+            ..CryptoFsOptions::default()
+        },
+    );
+    let session = Session::new(VaultView::new(fs, LONG));
+    let open = session
+        .with(|v| v.create_file(&wide("\\in-flight.bin"), true))
+        .unwrap();
+    session
+        .with(|v| v.write(&open, b"unsaved", 0, false, false))
+        .unwrap();
+    assert_eq!(list.remaining(), 1);
+
+    // Storage vanishes while the write is open; forced lock cannot save it, so it stays listed.
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    let locked = session.lock(PATIENCE);
+    assert!(locked.keys_gone);
+    assert!(locked.saved.is_err());
+    assert_eq!(list.remaining(), 1);
 }

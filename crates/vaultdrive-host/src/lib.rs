@@ -14,6 +14,7 @@ pub mod session;
 pub mod sys;
 pub mod view;
 pub mod watch;
+pub mod write_list;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

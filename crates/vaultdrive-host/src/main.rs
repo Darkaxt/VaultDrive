@@ -16,13 +16,16 @@ mod app {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use vaultdrive_core::constants::VAULTCONFIG_FILENAME;
-    use vaultdrive_core::fs::{CryptoFs, CryptoFsOptions, EventSink, FilesystemEvent};
+    use vaultdrive_core::fs::{
+        noop_write_list, CryptoFs, CryptoFsOptions, EventSink, FilesystemEvent, WriteList,
+    };
     use vaultdrive_core::{open_vault, MasterkeyFileAccess, Storage};
     use vaultdrive_host::mount::Mount;
     use vaultdrive_host::session::{Session, LOCK_PATIENCE};
     use vaultdrive_host::sys;
     use vaultdrive_host::view::{VaultView, LISTING_TTL};
     use vaultdrive_host::watch::{StorageWatch, INTERVAL};
+    use vaultdrive_host::write_list::HostWriteList;
     use zeroize::Zeroizing;
 
     /// Longer than any password somebody types, and room that never has to grow: growing would leave
@@ -30,10 +33,7 @@ mod app {
     const MAX_PASSWORD: usize = 4096;
 
     #[derive(Parser)]
-    #[command(
-        version,
-        about = "Shows a Cryptomator vault as a Windows drive (read-only)"
-    )]
+    #[command(version, about = "Shows a Cryptomator vault as a Windows drive")]
     struct Args {
         #[command(subcommand)]
         command: Command,
@@ -50,6 +50,9 @@ mod app {
             /// The drive letter to use, for example V:
             #[arg(long, value_parser = drive_letter)]
             drive: String,
+            /// Mount the drive read-only (D13)
+            #[arg(long)]
+            read_only: bool,
         },
     }
 
@@ -88,8 +91,12 @@ mod app {
     }
 
     pub fn run() -> ExitCode {
-        let Command::Mount { vault, drive } = Args::parse().command;
-        match mount(&vault, &drive) {
+        let Command::Mount {
+            vault,
+            drive,
+            read_only,
+        } = Args::parse().command;
+        match mount(&vault, &drive, read_only) {
             Ok(code) => ExitCode::from(code),
             Err(Failure(code, message)) => {
                 complain(&format!("error: {message}"));
@@ -98,7 +105,7 @@ mod app {
         }
     }
 
-    fn mount(vault: &Path, drive: &str) -> Result<u8, Failure> {
+    fn mount(vault: &Path, drive: &str, read_only: bool) -> Result<u8, Failure> {
         sys::load_winfsp().map_err(|e| {
             Failure(
                 NO_WINFSP,
@@ -119,9 +126,21 @@ mod app {
             open_vault(&storage, vault, &access, password)
                 .map_err(|e| unlock_failed(e.to_string()))?
         };
+        let (host_write_list, check_on_unlock): (Option<Arc<HostWriteList>>, usize) = if read_only {
+            (None, 0)
+        } else {
+            let (list, check) = HostWriteList::open(vault)
+                .map_err(|e| Failure(MOUNT_FAILED, format!("cannot open write list: {e}")))?;
+            (Some(Arc::new(list)), check)
+        };
+        let write_list: Arc<dyn WriteList> = match &host_write_list {
+            Some(list) => list.clone(),
+            None => noop_write_list(),
+        };
         let options = CryptoFsOptions {
-            read_only: true,
+            read_only,
             events: report_events(),
+            write_list,
             ..CryptoFsOptions::default()
         };
         let view = VaultView::new(CryptoFs::open(opened, options), LISTING_TTL);
@@ -142,6 +161,16 @@ mod app {
         let mount = Mount::new(session.clone(), drive)
             .map_err(|e| Failure(MOUNT_FAILED, format!("cannot mount {drive}: {e}")))?;
         say(&format!("MOUNTED {drive}"));
+        if check_on_unlock > 0 {
+            say(&format!("CHECK {check_on_unlock}"));
+        }
+        if !read_only {
+            // D4: scan for leftover `.vdtmp` files on a background thread after unlocking.
+            let scan_session = session.clone();
+            std::thread::spawn(move || {
+                let _ = scan_session.with(|view| view.scan_leftovers());
+            });
+        }
         std::thread::spawn(move || wait_for_lock(input, &stop));
         let why = stopped.recv().unwrap_or(Stop::Asked);
 
@@ -165,6 +194,12 @@ mod app {
         let locked = session.lock(LOCK_PATIENCE);
         if let Err(e) = &locked.saved {
             complain(&format!("error: changes may be lost: {e}"));
+        }
+        if let Some(list) = &host_write_list {
+            let remaining = list.remaining();
+            if remaining > 0 {
+                say(&format!("CHECK {remaining}"));
+            }
         }
         if !locked.keys_gone {
             end();

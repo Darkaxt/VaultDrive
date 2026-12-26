@@ -9,7 +9,8 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    EqualSid, GetSecurityDescriptorOwner, GetTokenInformation, TokenUser,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
@@ -115,12 +116,12 @@ impl Drop for Local {
 }
 
 /// The access rights of everything on the drive: the user who unlocked the vault, administrators and
-/// the system may read. Without the right to write, programs learn when they open a file that it
-/// cannot be changed; the volume alone would only refuse the write. Self-relative, as WinFsp wants it.
-pub fn security_descriptor() -> io::Result<Vec<u8>> {
+/// the system may read (and write when the drive is writable). Self-relative, as WinFsp wants it.
+pub fn security_descriptor(read_only: bool) -> io::Result<Vec<u8>> {
     let user = current_user_sid()?;
+    let rights = if read_only { "FRFX" } else { "FA" };
     let text = HSTRING::from(format!(
-        "O:{user}G:{user}D:P(A;;FRFX;;;{user})(A;;FRFX;;;SY)(A;;FRFX;;;BA)"
+        "O:{user}G:{user}D:P(A;;{rights};;;{user})(A;;{rights};;;SY)(A;;{rights};;;BA)"
     ));
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     let mut size = 0u32;
@@ -134,6 +135,65 @@ pub fn security_descriptor() -> io::Result<Vec<u8>> {
         )?;
         let owned = Local(descriptor.0);
         Ok(std::slice::from_raw_parts(owned.0.cast::<u8>(), size as usize).to_vec())
+    }
+}
+
+/// Whether a `set_security` request leaves the owner as the current user (D11).
+pub fn is_same_owner(security_information: u32, descriptor: *mut c_void) -> bool {
+    if security_information & OWNER_SECURITY_INFORMATION.0 == 0 {
+        return true;
+    }
+    if descriptor.is_null() {
+        return false;
+    }
+    let mut owner_sid = PSID::default();
+    let mut defaulted = windows::core::BOOL::default();
+    // SAFETY: `descriptor` is a WinFsp-provided security descriptor pointer for this call.
+    if unsafe {
+        GetSecurityDescriptorOwner(
+            PSECURITY_DESCRIPTOR(descriptor),
+            &mut owner_sid,
+            &mut defaulted,
+        )
+    }
+    .is_err()
+        || owner_sid.is_invalid()
+    {
+        return false;
+    }
+    current_user_sid_equal(owner_sid)
+}
+
+fn current_user_sid_equal(other: PSID) -> bool {
+    struct Token(HANDLE);
+    impl Drop for Token {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened below and is closed once.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+    let mut buf = [0u64; 32];
+    // SAFETY: `buf` is larger than `TOKEN_USER` with the longest SID and aligned for it.
+    unsafe {
+        let mut handle = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle).is_err() {
+            return false;
+        }
+        let token = Token(handle);
+        let mut size = 0;
+        if GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            std::mem::size_of_val(&buf) as u32,
+            &mut size,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        EqualSid(user.User.Sid, other).is_ok()
     }
 }
 
@@ -178,9 +238,12 @@ mod tests {
         assert_eq!(upcase(0x61), 0x41);
         assert_eq!(upcase(0xe9), 0xc9);
         assert_eq!(upcase(0xdf), 0xdf);
-        let descriptor = security_descriptor().unwrap();
+        let descriptor = security_descriptor(true).unwrap();
         assert_eq!(descriptor[0], 1, "revision");
         assert!(descriptor.len() > 60);
+        let rw = security_descriptor(false).unwrap();
+        assert_eq!(rw[0], 1, "revision");
+        assert!(rw.len() > 60);
         let (total, free) = disk_space(&std::env::temp_dir()).unwrap();
         assert!(total > 0 && free <= total);
         assert!(disk_space(Path::new(r"C:\no such folder")).is_err());
