@@ -369,7 +369,7 @@ def check_writes():
             for off in range(0, len(mid_data), 32_768)
         ))
         check("kill_over.bin and kill_mid.bin readable with whole blocks",
-              len(over_data) > 0 and blocks_ok)
+              over_data == b"X" * len(over_data) and blocks_ok)
         # Wait briefly for background leftover scan to finish and report LEFTOVER_TEMP_FILE.
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and "event: LEFTOVER_TEMP_FILE" not in host.errors:

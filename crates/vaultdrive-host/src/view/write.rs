@@ -21,20 +21,6 @@ impl VaultView {
         self.fs.scan_leftovers().map(|v| v.len())
     }
 
-    /// Reports a cleanup-time save failure through the vault's event sink (Point 9).
-    pub fn report_save_failed(&self, open: &OpenNode, err: &io::Error) {
-        let path = open
-            .node()
-            .item
-            .as_ref()
-            .map(|i| i.ciphertext_path().to_path_buf())
-            .unwrap_or_default();
-        self.fs.report_event(FilesystemEvent::SaveFailed {
-            ciphertext_path: path,
-            reason: err.to_string(),
-        });
-    }
-
     /// Reports a cleanup-time delete failure through the vault's event sink (Point 9).
     pub fn report_delete_failed(&self, open: &OpenNode, err: &io::Error) {
         let path = open
@@ -398,8 +384,11 @@ impl VaultView {
         let Some(item) = &node.item else {
             return Err(denied("cannot delete root"));
         };
-        let handle = (*lock(&open.file))
-            .and_then(|id| lock(&self.open).files.get(&id).cloned());
+        // Through a link the open file is the target, and it is the link that goes.
+        let handle = match item.link {
+            None => (*lock(&open.file)).and_then(|id| lock(&self.open).files.get(&id).cloned()),
+            Some(_) => None,
+        };
         let shown = node
             .parent
             .path
@@ -416,7 +405,12 @@ impl VaultView {
         drop(handle);
         self.close(open);
         deleted?;
-        self.listing_remove(&node.parent.content().path, &item.name);
+        let parent = node.parent.content();
+        match self.fs.node_exists_exact(parent, &item.entry.cleartext_name) {
+            Ok(None) => self.listing_remove(&parent.path, &item.name),
+            // Another device's file of that name is there now, or nobody can tell.
+            _ => self.invalidate_dir(&parent.path),
+        }
         if let Some(path) = dir_content {
             self.invalidate_dir(&path);
         }

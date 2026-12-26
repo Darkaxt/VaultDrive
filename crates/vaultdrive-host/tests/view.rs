@@ -504,6 +504,8 @@ fn d9_file_links_write_through_and_rename_or_delete_the_link_itself() {
     view.rename(&link2, &wide("\\moved-link"), false).unwrap();
     assert!(matches!(view.find(&wide("\\relative-link")).unwrap(), Found::NoSuchName));
     assert!(text_of(&view, "\\moved-link").starts_with("updated"));
+    // also when the contents were read through it before
+    view.read(&link2, &mut [0; 4], 0).unwrap();
     view.delete(&link2).unwrap();
     assert!(matches!(view.find(&wide("\\moved-link")).unwrap(), Found::NoSuchName));
     assert!(text_of(&view, "\\target.txt").starts_with("updated"));
