@@ -9,6 +9,7 @@ use crate::error::{CoreError, Result};
 use crate::masterkey_file::MasterkeyFileAccess;
 use crate::storage::Storage;
 use crate::vault_config::{UnverifiedVaultConfig, VaultConfig};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 pub struct OpenedVault {
@@ -79,10 +80,15 @@ fn open_with_key(
     let _ = attempt_backup(storage, &vault_path.join(VAULTCONFIG_FILENAME));
     let cryptor = Cryptor::new(config.cipher_combo, &masterkey);
     let root = root_content_dir(vault_path, &cryptor);
-    // `is_dir()` rather than `exists()`: a regular file at the content root is as unusable as a
-    // missing one, and reporting it here beats a confusing failure during the first traversal.
-    if !storage.is_dir(&root) {
-        return Err(CoreError::ContentRootMissing(root));
+    // Listed, not just looked at: a storage can know a directory that it cannot read, and failing
+    // here beats a drive that shows nothing.
+    for dir in [&vault_path.join(DATA_DIR_NAME), &root] {
+        storage.read_dir(dir).map_err(|e| match e.kind() {
+            ErrorKind::NotFound | ErrorKind::NotADirectory => {
+                CoreError::ContentRootMissing(root.clone())
+            }
+            _ => CoreError::Io(e),
+        })?;
     }
     Ok(OpenedVault {
         storage: storage.clone(),
@@ -97,6 +103,7 @@ fn open_with_key(
 mod tests {
     use super::*;
     use crate::constants::MASTERKEY_FILENAME;
+    use crate::storage::testing::{virtual_root, TestStorage};
     use std::fs;
     use std::path::PathBuf;
 
@@ -236,6 +243,21 @@ mod tests {
             open_vault(&Storage::local(), dir.path(), &access, PASSPHRASE),
             Err(CoreError::ContentRootMissing(_))
         ));
+    }
+
+    #[test]
+    fn a_vault_whose_folders_cannot_be_listed_is_not_opened() {
+        let dir = copy_fixture("siv_gcm_basic");
+        let access = MasterkeyFileAccess::new(Vec::new());
+        let backend = TestStorage::new(dir.path());
+        let faults = backend.faults.clone();
+        let storage = Storage::new(backend);
+        let open = || open_vault(&storage, &virtual_root(), &access, PASSPHRASE);
+        let root = root_content_dir(&virtual_root(), &open().unwrap().cryptor);
+        for unlistable in [virtual_root().join(DATA_DIR_NAME), root] {
+            *faults.unlistable.lock().unwrap() = Some(unlistable);
+            assert!(matches!(open(), Err(CoreError::Io(_))));
+        }
     }
 
     #[test]

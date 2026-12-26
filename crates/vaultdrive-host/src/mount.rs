@@ -31,6 +31,8 @@ const SECTOR: u16 = 4096;
 /// `FILE_DIRECTORY_FILE` and `FILE_NON_DIRECTORY_FILE` of the create options.
 const WANTS_DIRECTORY: u32 = 0x1;
 const WANTS_FILE: u32 = 0x40;
+/// `FILE_READ_DATA` and `FILE_EXECUTE` of the access rights.
+const READS_DATA: u32 = 0x1 | 0x20;
 
 /// A mounted vault. The drive goes when this is dropped.
 pub struct Mount {
@@ -132,9 +134,10 @@ impl Drive {
     }
 
     fn describe(&self, open: &OpenNode, info: &mut FileInfo) -> winfsp::Result<()> {
+        let size = self.with(|view| Ok(view.size(open)))?;
         fill_info(open.node.item.as_deref(), info);
         if !open.node.is_directory() {
-            set_size(info, self.with(|view| Ok(view.size(open)))?);
+            set_size(info, size);
         }
         Ok(())
     }
@@ -161,7 +164,7 @@ impl FileSystemContext for Drive {
         &self,
         path: &U16CStr,
         create_options: u32,
-        _granted_access: u32,
+        granted_access: u32,
         info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
         let node = self.find(path)?;
@@ -170,6 +173,12 @@ impl FileSystemContext for Drive {
         }
         if !node.is_directory() && create_options & WANTS_DIRECTORY != 0 {
             return Err(STATUS_NOT_A_DIRECTORY.into());
+        }
+        // Now, and not at the first read: whoever sees a size of 0 never reads.
+        if let Some(item) = node.item.as_ref().filter(|i| !i.is_directory()) {
+            if granted_access & READS_DATA != 0 {
+                item.file().map_err(|e| status(&e))?;
+            }
         }
         fill_info(node.item.as_deref(), info.as_mut());
         // The kernel accepts the real spelling only if it differs in nothing but case. Without any
@@ -245,14 +254,15 @@ impl FileSystemContext for Drive {
         buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
         let node = &context.open.node;
-        let listing = {
+        // Always through the session: a listing held here must not outlive the lock.
+        let listing = self.with(|view| {
             let mut held = lock(&context.listing);
-            match &*held {
+            Ok(match &*held {
                 Some(listing) if !marker.is_none() => listing.clone(),
                 // from the start: a fresh one
-                _ => held.insert(self.with(|view| view.list(node))?).clone(),
-            }
-        };
+                _ => held.insert(view.list(node)?).clone(),
+            })
+        })?;
         // The root has no `.` and `..`.
         let dots: &[&str] = if node.item.is_some() {
             &[".", ".."]

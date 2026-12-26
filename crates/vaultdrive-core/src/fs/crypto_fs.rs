@@ -22,7 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 mod delete;
+mod links;
 mod nodes;
+
+pub use links::LinkEnd;
 
 /// `CryptoFileSystemProperties.DEFAULT_MAX_CLEARTEXT_NAME_LENGTH`
 pub const DEFAULT_MAX_CLEARTEXT_NAME_LENGTH: usize = 10 * 1024;
@@ -504,27 +507,18 @@ impl CryptoFs {
         self.symlinks.read_symbolic_link(path)
     }
 
-    /// Flushes and closes every open file, and reports the first error while doing so.
-    ///
-    /// The `Drop` below runs immediately afterwards and calls the same
-    /// [`OpenCryptoFiles::close_all`], which is idempotent: this one already drained the registry
-    /// (a failing flush included), so the second call finds it empty, flushes nothing and cannot
-    /// turn a reported error into a second, silent one.
+    /// Saves every open file and takes it from whoever still has a handle, and reports the first
+    /// error while doing so.
     pub fn close(self) -> io::Result<()> {
-        self.flush_all()
+        self.revoke_all()
     }
 
-    /// [`CryptoFs::close`] without consuming the file system: flushes every open file and forgets
-    /// it, while the `CryptoFs` itself stays usable.
-    ///
-    /// For a caller that cannot take ownership -- a shared `Arc<CryptoFs>` a mount session still
-    /// holds on to -- and therefore cannot call [`CryptoFs::close`]: the buffered cleartext is
-    /// what must not be lost, and this is what writes it out.
+    /// Saves what is unsaved in every open file. All of them stay open and usable.
     ///
     /// # Errors
     /// The first error any of the flushes reports; the remaining files are still flushed.
     pub fn flush_all(&self) -> io::Result<()> {
-        self.open_files.close_all()
+        self.open_files.flush_all()
     }
 
     /// Takes the vault away from everybody who still uses it: see [`OpenCryptoFiles::revoke_all`].
@@ -532,17 +526,18 @@ impl CryptoFs {
     pub fn revoke_all(&self) -> io::Result<()> {
         self.open_files.revoke_all()
     }
+
+    /// Waits for the reads ahead that still hold a ciphertext file, however long the storage takes.
+    pub fn wait_for_reads(&self) {
+        self.open_files.reads_ahead().wait_until_none();
+    }
 }
 
 impl Drop for CryptoFs {
-    /// The safety net under [`CryptoFs::close`]: a mount that ends by dropping its `Arc<CryptoFs>`
-    /// -- a panicking FUSE worker, a daemon that never reaches its own teardown -- must not lose
-    /// the cleartext its callers wrote and this file system still buffers.
-    ///
-    /// A `Drop` cannot return an error, so the first one is logged. After an explicit `close` this
-    /// finds an empty registry and does nothing at all.
+    /// The safety net under [`CryptoFs::close`]: whoever just drops the file system must not lose
+    /// what is still buffered. The error can only be logged. After a `close` nothing is left to do.
     fn drop(&mut self) {
-        if let Err(err) = self.open_files.close_all() {
+        if let Err(err) = self.open_files.revoke_all() {
             log::warn!(
                 "flushing the open files of {} failed: {err}",
                 self.vault_path.display()

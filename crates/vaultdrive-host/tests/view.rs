@@ -225,6 +225,60 @@ fn links_to_files_are_followed_and_others_say_why_not() {
     assert_eq!(e.kind(), io::ErrorKind::NotFound);
 }
 
+/// The name of a link and its folder, and what is below it, only exist decomposed; next to each is
+/// something else under the composed name.
+#[test]
+fn links_with_decomposed_names_do_not_lead_to_composed_siblings() {
+    const FOLDER: (&str, &str) = ("\u{e9}", "e\u{301}");
+    let (_dir, view) = changed("nested", LONG, |fs| {
+        let path = |p: &str| CleartextPath::parse(p);
+        let decompose = |parent: &str, stand_in: &str, name: &str| {
+            let dir = fs.mapper().ciphertext_dir(&path(parent)).unwrap();
+            let from = fs.mapper().ciphertext_file_path(&path(stand_in)).unwrap();
+            let name = fs.mapper().ciphertext_file_name(&dir.dir_id, name);
+            std::fs::rename(from.raw_path(), dir.path.join(name)).unwrap();
+        };
+        for (folder, text) in [("/stand-in", "right"), ("/\u{e9}", "wrong")] {
+            fs.create_dir(&path(folder)).unwrap();
+            let file = path(&format!("{folder}/file"));
+            fs.write_file(&file, text.as_bytes(), false).unwrap();
+        }
+        fs.write_file(&path("/stand-in/\u{e9}"), b"wrong", false)
+            .unwrap();
+        fs.create_symlink(&path("/stand-in/link"), "./file")
+            .unwrap();
+        decompose("/stand-in", "/stand-in/link", FOLDER.1);
+        decompose("/", "/stand-in", FOLDER.1);
+        let through = format!("/{}/../{0}/{0}", FOLDER.1);
+        fs.create_symlink(&path("/through"), &through).unwrap();
+        fs.create_symlink(&path("/composed"), "/\u{e9}/file")
+            .unwrap();
+        fs.create_symlink(&path("/loop"), "loop").unwrap();
+    });
+    // The composed folder comes first or second, but only one of the two keeps the name.
+    let folders: Vec<String> = names(&view, "\\")
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name.starts_with(FOLDER.0) || name.starts_with(FOLDER.1))
+        .collect();
+    assert_eq!(folders.len(), 2);
+    let mut found = Vec::new();
+    for folder in &folders {
+        for (name, _) in names(&view, &format!("\\{folder}")) {
+            let path = format!("\\{folder}\\{name}");
+            if node(&view, &path).item.unwrap().link.is_some() {
+                found.push(text_of(&view, &path));
+            }
+        }
+    }
+    assert_eq!(found, ["right"]);
+    assert_eq!(text_of(&view, "\\through"), "right");
+    assert_eq!(text_of(&view, "\\composed"), "wrong");
+    let looped = node(&view, "\\loop").item.unwrap();
+    assert_eq!(looped.link, Some(LinkTarget::Broken));
+    assert!(looped.file().is_err());
+}
+
 #[test]
 fn looking_at_a_file_does_not_open_it() {
     let (_dir, view) = view("symlinks");
@@ -318,7 +372,8 @@ fn locking_does_not_wait_forever_for_a_read_that_hangs() {
     assert!(!locked.keys_gone);
     assert!(session.with(|_| Ok(())).is_err());
     drop(go_on);
-    hanging.join().unwrap().unwrap();
+    let late = hanging.join().unwrap().unwrap_err();
+    assert_eq!(late.kind(), io::ErrorKind::NotConnected, "nothing gets out");
 }
 
 #[test]

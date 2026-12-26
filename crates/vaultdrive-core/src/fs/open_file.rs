@@ -230,6 +230,7 @@ pub struct OpenCryptoFile {
     cleartext_path: Option<String>,
     file: Arc<dyn StorageFile>,
     ahead: runs::ReadAhead,
+    reads_ahead: Arc<ReadsAhead>,
     file_id: Option<FileId>,
     writable: bool,
     header: FileHeader,
@@ -336,6 +337,7 @@ impl OpenCryptoFile {
             cleartext_path: None,
             file: file.into(),
             ahead: runs::ReadAhead::default(),
+            reads_ahead: Arc::default(),
             file_id,
             writable: options.write,
             header,
@@ -963,11 +965,14 @@ fn ciphertext_position(cryptor: &Cryptor, index: u64) -> io::Result<u64> {
         .ok_or_else(|| super::invalid_input("file offset out of range"))
 }
 
+mod reads_ahead;
 mod revoked;
 mod runs;
 #[cfg(test)]
 mod tests;
 mod times;
+
+pub use reads_ahead::ReadsAhead;
 
 /// The write guard: `CiphertextWriteGuardTest` of cryptofs 2.13, plus replaced files.
 #[cfg(test)]

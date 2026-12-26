@@ -81,13 +81,17 @@ fn is_device(name: &str) -> bool {
     }
 }
 
-/// `a:b.txt` → `a_b [3f2a9c].txt`, with `digits` digits of the hash of the exact name.
-fn alias(name: &str, digits: usize) -> String {
+/// `a:b.txt` → `a_b [3f2a9c].txt`, with `digits` digits of the hash of the exact name, and a number
+/// unless it is 0.
+fn alias(name: &str, digits: usize, number: usize) -> String {
     let hash: String = Sha256::digest(name.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let mark = format!(" [{}]", &hash[..digits]);
+    let mark = match number {
+        0 => format!(" [{}]", &hash[..digits]),
+        n => format!(" [{}-{n}]", &hash[..digits]),
+    };
     let mut clean: String = name
         .chars()
         .map(|c| if is_forbidden(c) { '_' } else { c })
@@ -158,10 +162,12 @@ impl NameIndex {
             // Taken: a real name looks like this alias, or the same name is there twice.
             let alias = (6..=64)
                 .step_by(2)
-                .map(|digits| alias(name, digits))
+                .map(|digits| (digits, 0))
+                .chain((1..).map(|number| (64, number)))
+                .map(|(digits, number)| alias(name, digits, number))
                 .find(|a| !by_name.contains_key(&fold(a)))
-                .unwrap_or_else(|| alias(name, 64));
-            by_name.entry(fold(&alias)).or_insert(i);
+                .expect("one of any number of names is free");
+            by_name.insert(fold(&alias), i);
             shown[i] = Some(ShownName {
                 name: alias,
                 aliased: true,
@@ -194,6 +200,18 @@ mod tests {
             assert_eq!(index.find(&fold(name)), Some(i), "{name:?}");
         }
         shown
+    }
+
+    #[test]
+    fn an_alias_is_free_even_if_all_shorter_ones_are_real_names() {
+        let taken = (6..=64)
+            .step_by(2)
+            .map(|digits| alias("a:b.txt", digits, 0));
+        let mut stored: Vec<String> = taken.collect();
+        stored.push("a:b.txt".into());
+        stored.push("a:b.txt".into());
+        let stored: Vec<&str> = stored.iter().map(String::as_str).collect();
+        names(&stored);
     }
 
     #[test]

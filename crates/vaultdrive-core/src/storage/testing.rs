@@ -5,7 +5,7 @@ use super::{
 };
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const NO_LIMIT: usize = usize::MAX;
@@ -23,6 +23,10 @@ pub struct Faults {
     pub arrives_with_removed_dir_id: Mutex<Option<String>>,
     /// Everything fails, as on a drive that is gone.
     pub gone: AtomicBool,
+    /// A directory that is there but cannot be listed.
+    pub unlistable: Mutex<Option<PathBuf>>,
+    /// Reads from this position on do not return while it is set.
+    pub hang_from: AtomicU64,
 }
 
 impl Default for Faults {
@@ -34,6 +38,8 @@ impl Default for Faults {
             hide_file_ids: AtomicBool::new(false),
             arrives_with_removed_dir_id: Mutex::new(None),
             gone: AtomicBool::new(false),
+            unlistable: Mutex::new(None),
+            hang_from: AtomicU64::new(u64::MAX),
         }
     }
 }
@@ -83,6 +89,9 @@ struct TestFile {
 impl StorageFile for TestFile {
     fn read_at(&self, buf: &mut [u8], position: u64) -> io::Result<usize> {
         self.faults.reads.fetch_add(1, Ordering::SeqCst);
+        while position >= self.faults.hang_from.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         self.inner.read_at(buf, position)
     }
     fn write_at(&self, buf: &[u8], position: u64) -> io::Result<usize> {
@@ -128,6 +137,9 @@ impl StorageBackend for TestStorage {
         LocalStorage.symlink_metadata(&self.map(path)?)
     }
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        if self.faults.unlistable.lock().unwrap().as_deref() == Some(path) {
+            return Err(io::Error::other("injected: cannot be listed"));
+        }
         Ok(LocalStorage
             .read_dir(&self.map(path)?)?
             .into_iter()

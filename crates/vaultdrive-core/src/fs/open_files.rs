@@ -6,7 +6,7 @@
 //! locked for a moment and never while the storage is used, so a slow file holds up nobody else.
 use super::claims::Claims;
 use super::events::EventSink;
-use super::open_file::{OpenCryptoFile, OpenOptions};
+use super::open_file::{OpenCryptoFile, OpenOptions, ReadsAhead};
 use super::stats::CryptoFsStats;
 use crate::crypto::rng::Rng;
 use crate::storage::{FileTimes, Storage};
@@ -41,6 +41,7 @@ pub struct OpenCryptoFiles {
     events: EventSink,
     rng_factory: RngFactory,
     registry: Arc<Registry>,
+    reads_ahead: Arc<ReadsAhead>,
 }
 
 impl std::fmt::Debug for OpenCryptoFiles {
@@ -110,7 +111,12 @@ impl OpenCryptoFiles {
             events,
             rng_factory,
             registry: Arc::default(),
+            reads_ahead: Arc::default(),
         }
+    }
+
+    pub fn reads_ahead(&self) -> &ReadsAhead {
+        &self.reads_ahead
     }
 
     pub fn len(&self) -> usize {
@@ -133,7 +139,7 @@ impl OpenCryptoFiles {
         let _claim = self.registry.claims.claim(&[&key]);
         for _ in 0..OPEN_ATTEMPTS {
             let Some(existing) = self.registry.current(&key)? else {
-                let open = OpenCryptoFile::open(
+                let mut open = OpenCryptoFile::open(
                     self.storage.clone(),
                     self.cryptor.clone(),
                     (self.rng_factory)(),
@@ -142,6 +148,7 @@ impl OpenCryptoFiles {
                     &key,
                     options,
                 )?;
+                open.count_reads_ahead_in(&self.reads_ahead);
                 let file = Arc::new(Mutex::new(open));
                 let mut files = super::lock(&self.registry.files);
                 self.registry.refuse_if_revoked()?;
@@ -287,17 +294,11 @@ impl OpenCryptoFiles {
         Ok(())
     }
 
-    /// Flushes every open file and forgets it. Handles that are still around keep their own file
-    /// descriptor and stay usable, so this is for shutting the file system down (unmount), not for
-    /// revoking access.
-    ///
-    /// Idempotent: the registry is drained first (even when a flush then fails), so a second call
-    /// finds it empty and flushes nothing. [`CryptoFs::close`](crate::fs::CryptoFs::close) relies
-    /// on that -- its `Drop` runs this again right after it.
-    pub fn close_all(&self) -> io::Result<()> {
+    /// Saves what is unsaved in every open file; they all stay open.
+    pub fn flush_all(&self) -> io::Result<()> {
         let files: Vec<SharedFile> = super::lock(&self.registry.files)
-            .drain()
-            .map(|(_, f)| f)
+            .values()
+            .cloned()
             .collect();
         let mut first_error = None;
         for file in files {
@@ -731,7 +732,7 @@ mod tests {
         h.write_all_at(b"gone", 0).unwrap();
         h.close().unwrap();
         o.close().unwrap();
-        files.close_all().unwrap();
+        files.flush_all().unwrap();
         assert_eq!(files.len(), 0);
     }
 

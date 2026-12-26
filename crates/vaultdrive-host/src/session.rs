@@ -53,7 +53,7 @@ impl Session {
         let result = work(&view);
         drop(view);
         if self.is_locked() {
-            return result.map_err(|_| locked());
+            return Err(locked()); // what was read must not get out any more
         }
         if result.is_err() {
             if let Some(poke) = &*lock(&self.poke) {

@@ -96,20 +96,51 @@ impl DirectoryLister<'_> {
             })
             .collect();
         nodes.sort_by(|a, b| a.0.cmp(&b.0));
-        let max_cleartext_file_name_length =
-            super::capabilities::max_cleartext_file_name_length(self.mapper.shortening_threshold());
-        let ctx = NodeContext {
-            lister: self,
-            dir_id: &dir.dir_id,
-            cleartext_dir,
-            max_cleartext_file_name_length,
-        };
+        let ctx = self.context(cleartext_dir, dir);
         let mut out: Vec<DirEntry> = nodes
             .into_iter()
             .filter_map(|(name, path, meta)| ctx.process(&name, path, &meta))
             .collect();
         out.sort_by(|a, b| a.cleartext_name.cmp(&b.cleartext_name));
         Ok(out)
+    }
+
+    /// The entry stored under exactly this name, without listing the directory.
+    pub fn find(&self, dir: &CiphertextDirectory, name: &str) -> io::Result<Option<DirEntry>> {
+        let path = self
+            .mapper
+            .ciphertext_file_path_in(&dir.path, &dir.dir_id, name);
+        let meta = match self.mapper.storage.symlink_metadata(path.raw_path()) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let encrypted = self.mapper.ciphertext_file_name(&dir.dir_id, name);
+        let node = NamedNode {
+            cleartext_name: name.to_string(),
+            ciphertext_path: path.raw_path().to_path_buf(),
+            extracted_ciphertext: encrypted
+                .trim_end_matches(CRYPTOMATOR_FILE_SUFFIX)
+                .to_string(),
+        };
+        // only names the parent in events
+        let shown_as = CleartextPath::root();
+        Ok(self.context(&shown_as, dir).describe(node, &meta))
+    }
+
+    fn context<'a>(
+        &'a self,
+        cleartext_dir: &'a CleartextPath,
+        dir: &'a CiphertextDirectory,
+    ) -> NodeContext<'a> {
+        NodeContext {
+            lister: self,
+            dir_id: &dir.dir_id,
+            cleartext_dir,
+            max_cleartext_file_name_length: super::capabilities::max_cleartext_file_name_length(
+                self.mapper.shortening_threshold(),
+            ),
+        }
     }
 }
 

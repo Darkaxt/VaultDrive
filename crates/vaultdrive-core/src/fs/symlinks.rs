@@ -56,9 +56,18 @@ impl Symlinks {
             .ciphertext_file_path(cleartext)?
             .symlink_file_path();
         assert_is_symlink(&self.mapper.storage, cleartext, &symlink_file)?;
+        self.read_target(&symlink_file, cleartext)
+    }
+
+    /// The target in a `symlink.c9r`; `cleartext` only names the link in errors.
+    pub(crate) fn read_target(
+        &self,
+        symlink_file: &Path,
+        cleartext: impl std::fmt::Display,
+    ) -> io::Result<String> {
         let handle = self
             .open_files
-            .open(&symlink_file, OpenOptions::read_only())?;
+            .open(symlink_file, OpenOptions::read_only())?;
         let size = handle.size();
         if size > MAX_SYMLINK_LENGTH as u64 {
             return Err(super::not_a_link(

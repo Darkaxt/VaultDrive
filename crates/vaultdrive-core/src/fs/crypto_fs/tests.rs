@@ -418,6 +418,22 @@ fn flush_all_writes_out_open_files_without_consuming_the_fs() {
 }
 
 #[test]
+fn closing_takes_files_from_their_handles_also_after_a_flush() {
+    let (dir, fs) = test_fs(220, false);
+    let path = CleartextPath::parse("/kept");
+    let handle = fs.open_file(&path, OpenOptions::write_new()).unwrap();
+    handle.write_all_at(b"first", 0).unwrap();
+    fs.flush_all().unwrap();
+    handle.write_all_at(b"again", 0).unwrap();
+    let reader = fs.open_file(&path, OpenOptions::read_only()).unwrap();
+    fs.close().unwrap();
+    let mut buf = [0; 5];
+    assert!(reader.read_at(&mut buf, 0).is_err());
+    assert!(handle.write_at(b"late!", 0).is_err());
+    assert_eq!(reopen(dir.path()).read_file(&path).unwrap(), b"again");
+}
+
+#[test]
 fn dropping_the_file_system_flushes_open_files() {
     let (dir, fs) = test_fs(220, false);
     let path = CleartextPath::parse("/buffered");
@@ -442,11 +458,8 @@ fn dropping_the_file_system_flushes_open_files() {
 
 #[test]
 fn close_and_the_following_drop_do_not_flush_twice() {
-    // `close(self)` consumes the fs, so its own trailing Drop cannot be observed from here
-    // (control never returns to a `fs` to query). `flush_all` does the same
-    // `open_files.close_all()` without consuming `self`, so this drives that instead: one
-    // explicit `flush_all`, then an explicit `drop` -- the same two calls `close` makes back
-    // to back -- and checks that the second one writes nothing.
+    // `close(self)` consumes the fs, so its own trailing Drop cannot be observed from here.
+    // A `flush_all` followed by a `drop` writes in the same two steps.
     let (dir, fs) = test_fs(220, false);
     let path = CleartextPath::parse("/buffered");
     let handle = fs.open_file(&path, OpenOptions::write_new()).unwrap();
@@ -463,8 +476,7 @@ fn close_and_the_following_drop_do_not_flush_twice() {
         "the first flush must have encrypted and written the dirty chunk"
     );
 
-    // the Drop finds an empty registry (flush_all already drained it): a real second flush
-    // would encrypt and write the same chunk again and move the counters a second time
+    // a real second flush would encrypt the same chunk again and move the counters
     drop(fs);
     assert_eq!(
         stats.snapshot(),

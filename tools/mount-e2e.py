@@ -208,8 +208,16 @@ def scan(path):
 def stream(path):
     buffer = bytearray(MIB)
     with open(path, "rb", buffering=0) as f:
-        while f.readinto(buffer):
-            pass
+        total = 0
+        while count := f.readinto(buffer):
+            total += count
+    if total != LARGE:
+        sys.exit(f"{path}: {total} bytes")
+
+
+def document(path):
+    if len(read(path)) != MIB:
+        sys.exit(f"{path}: not the whole document")
 
 
 def rates(top):
@@ -220,7 +228,7 @@ def rates(top):
     again = [timed(scan, f"{top}many{d}") for d in range(3)]
     # The virus scanner looks at a file when it is opened for the first time on a volume. It did so
     # with the plain ones when they were written, so only the second round compares like with like.
-    new, seen = ([timed(read, f"{top}docs\\scan {i:02}.pdf") for i in range(20)] for _ in "12")
+    new, seen = ([timed(document, f"{top}docs\\scan {i:02}.pdf") for i in range(20)] for _ in "12")
     return [statistics.median(x) for x in (first, again, new, seen)]
 
 
@@ -229,7 +237,7 @@ def measure():
     with Host(vault) as host:
         rates(root)  # the ciphertext is warm now
         host.tell("lock")
-        host.end()
+        check("locked after warming up", host.end() == 0)
     p = rates(plain)
     with Host(vault) as host:  # a new process with empty caches
         m = rates(root)
@@ -242,7 +250,7 @@ def measure():
         print("     large file, MiB/s, plain and vault in turns:",
               [[round(x) for x in pair] for pair in large])
         host.tell("lock")
-        host.end()
+        check("locked after measuring", host.end() == 0)
     print(json.dumps({"plain": p, "mount": m, "seconds to a listed root": mounted}))
     rows = [
         ("first listing of 500 entries", p[0], m[0], m[0] <= 2 * p[0] and m[0] <= 0.150),
@@ -269,7 +277,9 @@ def check_locks():
         file = open(root + "large.bin", "rb", buffering=0)
         file.read(MIB)
         host.tell("lock")
-        check("locked with an open file", host.wait("LOCKED", 15) and host.end() == 0)
+        said = host.wait("LOCKED", 15)
+        check("the drive is gone when the lock is announced", said and not os.path.exists(root))
+        check("locked with an open file", said and host.end() == 0)
         refused("reading after the lock", lambda: file.read(MIB))
         try:
             file.close()

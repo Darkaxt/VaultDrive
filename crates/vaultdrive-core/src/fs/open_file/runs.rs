@@ -1,13 +1,14 @@
 //! Reading ciphertext. A cloud drive takes the same time for any small request, so chunks that lie
 //! next to each other are read with one, and who reads a file from one end to the other gets the next
 //! part while still busy with this one, as Windows does it for plain files.
-use super::{ciphertext_position, Chunk, Fingerprint, OpenCryptoFile};
+use super::{ciphertext_position, Chunk, Fingerprint, OpenCryptoFile, ReadsAhead};
 use crate::fs::events::FilesystemEvent;
 use crate::fs::invalid_data;
 use crate::storage::{read_fully_at, StorageFile};
 use crate::CoreError;
 use std::io;
 use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// 1 MiB of contents.
@@ -64,6 +65,10 @@ fn read_ciphertext(file: &dyn StorageFile, position: u64, len: usize) -> io::Res
 }
 
 impl OpenCryptoFile {
+    pub(in crate::fs) fn count_reads_ahead_in(&mut self, reads: &Arc<ReadsAhead>) {
+        self.reads_ahead = reads.clone();
+    }
+
     /// What is left from the last request, and how many chunks to read ahead: 0 if this request does
     /// not begin where that one ended.
     pub(super) fn continue_reading(&mut self, position: u64, len: usize) -> (Run, usize) {
@@ -109,10 +114,14 @@ impl OpenCryptoFile {
         };
         let first = run.first + run.count;
         let position = ciphertext_position(&self.cryptor, first)?;
-        if position < self.expected_size {
+        let allowed = (position < self.expected_size).then(|| self.reads_ahead.begin());
+        if let Some(running) = allowed.flatten() {
             let (file, (done, ciphertext)) = (self.file.clone(), sync_channel(1));
             let started = std::thread::Builder::new().spawn(move || {
-                let _ = done.send(read_ciphertext(&*file, position, ahead * chunk_size));
+                let ciphertext = read_ciphertext(&*file, position, ahead * chunk_size);
+                drop(file); // before it stops counting
+                let _ = done.send(ciphertext);
+                drop(running);
             });
             if started.is_ok() {
                 self.ahead.coming = Some(Coming {

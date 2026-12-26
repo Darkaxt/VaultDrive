@@ -10,7 +10,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use vaultdrive_core::fs::{CryptoFs, DirEntry, FileHandle, OpenOptions};
+use vaultdrive_core::fs::{CryptoFs, DirEntry, FileHandle, LinkEnd};
 use vaultdrive_core::{CiphertextDirectory, CiphertextFileType, CleartextPath, FileAttributes};
 
 /// How long a listing is good for. What another device changed shows up after this at the latest.
@@ -22,9 +22,16 @@ const SEPARATOR: u16 = b'\\' as u16;
 /// A directory that can be listed.
 #[derive(Debug)]
 pub struct Directory {
-    content: CiphertextDirectory,
-    /// Names the directory in events and is the base of its links.
+    /// The content directories from the root to this one.
+    trail: Vec<CiphertextDirectory>,
+    /// Only names the directory in events: it is composed, so another one may have this path.
     path: CleartextPath,
+}
+
+impl Directory {
+    fn content(&self) -> &CiphertextDirectory {
+        self.trail.last().expect("begins with the root")
+    }
 }
 
 /// Where a link in the vault leads.
@@ -48,6 +55,8 @@ pub struct Item {
     pub attributes: FileAttributes,
     pub link: Option<LinkTarget>,
     entry: DirEntry,
+    /// What a link to a file leads to.
+    target: Option<DirEntry>,
 }
 
 impl Item {
@@ -58,6 +67,21 @@ impl Item {
     /// The same as long as the entry keeps its name and place.
     pub fn ciphertext_path(&self) -> &std::path::Path {
         &self.entry.ciphertext_path
+    }
+
+    /// The file to read from, or why there is none.
+    pub fn file(&self) -> io::Result<&DirEntry> {
+        let (kind, why) = match self.link {
+            None => return Ok(&self.entry),
+            Some(LinkTarget::Directory) => (
+                io::ErrorKind::Unsupported,
+                "links to directories are not followed",
+            ),
+            Some(_) => (io::ErrorKind::NotFound, "the link leads nowhere"),
+        };
+        self.target
+            .as_ref()
+            .ok_or_else(|| io::Error::new(kind, why))
     }
 }
 
@@ -140,7 +164,7 @@ pub struct VaultView {
 impl VaultView {
     pub fn new(fs: CryptoFs, listing_ttl: Duration) -> Self {
         let root = Arc::new(Directory {
-            content: fs.root_directory(),
+            trail: vec![fs.root_directory()],
             path: CleartextPath::root(),
         });
         Self {
@@ -200,9 +224,10 @@ impl VaultView {
     }
 
     fn enter(&self, parent: &Directory, item: &Item) -> io::Result<Directory> {
+        let mut trail = parent.trail.clone();
+        trail.push(self.fs.directory_of(&item.entry)?);
         Ok(Directory {
-            content: self.fs.directory_of(&item.entry)?,
-            // a name that is no path component only matters to events and links
+            trail,
             path: parent
                 .path
                 .join(&item.entry.cleartext_name)
@@ -221,11 +246,11 @@ impl VaultView {
     fn listing(&self, dir: &Directory) -> io::Result<Arc<Listing>> {
         let slot = {
             let mut listings = lock(&self.listings);
-            if listings.len() >= MAX_LISTINGS && !listings.contains_key(&dir.content.path) {
+            if listings.len() >= MAX_LISTINGS && !listings.contains_key(&dir.content().path) {
                 listings.retain(|_, slot| Arc::strong_count(slot) > 1); // being made right now
             }
             listings
-                .entry(dir.content.path.clone())
+                .entry(dir.content().path.clone())
                 .or_default()
                 .clone()
         };
@@ -244,19 +269,20 @@ impl VaultView {
 
     fn read_listing(&self, dir: &Directory) -> io::Result<Listing> {
         // sorted by the stored name, which decides who of two twins keeps it
-        let entries = self.fs.read_directory(&dir.content, &dir.path)?;
+        let entries = self.fs.read_directory(dir.content(), &dir.path)?;
         let index = NameIndex::new(entries.iter().map(|e| e.cleartext_name.as_str()));
         let items = entries
             .into_iter()
             .zip(index.shown())
             .map(|(entry, shown)| {
-                let (attributes, link) = self.resolve(dir, &entry);
+                let (attributes, link, target) = self.resolve(dir, &entry);
                 Arc::new(Item {
                     name: shown.name.encode_utf16().collect(),
                     aliased: shown.aliased,
                     attributes,
                     link,
                     entry,
+                    target,
                 })
             })
             .collect();
@@ -264,23 +290,26 @@ impl VaultView {
     }
 
     /// What an entry looks like: a link like the file it leads to, or else like an empty file.
-    fn resolve(&self, dir: &Directory, entry: &DirEntry) -> (FileAttributes, Option<LinkTarget>) {
+    fn resolve(
+        &self,
+        dir: &Directory,
+        entry: &DirEntry,
+    ) -> (FileAttributes, Option<LinkTarget>, Option<DirEntry>) {
         if entry.attributes.file_type != CiphertextFileType::Symlink {
-            return (entry.attributes.clone(), None);
+            return (entry.attributes.clone(), None, None);
         }
-        let target = dir
-            .path
-            .join(&entry.cleartext_name)
-            .map_err(io::Error::other)
-            .and_then(|path| self.fs.metadata(&path));
         let empty = FileAttributes {
             size: 0,
             ..entry.attributes.clone()
         };
-        match target {
-            Ok(target) if target.is_file() => (target, Some(LinkTarget::File)),
-            Ok(target) if target.is_dir() => (empty, Some(LinkTarget::Directory)),
-            _ => (empty, Some(LinkTarget::Broken)),
+        match self.fs.follow_link(&dir.trail, entry) {
+            Ok(LinkEnd::File(target)) => (
+                target.attributes.clone(),
+                Some(LinkTarget::File),
+                Some(target),
+            ),
+            Ok(LinkEnd::Directory) => (empty, Some(LinkTarget::Directory), None),
+            Err(_) => (empty, Some(LinkTarget::Broken), None),
         }
     }
 
@@ -316,27 +345,9 @@ impl VaultView {
     }
 
     fn open_file(&self, node: &Node) -> io::Result<FileHandle> {
-        let Some(item) = &node.item else {
-            return Err(io::ErrorKind::IsADirectory.into());
-        };
-        match item.link {
-            None => self.fs.open_entry(&item.entry),
-            Some(LinkTarget::File) => {
-                let path = node
-                    .parent
-                    .path
-                    .join(&item.entry.cleartext_name)
-                    .map_err(io::Error::other)?;
-                self.fs.open_file(&path, OpenOptions::read_only())
-            }
-            Some(LinkTarget::Directory) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "links to directories are not followed",
-            )),
-            Some(LinkTarget::Broken) => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "the link leads nowhere",
-            )),
+        match &node.item {
+            Some(item) => self.fs.open_entry(item.file()?),
+            None => Err(io::ErrorKind::IsADirectory.into()),
         }
     }
 
@@ -347,7 +358,8 @@ impl VaultView {
         drop(file); // closes the ciphertext, with no lock held
     }
 
-    /// Closes every file and refuses to open more; an error means that changes were lost.
+    /// Closes every file and refuses to open more; an error means that changes were lost. Returns
+    /// when no read holds a ciphertext file any more, however long that takes.
     pub fn revoke(&self) -> io::Result<()> {
         let files = {
             let mut table = lock(&self.open);
@@ -356,6 +368,7 @@ impl VaultView {
         };
         let saved = self.fs.revoke_all();
         drop(files);
+        self.fs.wait_for_reads();
         saved
     }
 

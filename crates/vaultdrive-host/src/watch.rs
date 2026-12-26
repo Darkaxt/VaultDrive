@@ -2,12 +2,26 @@
 use std::fmt;
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often the storage is asked without a reason.
 pub const INTERVAL: Duration = Duration::from_secs(2);
 /// The storage is gone if it does not answer twice, this far apart.
 const CONFIRMATION: Duration = Duration::from_millis(500);
+/// A storage that takes longer than this to answer is as good as gone.
+const PATIENCE: Duration = Duration::from_secs(15);
+/// How soon a watch that waits for an answer notices that it has to end.
+const STOP_CHECK: Duration = Duration::from_millis(50);
+
+#[derive(PartialEq, Eq)]
+enum Look {
+    There,
+    Missing,
+    /// No answer yet, and no use asking again.
+    Hangs,
+    /// The watch was dropped meanwhile.
+    Ending,
+}
 
 /// Asks for a look at the storage now, because something failed. Cheap, and any number of requests
 /// leads to one look at a time.
@@ -40,26 +54,66 @@ impl StorageWatch {
         is_there: impl Fn() -> bool + Send + 'static,
         on_lost: impl FnOnce() + Send + 'static,
     ) -> Self {
+        Self::with_patience(interval, PATIENCE, is_there, on_lost)
+    }
+
+    /// `is_there` may hang: it has a thread of its own, one question at a time, and is left behind
+    /// if it does not come back.
+    fn with_patience(
+        interval: Duration,
+        patience: Duration,
+        is_there: impl Fn() -> bool + Send + 'static,
+        on_lost: impl FnOnce() + Send + 'static,
+    ) -> Self {
         let (poke, poked) = sync_channel(1);
         let (stop, stopped) = sync_channel::<()>(0);
-        let thread = std::thread::spawn(move || loop {
-            match poked.recv_timeout(interval) {
-                Ok(()) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+        let (ask, asked) = sync_channel::<()>(1);
+        let (answer, answers) = sync_channel(1);
+        std::thread::spawn(move || {
+            for () in asked {
+                if answer.send(is_there()).is_err() {
+                    return;
+                }
             }
+        });
+        let thread = std::thread::spawn(move || {
             let stopping =
                 |wait| !matches!(stopped.recv_timeout(wait), Err(RecvTimeoutError::Timeout));
-            if stopping(Duration::ZERO) {
-                return;
-            }
-            if is_there() {
-                continue;
-            }
-            if stopping(CONFIRMATION) {
-                return;
-            }
-            if !is_there() {
-                return on_lost();
+            let look = || {
+                let started = Instant::now();
+                if ask.send(()).is_err() {
+                    return Look::Missing;
+                }
+                loop {
+                    if stopping(Duration::ZERO) {
+                        return Look::Ending;
+                    }
+                    match answers.recv_timeout(STOP_CHECK) {
+                        Ok(true) => return Look::There,
+                        Ok(false) | Err(RecvTimeoutError::Disconnected) => return Look::Missing,
+                        Err(RecvTimeoutError::Timeout) if started.elapsed() >= patience => {
+                            return Look::Hangs;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                }
+            };
+            loop {
+                if poked.recv_timeout(interval) == Err(RecvTimeoutError::Disconnected) {
+                    return;
+                }
+                let mut seen = look();
+                if seen == Look::Missing {
+                    if stopping(CONFIRMATION) {
+                        return;
+                    }
+                    seen = look();
+                }
+                match seen {
+                    Look::There => {}
+                    Look::Missing | Look::Hangs => return on_lost(),
+                    Look::Ending => return,
+                }
             }
         });
         Self {
@@ -93,9 +147,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc};
-    use std::time::Instant;
 
-    const PATIENCE: Duration = Duration::from_secs(60);
+    const LONG: Duration = Duration::from_secs(60);
     const NEVER: Duration = Duration::from_secs(3600);
 
     #[test]
@@ -106,8 +159,8 @@ mod tests {
             || false,
             move || lost.send(()).unwrap(),
         );
-        noticed.recv_timeout(PATIENCE).unwrap();
-        assert!(noticed.recv_timeout(PATIENCE).is_err(), "the watch is over");
+        noticed.recv_timeout(LONG).unwrap();
+        assert!(noticed.recv_timeout(LONG).is_err(), "the watch is over");
     }
 
     #[test]
@@ -115,7 +168,7 @@ mod tests {
         let (lost, noticed) = mpsc::channel();
         let watch = StorageWatch::start(NEVER, || false, move || lost.send(()).unwrap());
         watch.poke().poke();
-        noticed.recv_timeout(PATIENCE).unwrap();
+        noticed.recv_timeout(LONG).unwrap();
     }
 
     #[test]
@@ -135,7 +188,7 @@ mod tests {
             },
             move || lost.send(()).unwrap(),
         );
-        third.recv_timeout(PATIENCE).unwrap();
+        third.recv_timeout(LONG).unwrap();
         drop(watch);
         assert!(noticed.recv().is_err(), "reported as lost");
         assert!(asked.load(Ordering::SeqCst) > 3);
@@ -147,6 +200,35 @@ mod tests {
         let _still_held = watch.poke();
         let started = Instant::now();
         drop(watch);
-        assert!(started.elapsed() < PATIENCE);
+        assert!(started.elapsed() < LONG);
+    }
+
+    #[test]
+    fn a_storage_that_hangs_is_lost_and_does_not_hold_up_the_end() {
+        for ends_first in [false, true] {
+            let (go_on, may_go_on) = mpsc::channel::<()>();
+            let (asked, is_asked) = mpsc::channel();
+            let (lost, noticed) = mpsc::channel();
+            let patience = if ends_first { NEVER } else { STOP_CHECK };
+            let watch = StorageWatch::with_patience(
+                Duration::from_millis(5),
+                patience,
+                move || {
+                    let _ = asked.send(());
+                    may_go_on.recv().is_ok()
+                },
+                move || lost.send(()).unwrap(),
+            );
+            is_asked.recv_timeout(LONG).unwrap();
+            if ends_first {
+                drop(watch);
+                assert!(noticed.recv().is_err(), "reported as lost");
+            } else {
+                noticed.recv_timeout(LONG).unwrap();
+                drop(watch);
+            }
+            assert!(is_asked.try_recv().is_err(), "asked again meanwhile");
+            drop(go_on);
+        }
     }
 }

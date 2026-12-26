@@ -1,8 +1,9 @@
 //! `vaultdrive-host mount`: unlocks a vault and shows it as a drive until it is told to stop.
 //!
 //! The password is the first line of standard input. The program prints `MOUNTED X:` once the drive
-//! is there and `LOCKED` when the vault is locked again, which happens on the line `lock`, when the
-//! input ends, or when the storage of the vault disappears (`LOCKED storage-lost`).
+//! is there and `LOCKED` when the vault is locked and the drive is gone, which happens on the line
+//! `lock`, when the input ends, or when the storage of the vault disappears (`LOCKED storage-lost`).
+//! If something hangs meanwhile, the program ends without that line; its end locks the vault too.
 #[cfg(windows)]
 mod app {
     use clap::{Parser, Subcommand};
@@ -13,6 +14,7 @@ mod app {
     use std::process::ExitCode;
     use std::sync::mpsc::{channel, Sender};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use vaultdrive_core::constants::VAULTCONFIG_FILENAME;
     use vaultdrive_core::fs::{CryptoFs, CryptoFsOptions, EventSink, FilesystemEvent};
     use vaultdrive_core::{open_vault, MasterkeyFileAccess, Storage};
@@ -72,6 +74,9 @@ mod app {
     const NO_WINFSP: u8 = 4;
     const MOUNT_FAILED: u8 = 5;
     const STORAGE_LOST: u8 = 6;
+    const ENDED_BY_FORCE: u8 = 7;
+    /// How long taking the drive down may last once the keys are gone.
+    const UNMOUNT_PATIENCE: Duration = Duration::from_secs(5);
 
     // Not `println!`, which panics if nobody listens any more: the drive must still be taken down.
     fn say(line: &str) {
@@ -140,27 +145,32 @@ mod app {
         std::thread::spawn(move || wait_for_lock(input, &stop));
         let why = stopped.recv().unwrap_or(Stop::Asked);
 
+        let (code, line) = match why {
+            Stop::Asked => (0, "LOCKED"),
+            Stop::StorageLost => (STORAGE_LOST, "LOCKED storage-lost"),
+        };
+        let forced = if code == 0 { ENDED_BY_FORCE } else { code };
+        // Whatever hangs from here on goes with the process, and so do the keys and the drive.
+        let end = move || -> ! {
+            complain(
+                "warning: the storage does not answer; the program ends without waiting for it",
+            );
+            std::process::exit(forced.into())
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(LOCK_PATIENCE + UNMOUNT_PATIENCE);
+            end()
+        });
         // The keys go first; whoever still reads gets an error instead of holding things up.
         let locked = session.lock(LOCK_PATIENCE);
         if let Err(e) = &locked.saved {
             complain(&format!("error: changes may be lost: {e}"));
         }
-        let code = match why {
-            Stop::Asked => {
-                say("LOCKED");
-                0
-            }
-            Stop::StorageLost => {
-                say("LOCKED storage-lost");
-                STORAGE_LOST
-            }
-        };
         if !locked.keys_gone {
-            // A read hangs in the storage. Ending the process takes it, the keys and the drive along.
-            complain("warning: a read did not end; the program ends without waiting for it");
-            std::process::exit(code.into());
+            end();
         }
         mount.unmount();
+        say(line); // only now: until the drive is gone the system may still show what it knows
         Ok(code)
     }
 
