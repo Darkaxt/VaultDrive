@@ -337,7 +337,7 @@ impl CryptoFs {
             })?;
         let result = self
             .storage
-            .write_new(&dir_file, &ciphertext_dir.dir_id)
+            .write_new_synced(&dir_file, &ciphertext_dir.dir_id) // empty, it would lose the folder
             .and_then(|()| {
                 self.storage.create_dir_all(&ciphertext_dir.path)?;
                 self.write_dir_id_backup(&ciphertext_dir)?;

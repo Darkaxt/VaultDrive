@@ -180,7 +180,7 @@ pub fn write_dir_id_backup(
     rng: &mut dyn Rng,
 ) -> io::Result<()> {
     let ciphertext = encrypt_dir_id(cryptor, dir, rng)?;
-    storage.write_new(dir.path.join(DIR_ID_BACKUP_FILE_NAME), &ciphertext)
+    storage.write_new_synced(dir.path.join(DIR_ID_BACKUP_FILE_NAME), &ciphertext)
 }
 
 /// The contents of `dirid.c9r`.

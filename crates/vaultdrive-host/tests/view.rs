@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Barrier};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use vaultdrive_core::fs::{CryptoFs, CryptoFsOptions};
@@ -334,9 +334,12 @@ fn locking_takes_the_vault_from_everybody_who_reads() {
     let session = Arc::new(Session::new(view));
     let reads = Arc::new(AtomicUsize::new(0));
     let (reading, started) = mpsc::channel();
+    // Everybody has opened the file before the lock: the reads are what it interrupts.
+    let all_open = Arc::new(Barrier::new(5));
     let readers: Vec<_> = (0..4)
         .map(|_| {
             let (session, reads, reading) = (session.clone(), reads.clone(), reading.clone());
+            let all_open = all_open.clone();
             std::thread::spawn(move || {
                 let largest = |view: &VaultView| {
                     let listing = view.list(&node(view, "\\"))?;
@@ -344,6 +347,7 @@ fn locking_takes_the_vault_from_everybody_who_reads() {
                     Ok(node(view, &format!("\\{}", text(&item.unwrap().name))))
                 };
                 let open = OpenNode::from(session.with(largest).unwrap());
+                all_open.wait();
                 loop {
                     match session.with(|view| read_all(view, &open)) {
                         Ok(_) => {
@@ -356,6 +360,7 @@ fn locking_takes_the_vault_from_everybody_who_reads() {
             })
         })
         .collect();
+    all_open.wait();
     for _ in 0..8 {
         started.recv_timeout(PATIENCE).unwrap();
     }

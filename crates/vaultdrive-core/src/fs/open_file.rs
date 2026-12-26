@@ -370,6 +370,12 @@ impl OpenCryptoFile {
         self.clear_write_list();
         self.path = None;
         self.staged_path = None;
+        if self.handle_closed {
+            // Closed for the delete, so there is nothing left to write to.
+            self.chunks.clear();
+            self.header_persisted = true;
+            self.changed = false;
+        }
     }
     /// Somebody else put another file under this one's name. Reads go on; the next change is refused.
     pub fn detach_replaced(&mut self) {

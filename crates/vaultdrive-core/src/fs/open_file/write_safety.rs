@@ -153,7 +153,7 @@ impl OpenCryptoFile {
             return Err(self.refusal());
         }
         let Some(path) = self.disk_path().map(Path::to_path_buf) else {
-            return Err(crate::fs::locked());
+            return Err(crate::fs::not_found("the deleted file"));
         };
         let file = match self.storage.open(
             &path,

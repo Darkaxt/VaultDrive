@@ -489,7 +489,7 @@ impl CryptoFs {
             encrypt_dir_id(&self.cryptor, dir, rng.as_mut())?
         };
         self.storage
-            .write_new(dir.path.join(DIR_ID_BACKUP_FILE_NAME), backup)
+            .write_new_synced(dir.path.join(DIR_ID_BACKUP_FILE_NAME), backup)
     }
 
     /// `Files.createDirectories`: creates every missing ancestor; an existing non-directory is `NotADirectory`.

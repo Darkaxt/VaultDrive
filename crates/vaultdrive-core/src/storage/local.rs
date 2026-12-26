@@ -168,10 +168,6 @@ mod platform {
     /// Without this flag Windows refuses to open a directory.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
-    pub fn retry_denied<T>(mut ask: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-        ask()
-    }
-
     pub fn read_at(file: &File, buf: &mut [u8], position: u64) -> io::Result<usize> {
         file.seek_read(buf, position)
     }
