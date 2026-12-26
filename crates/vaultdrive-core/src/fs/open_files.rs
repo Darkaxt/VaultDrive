@@ -8,6 +8,7 @@ use super::claims::Claims;
 use super::events::EventSink;
 use super::open_file::{OpenCryptoFile, OpenOptions, ReadsAhead};
 use super::stats::CryptoFsStats;
+use super::write_list::{noop_write_list, WriteList};
 use crate::crypto::rng::Rng;
 use crate::storage::{FileTimes, Storage};
 use crate::Cryptor;
@@ -17,6 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+mod staged;
+pub(crate) use staged::PublishContext;
 
 pub type RngFactory = Arc<dyn Fn() -> Box<dyn Rng + Send> + Send + Sync>;
 type SharedFile = Arc<Mutex<OpenCryptoFile>>;
@@ -29,6 +33,7 @@ struct Registry {
     claims: Claims,
     /// Set while `files` is locked, so no file is added afterwards.
     revoked: AtomicBool,
+    publisher: Option<Arc<PublishContext>>,
 }
 
 /// How often an open is tried again because the file was replaced meanwhile.
@@ -39,6 +44,7 @@ pub struct OpenCryptoFiles {
     cryptor: Arc<Cryptor>,
     stats: Arc<CryptoFsStats>,
     events: EventSink,
+    write_list: Arc<dyn WriteList>,
     rng_factory: RngFactory,
     registry: Arc<Registry>,
     reads_ahead: Arc<ReadsAhead>,
@@ -104,13 +110,37 @@ impl OpenCryptoFiles {
         events: EventSink,
         rng_factory: RngFactory,
     ) -> Self {
+        Self::with_write_safety(
+            storage,
+            cryptor,
+            stats,
+            events,
+            noop_write_list(),
+            rng_factory,
+            None,
+        )
+    }
+
+    pub(crate) fn with_write_safety(
+        storage: Storage,
+        cryptor: Arc<Cryptor>,
+        stats: Arc<CryptoFsStats>,
+        events: EventSink,
+        write_list: Arc<dyn WriteList>,
+        rng_factory: RngFactory,
+        publisher: Option<Arc<PublishContext>>,
+    ) -> Self {
         Self {
             storage,
             cryptor,
             stats,
             events,
+            write_list,
             rng_factory,
-            registry: Arc::default(),
+            registry: Arc::new(Registry {
+                publisher,
+                ..Registry::default()
+            }),
             reads_ahead: Arc::default(),
         }
     }
@@ -139,13 +169,15 @@ impl OpenCryptoFiles {
         let _claim = self.registry.claims.claim(&[&key]);
         for _ in 0..OPEN_ATTEMPTS {
             let Some(existing) = self.registry.current(&key)? else {
-                let mut open = OpenCryptoFile::open(
+                let mut open = OpenCryptoFile::open_with(
                     self.storage.clone(),
                     self.cryptor.clone(),
                     (self.rng_factory)(),
                     self.stats.clone(),
                     self.events.clone(),
+                    self.write_list.clone(),
                     &key,
+                    None,
                     options,
                 )?;
                 open.count_reads_ahead_in(&self.reads_ahead);
@@ -191,6 +223,7 @@ impl OpenCryptoFiles {
             registry: self.registry.clone(),
             readable: options.read,
             writable: options.write,
+            cleaned_up: AtomicBool::new(false),
             released: false,
         }
     }
@@ -263,6 +296,7 @@ impl OpenCryptoFiles {
         }
         drop(files);
         if let Some(mut open) = moved_open {
+            let _ = open.move_in_write_list(&dst);
             open.set_path(dst);
             open.set_cleartext_path(cleartext_dst.to_string());
         }
@@ -336,6 +370,7 @@ pub struct FileHandle {
     registry: Arc<Registry>,
     readable: bool,
     writable: bool,
+    cleaned_up: AtomicBool,
     released: bool,
 }
 
@@ -427,46 +462,14 @@ impl FileHandle {
         super::lock(&self.file).set_cleartext_path(path);
     }
 
-    /// Flushes; when this was the last handle the file leaves the registry and its times are
-    /// written.
+    /// Flushes; when this was the last handle the file leaves the registry, its times are
+    /// written, it is synced to disk and (if new) published.
     pub fn close(mut self) -> io::Result<()> {
         self.release()
     }
 
-    /// The flush, the slow part, needs only the file itself. The bookkeeping that follows holds the
-    /// claim on the path, so nobody opens, renames or deletes the file in between, and it checks for
-    /// unsaved data once more: another handle may have written after the flush.
     fn release(&mut self) -> io::Result<()> {
-        if self.released {
-            return Ok(());
-        }
-        self.released = true;
-        let mut result = { super::lock(&self.file).flush() };
-        loop {
-            let path = { super::lock(&self.file).path().map(Path::to_path_buf) };
-            let _claim = path.as_deref().map(|p| self.registry.claims.claim(&[p]));
-            let mut file = super::lock(&self.file);
-            if file.path() != path.as_deref() {
-                continue; // renamed, deleted or replaced before the claim was granted
-            }
-            if file.release() > 0 {
-                return result;
-            }
-            if file.is_dirty() {
-                let late = file.flush();
-                if result.is_ok() {
-                    result = late;
-                }
-            }
-            if let Some(path) = &path {
-                self.registry.forget(path, &self.file);
-            }
-            // a deleted file has no times to write
-            return match file.persist_own_times() {
-                Err(e) if e.kind() != io::ErrorKind::NotFound && result.is_ok() => Err(e),
-                _ => result,
-            };
-        }
+        self.release_inner()
     }
 }
 

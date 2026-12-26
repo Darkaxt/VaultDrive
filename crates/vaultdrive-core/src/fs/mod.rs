@@ -18,6 +18,8 @@ pub mod path;
 pub mod path_mapper;
 pub mod stats;
 pub mod symlinks;
+pub mod unpublished;
+pub mod write_list;
 
 pub use attrs::FileAttributes;
 pub use capabilities::determine_supported_cleartext_file_name_length;
@@ -33,6 +35,7 @@ pub use path::{child_display, CleartextPath};
 pub use path_mapper::CryptoPathMapper;
 pub use stats::{CryptoFsStats, StatsSnapshot};
 pub use symlinks::Symlinks;
+pub use write_list::{noop_write_list, NoopWriteList, WriteList};
 
 use std::fmt::Display;
 use std::io;

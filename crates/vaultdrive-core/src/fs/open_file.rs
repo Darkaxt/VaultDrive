@@ -5,6 +5,7 @@
 use super::attrs::cleartext_size_of;
 use super::events::{EventSink, FilesystemEvent};
 use super::stats::CryptoFsStats;
+use super::write_list::{noop_write_list, WriteList};
 use crate::crypto::header::FileHeader;
 use crate::crypto::rng::Rng;
 use crate::storage::{read_fully_at, write_counting_at, FileId, OpenFlags, Storage, StorageFile};
@@ -190,27 +191,6 @@ impl ChunkCache {
     }
 }
 
-/// Zeroes followed by the caller's bytes (`ByteSource.repeatingZeroes(gap).followedBy(src)`).
-struct ByteSource<'a> {
-    zeroes: u64,
-    src: &'a [u8],
-}
-
-impl ByteSource<'_> {
-    fn remaining(&self) -> u64 {
-        self.zeroes + self.src.len() as u64
-    }
-    /// `dst` must not be longer than [`Self::remaining`].
-    fn copy_to(&mut self, dst: &mut [u8]) {
-        let zeroes = self.zeroes.min(dst.len() as u64) as usize;
-        dst[..zeroes].fill(0);
-        self.zeroes -= zeroes as u64;
-        let n = dst.len() - zeroes;
-        dst[zeroes..].copy_from_slice(&self.src[..n]);
-        self.src = &self.src[n..];
-    }
-}
-
 /// The open file, plus the write guard of cryptofs 2.13 (`fh/CiphertextWriteGuard`): before a byte
 /// of ciphertext is written, the header, the file size and the chunk on disk are compared with what
 /// this file last saw. If somebody else (a sync client, another PC's change arriving) altered them,
@@ -223,12 +203,18 @@ pub struct OpenCryptoFile {
     rng: Box<dyn Rng + Send>,
     stats: Arc<CryptoFsStats>,
     events: EventSink,
+    write_list: Arc<dyn WriteList>,
+    /// On-disk path currently recorded in `write_list`, if any.
+    listed_path: Option<PathBuf>,
     /// `None` once the file was deleted or replaced while open.
     path: Option<PathBuf>,
+    /// Temporary `.vdtmp` path on disk while the file is unpublished.
+    staged_path: Option<PathBuf>,
     /// The path to name in events, also after `path` is gone.
     last_path: PathBuf,
     cleartext_path: Option<String>,
     file: Arc<dyn StorageFile>,
+    handle_closed: bool,
     ahead: runs::ReadAhead,
     reads_ahead: Arc<ReadsAhead>,
     file_id: Option<FileId>,
@@ -255,7 +241,10 @@ pub struct OpenCryptoFile {
     own_changes: bool,
     /// Somebody else changed the modification time before one of those writes.
     foreign_time: bool,
+    /// Whether any write or truncate happened since the last sync.
+    changed: bool,
     handles: usize,
+    active_handles: usize,
 }
 
 impl std::fmt::Debug for OpenCryptoFile {
@@ -332,10 +321,14 @@ impl OpenCryptoFile {
             rng,
             stats,
             events,
+            write_list: noop_write_list(),
+            listed_path: None,
             path: Some(path.to_path_buf()),
+            staged_path: None,
             last_path: path.to_path_buf(),
             cleartext_path: None,
             file: file.into(),
+            handle_closed: false,
             ahead: runs::ReadAhead::default(),
             reads_ahead: Arc::default(),
             file_id,
@@ -353,7 +346,9 @@ impl OpenCryptoFile {
             time_baseline: None,
             own_changes: false,
             foreign_time: false,
+            changed: false,
             handles: 1,
+            active_handles: 1,
         };
         if options.truncate {
             this.truncate(0)?;
@@ -372,7 +367,9 @@ impl OpenCryptoFile {
     /// The file was deleted (or overwritten by a rename) through this file system. Its handles stay
     /// usable and their changes vanish with it, as on any file system.
     pub fn detach_deleted(&mut self) {
+        self.clear_write_list();
         self.path = None;
+        self.staged_path = None;
     }
     /// Somebody else put another file under this one's name. Reads go on; the next change is refused.
     pub fn detach_replaced(&mut self) {
@@ -397,6 +394,7 @@ impl OpenCryptoFile {
     }
     pub fn retain(&mut self) {
         self.handles += 1;
+        self.active_handles += 1;
     }
     /// Returns the remaining handle count.
     pub fn release(&mut self) -> usize {
@@ -410,15 +408,16 @@ impl OpenCryptoFile {
         if self.writable {
             return Ok(true);
         }
-        let Some(path) = &self.path else {
+        let Some(path) = self.disk_path().map(Path::to_path_buf) else {
             return Ok(false);
         };
-        let file = self.storage.open(path, OpenFlags::WRITE)?;
+        let file = self.storage.open(&path, OpenFlags::WRITE)?;
         let file_id = file.file_id()?;
         if ids_differ(self.file_id, file_id) || !self.header_matches(&*file)? {
             return Ok(false);
         }
         self.file = file.into();
+        self.handle_closed = false;
         self.ahead = runs::ReadAhead::default();
         self.writable = true;
         Ok(true)
@@ -426,7 +425,7 @@ impl OpenCryptoFile {
 
     /// Whether the file under this one's name is no longer the one that is open here.
     pub fn is_replaced(&self) -> io::Result<bool> {
-        let (false, false, Some(path)) = (self.conflicted, self.replaced, &self.path) else {
+        let (false, false, Some(path)) = (self.conflicted, self.replaced, self.disk_path()) else {
             return Ok(true);
         };
         let gone = |e: io::Error| match e.kind() {
@@ -440,7 +439,7 @@ impl OpenCryptoFile {
         if ids_differ(self.file_id, current_id) {
             return Ok(true);
         }
-        if self.file_id.is_some() && current_id.is_some() {
+        if !self.handle_closed && self.file_id.is_some() && current_id.is_some() {
             // The same file, but its contents may have been rewritten in place.
             return Ok(!self.header_matches(&*self.file)?);
         }
@@ -452,6 +451,7 @@ impl OpenCryptoFile {
 
     /// `CleartextFileChannel.readLocked`: returns 0 at or beyond EOF.
     pub fn read_at(&mut self, dst: &mut [u8], position: u64) -> io::Result<usize> {
+        self.ensure_open()?;
         let readable = self.readable_size()?;
         if position >= readable {
             return Ok(0);
@@ -535,16 +535,17 @@ impl OpenCryptoFile {
                 return Err(self.conflict());
             }
             let gap = position - old_size;
-            self.write_internal(ByteSource { zeroes: gap, src }, old_size)? - gap
+            self.write_internal(write_safety::ByteSource { zeroes: gap, src }, old_size)? - gap
         } else {
-            self.write_internal(ByteSource { zeroes: 0, src }, position)?
+            self.write_internal(write_safety::ByteSource { zeroes: 0, src }, position)?
         };
         // `CleartextFileChannel.writeLocked` counts the caller's bytes, not the zero-filled gap.
         self.stats.add_bytes_written(written);
         Ok(written as usize)
     }
 
-    fn write_internal(&mut self, mut src: ByteSource<'_>, position: u64) -> io::Result<u64> {
+    fn write_internal(&mut self, mut src: write_safety::ByteSource<'_>, position: u64) -> io::Result<u64> {
+        self.changed = true;
         self.write_header_if_needed()?;
         let chunk_size = self.cryptor.file_content_cryptor().cleartext_chunk_size();
         let mut written: u64 = 0;
@@ -627,6 +628,7 @@ impl OpenCryptoFile {
         self.chunks.clear();
         self.size = new_size;
         self.adopted_shrink = false;
+        self.changed = true;
         self.last_modified = Some(SystemTime::now());
         Ok(())
     }
@@ -647,6 +649,7 @@ impl OpenCryptoFile {
         if !self.is_dirty() {
             return Ok(());
         }
+        self.ensure_open()?;
         self.assert_not_replaced()?;
         self.write_header_if_needed()?;
         for index in self.chunks.dirty_indices() {
@@ -663,6 +666,7 @@ impl OpenCryptoFile {
         if !self.writable {
             return Ok(()); // nothing of ours to sync, and Windows refuses it on a read-only handle
         }
+        self.ensure_open()?;
         if metadata {
             self.persist_own_times()?;
             self.file.sync_all()
@@ -716,7 +720,7 @@ impl OpenCryptoFile {
         if self.replaced {
             return Err(self.conflict());
         }
-        let Some(path) = &self.path else {
+        let Some(path) = self.disk_path() else {
             return Ok(()); // deleted by us: the handles keep working on the nameless file
         };
         match self.storage.file_id(path) {
@@ -731,7 +735,9 @@ impl OpenCryptoFile {
     /// adopted as long as nothing unsaved was based on the old one.
     fn admit_change(&mut self) -> io::Result<()> {
         self.refuse_if_conflicted()?;
+        self.ensure_open()?;
         self.assert_not_replaced()?;
+        self.record_write_list()?;
         if self.time_baseline.is_none() {
             self.time_baseline = self.time_on_disk();
             self.last_modified = self.time_baseline;
@@ -971,6 +977,7 @@ mod runs;
 #[cfg(test)]
 mod tests;
 mod times;
+mod write_safety;
 
 pub use reads_ahead::ReadsAhead;
 

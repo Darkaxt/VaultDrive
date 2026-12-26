@@ -93,37 +93,44 @@ impl StorageBackend for LocalStorage {
         Ok(entries)
     }
     fn create_dir(&self, path: &Path) -> io::Result<()> {
-        std::fs::create_dir(path)
+        platform::retry_denied(|| std::fs::create_dir(path))
     }
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        std::fs::create_dir_all(path)
+        platform::retry_denied(|| std::fs::create_dir_all(path))
     }
     fn remove_dir(&self, path: &Path) -> io::Result<()> {
-        std::fs::remove_dir(path)
+        platform::retry_denied(|| std::fs::remove_dir(path))
     }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
-        std::fs::remove_file(path)
+        platform::retry_denied(|| std::fs::remove_file(path))
     }
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
-        std::fs::remove_dir_all(path)
+        platform::retry_denied(|| std::fs::remove_dir_all(path))
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        std::fs::rename(from, to)
+        platform::retry_denied(|| std::fs::rename(from, to))
     }
     fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
-        platform::rename_noreplace(from, to)
+        platform::retry_denied(|| platform::rename_noreplace(from, to))
     }
     fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
         std::fs::copy(from, to).map(|_| ())
     }
     fn open(&self, path: &Path, flags: OpenFlags) -> io::Result<Box<dyn StorageFile>> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(flags.write)
-            .create(flags.create)
-            .create_new(flags.create_new)
-            .truncate(false)
-            .open(path)?;
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(flags.write)
+                .create(flags.create)
+                .create_new(flags.create_new)
+                .truncate(false)
+                .open(path)
+        };
+        let file = if flags.create || flags.create_new {
+            platform::retry_denied(open)?
+        } else {
+            open()?
+        };
         Ok(Box::new(LocalFile(file)))
     }
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
@@ -160,6 +167,10 @@ mod platform {
     const GENERIC_WRITE: u32 = 0x4000_0000;
     /// Without this flag Windows refuses to open a directory.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    pub fn retry_denied<T>(mut ask: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        ask()
+    }
 
     pub fn read_at(file: &File, buf: &mut [u8], position: u64) -> io::Result<usize> {
         file.seek_read(buf, position)
@@ -205,6 +216,11 @@ mod platform {
             )),
             Err(e) => Err(e),
         }
+    }
+
+    /// Brief retry for recreate-after-delete denials on streaming drives.
+    pub fn retry_denied<T>(ask: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        while_denied(Duration::from_millis(500), ask)
     }
 
     /// Repeats `ask` as long as it is denied, but not longer than `patience`.
@@ -292,6 +308,10 @@ mod platform {
 mod platform {
     use super::*;
     use std::os::unix::fs::{FileExt, MetadataExt};
+
+    pub fn retry_denied<T>(mut ask: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        ask()
+    }
 
     pub fn read_at(file: &File, buf: &mut [u8], position: u64) -> io::Result<usize> {
         file.read_at(buf, position)

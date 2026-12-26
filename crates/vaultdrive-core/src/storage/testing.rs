@@ -3,6 +3,7 @@
 use super::{
     DirEntry, FileId, FileTimes, LocalStorage, Metadata, OpenFlags, StorageBackend, StorageFile,
 };
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -27,6 +28,11 @@ pub struct Faults {
     pub unlistable: Mutex<Option<PathBuf>>,
     /// Reads from this position on do not return while it is set.
     pub hang_from: AtomicU64,
+    /// Durable file contents as of the last `sync_all` / `sync_data`, keyed by real path on disk.
+    /// `power_cut()` reverts every tracked file to its last synced bytes.
+    durable: Mutex<HashMap<PathBuf, Vec<u8>>>,
+    /// Total `sync_all` calls observed.
+    pub syncs: AtomicUsize,
 }
 
 impl Default for Faults {
@@ -40,7 +46,46 @@ impl Default for Faults {
             gone: AtomicBool::new(false),
             unlistable: Mutex::new(None),
             hang_from: AtomicU64::new(u64::MAX),
+            durable: Mutex::new(HashMap::new()),
+            syncs: AtomicUsize::new(0),
         }
+    }
+}
+
+impl Faults {
+    /// Simulates a sudden power cut: every file modified since its last `sync_all`/`sync_data`
+    /// reverts to the bytes that were durable at that last sync.
+    pub fn power_cut(&self) {
+        let snapshot = self.durable.lock().unwrap().clone();
+        for (real, bytes) in snapshot {
+            if real.is_file() {
+                let _ = std::fs::write(&real, &bytes);
+            }
+        }
+    }
+
+    fn record_initial(&self, real: &Path) {
+        let mut durable = self.durable.lock().unwrap();
+        durable
+            .entry(real.to_path_buf())
+            .or_insert_with(|| std::fs::read(real).unwrap_or_default());
+    }
+
+    fn mark_durable(&self, real: &Path) {
+        if let Ok(bytes) = std::fs::read(real) {
+            self.durable.lock().unwrap().insert(real.to_path_buf(), bytes);
+        }
+    }
+
+    fn rename_durable(&self, from: &Path, to: &Path) {
+        let mut durable = self.durable.lock().unwrap();
+        if let Some(bytes) = durable.remove(from) {
+            durable.insert(to.to_path_buf(), bytes);
+        }
+    }
+
+    fn remove_durable(&self, real: &Path) {
+        self.durable.lock().unwrap().remove(real);
     }
 }
 
@@ -83,6 +128,7 @@ impl TestStorage {
 
 struct TestFile {
     inner: Box<dyn StorageFile>,
+    real: PathBuf,
     faults: Arc<Faults>,
 }
 
@@ -110,10 +156,15 @@ impl StorageFile for TestFile {
         self.inner.set_len(len)
     }
     fn sync_all(&self) -> io::Result<()> {
-        self.inner.sync_all()
+        self.inner.sync_all()?;
+        self.faults.syncs.fetch_add(1, Ordering::SeqCst);
+        self.faults.mark_durable(&self.real);
+        Ok(())
     }
     fn sync_data(&self) -> io::Result<()> {
-        self.inner.sync_data()
+        self.inner.sync_data()?;
+        self.faults.mark_durable(&self.real);
+        Ok(())
     }
     fn metadata(&self) -> io::Result<Metadata> {
         self.inner.metadata()
@@ -158,6 +209,7 @@ impl StorageBackend for TestStorage {
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         let real = self.map(path)?;
         LocalStorage.remove_file(&real)?;
+        self.faults.remove_durable(&real);
         if real.ends_with(crate::constants::DIR_ID_BACKUP_FILE_NAME) {
             if let Some(name) = self
                 .faults
@@ -176,18 +228,30 @@ impl StorageBackend for TestStorage {
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.check_rename()?;
-        LocalStorage.rename(&self.map(from)?, &self.map(to)?)
+        let (f, t) = (self.map(from)?, self.map(to)?);
+        LocalStorage.rename(&f, &t)?;
+        self.faults.rename_durable(&f, &t);
+        Ok(())
     }
     fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.check_rename()?;
-        LocalStorage.rename_noreplace(&self.map(from)?, &self.map(to)?)
+        let (f, t) = (self.map(from)?, self.map(to)?);
+        LocalStorage.rename_noreplace(&f, &t)?;
+        self.faults.rename_durable(&f, &t);
+        Ok(())
     }
     fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
         LocalStorage.copy(&self.map(from)?, &self.map(to)?)
     }
     fn open(&self, path: &Path, flags: OpenFlags) -> io::Result<Box<dyn StorageFile>> {
+        let real = self.map(path)?;
+        if flags.write {
+            self.faults.record_initial(&real);
+        }
+        let inner = LocalStorage.open(&real, flags)?;
         Ok(Box::new(TestFile {
-            inner: LocalStorage.open(&self.map(path)?, flags)?,
+            inner,
+            real,
             faults: self.faults.clone(),
         }))
     }

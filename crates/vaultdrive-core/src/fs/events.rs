@@ -39,6 +39,10 @@ pub enum FilesystemEvent {
         cleartext_path: String,
         entries: usize,
     },
+    /// A `.vdtmp` file left behind by a previous run (crash or interrupted copy).
+    LeftoverTempFile {
+        ciphertext_path: PathBuf,
+    },
 }
 
 impl FilesystemEvent {
@@ -51,6 +55,7 @@ impl FilesystemEvent {
             FilesystemEvent::FileWriteConflict { .. } => "FILE_WRITE_CONFLICT",
             FilesystemEvent::BrokenFileNode { .. } => "BROKEN_FILE_NODE",
             FilesystemEvent::HiddenEntriesKept { .. } => "HIDDEN_ENTRIES_KEPT",
+            FilesystemEvent::LeftoverTempFile { .. } => "LEFTOVER_TEMP_FILE",
         }
     }
 }
@@ -120,6 +125,13 @@ impl fmt::Display for FilesystemEvent {
                     f,
                     "{cleartext_path} looks empty but holds {entries} encrypted entries that cannot \
                      be shown; it is not deleted"
+                )
+            }
+            FilesystemEvent::LeftoverTempFile { ciphertext_path } => {
+                write!(
+                    f,
+                    "leftover temporary file {}",
+                    ciphertext_path.display()
                 )
             }
         }

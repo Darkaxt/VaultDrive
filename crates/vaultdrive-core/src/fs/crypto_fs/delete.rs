@@ -1,12 +1,14 @@
 //! Deleting files, links and directories.
+use super::nodes::entry_file_path;
 use super::{is_not_empty_error, remove_recursively, CryptoFs};
-use crate::constants::{DIR_ID_BACKUP_FILE_NAME, INUSE_FILE_SUFFIX};
+use crate::constants::{DIR_FILE_NAME, DIR_ID_BACKUP_FILE_NAME, INUSE_FILE_SUFFIX, SYMLINK_FILE_NAME};
 use crate::fs::dir_stream::matches_encrypted_content_pattern;
 use crate::fs::{
-    self, CiphertextDirectory, CiphertextFilePath, CiphertextFileType, CleartextPath,
+    self, CiphertextDirectory, CiphertextFilePath, CiphertextFileType, CleartextPath, DirEntry,
     FilesystemEvent,
 };
 use std::io;
+use std::path::Path;
 
 /// Whether an entry of a content directory is an encrypted file, directory or link. In-use markers
 /// (`.c9u`) and everything else are leftovers once the directory goes.
@@ -21,17 +23,51 @@ impl CryptoFs {
         if path.is_root() {
             return Err(fs::invalid_input("The filesystem root cannot be deleted."));
         }
-        let file_type = self.mapper.ciphertext_file_type(path)?;
+        let file_type = self.file_type(path)?;
         let ciphertext = self.mapper.ciphertext_file_path(path)?;
         match file_type {
             CiphertextFileType::Directory => self.delete_directory(path, &ciphertext),
-            CiphertextFileType::File | CiphertextFileType::Symlink => {
-                let open_path = match file_type {
-                    CiphertextFileType::Symlink => ciphertext.symlink_file_path(),
-                    _ => ciphertext.file_path(),
-                };
+            CiphertextFileType::File => {
+                let open_path = ciphertext.file_path();
+                if self.unpublished.contains(&open_path) {
+                    self.open_files.delete_unpublished(&open_path)
+                } else {
+                    self.open_files.delete(&open_path, || {
+                        remove_recursively(&self.storage, ciphertext.raw_path())
+                    })
+                }
+            }
+            CiphertextFileType::Symlink => {
+                let open_path = ciphertext.symlink_file_path();
                 self.open_files.delete(&open_path, || {
                     remove_recursively(&self.storage, ciphertext.raw_path())
+                })
+            }
+        }
+    }
+
+    /// Deletes a listed entry by its stored node (D3, D7).
+    pub fn delete_entry(&self, entry: &DirEntry, shown_as: &CleartextPath) -> io::Result<()> {
+        self.assert_writable()?;
+        match entry.attributes.file_type {
+            CiphertextFileType::Directory => {
+                let ciphertext_dir = self.directory_of(entry)?;
+                self.delete_directory_node(&entry.ciphertext_path, &ciphertext_dir, shown_as)
+            }
+            CiphertextFileType::File => {
+                let file_path = entry_file_path(&entry.ciphertext_path);
+                if self.unpublished.contains(&file_path) {
+                    self.open_files.delete_unpublished(&file_path)
+                } else {
+                    self.open_files.delete(&file_path, || {
+                        remove_recursively(&self.storage, &entry.ciphertext_path)
+                    })
+                }
+            }
+            CiphertextFileType::Symlink => {
+                let open_path = entry.ciphertext_path.join(SYMLINK_FILE_NAME);
+                self.open_files.delete(&open_path, || {
+                    remove_recursively(&self.storage, &entry.ciphertext_path)
                 })
             }
         }
@@ -57,18 +93,27 @@ impl CryptoFs {
         ciphertext: &CiphertextFilePath,
     ) -> io::Result<()> {
         let ciphertext_dir = self.mapper.ciphertext_dir(path)?;
-        let dir_file = ciphertext.dir_file_path();
+        self.delete_directory_node(ciphertext.raw_path(), &ciphertext_dir, path)
+    }
+
+    fn delete_directory_node(
+        &self,
+        raw_node: &Path,
+        ciphertext_dir: &CiphertextDirectory,
+        shown_as: &CleartextPath,
+    ) -> io::Result<()> {
+        let dir_file = raw_node.join(DIR_FILE_NAME);
         let result = self
-            .delete_ciphertext_dir_including_non_ciphertext_files(&ciphertext_dir, path)
-            .and_then(|_| remove_recursively(&self.storage, ciphertext.raw_path()));
+            .delete_ciphertext_dir_including_non_ciphertext_files(ciphertext_dir, shown_as)
+            .and_then(|_| remove_recursively(&self.storage, raw_node));
         match result {
             Ok(()) => {
-                self.mapper.invalidate_path_mapping(path);
+                self.mapper.invalidate_path_mapping(shown_as);
                 self.dir_ids.delete(&dir_file);
                 Ok(())
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(fs::not_found(path)),
-            Err(e) if is_not_empty_error(&e) => Err(fs::directory_not_empty(path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(fs::not_found(shown_as)),
+            Err(e) if is_not_empty_error(&e) => Err(fs::directory_not_empty(shown_as)),
             Err(e) => Err(e),
         }
     }
@@ -85,6 +130,9 @@ impl CryptoFs {
         dir: &CiphertextDirectory,
         cleartext_dir: &CleartextPath,
     ) -> io::Result<()> {
+        if self.unpublished.has_entries_in(&dir.path) {
+            return Err(fs::directory_not_empty(cleartext_dir));
+        }
         match self.storage.remove_dir(&dir.path) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),

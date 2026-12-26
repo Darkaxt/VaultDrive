@@ -7,7 +7,7 @@ use std::io;
 use std::sync::Arc;
 
 /// Stands where the ciphertext file was, so that it is closed now and not with the last handle.
-struct Revoked;
+pub(super) struct Revoked;
 
 impl StorageFile for Revoked {
     fn read_at(&self, _: &mut [u8], _: u64) -> io::Result<usize> {
@@ -40,12 +40,14 @@ impl OpenCryptoFile {
     /// Saves what is unsaved, then closes the file and forgets its contents and its key, also if
     /// saving failed.
     pub fn revoke(&mut self) -> io::Result<()> {
-        let saved = self.flush().and_then(|()| self.persist_own_times());
+        let saved = self.flush_and_sync(!self.is_unpublished());
         self.chunks.clear();
         self.header = FileHeader::new(Vec::new(), 0, Default::default());
         self.ahead = Default::default();
         self.file = Arc::new(Revoked);
         self.path = None;
+        self.staged_path = None;
+        self.handle_closed = false;
         self.writable = false;
         saved
     }

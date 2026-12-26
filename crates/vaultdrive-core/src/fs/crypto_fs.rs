@@ -6,12 +6,14 @@ use super::dir_id::{encrypt_dir_id, DirIdLoader};
 use super::dir_stream::{DirEntry, DirectoryLister};
 use super::events::{discard_events, EventSink};
 use super::open_file::OpenOptions;
-use super::open_files::{FileHandle, OpenCryptoFiles, RngFactory};
+use super::open_files::{FileHandle, OpenCryptoFiles, PublishContext, RngFactory};
 use super::path::CleartextPath;
 use super::path_mapper::CryptoPathMapper;
 use super::stats::CryptoFsStats;
 use super::symlinks::Symlinks;
-use crate::constants::DIR_ID_BACKUP_FILE_NAME;
+use super::unpublished::Unpublished;
+use super::write_list::{noop_write_list, WriteList};
+use crate::constants::{DATA_DIR_NAME, DIR_ID_BACKUP_FILE_NAME};
 use crate::crypto::rng::{OsRng, Rng};
 use crate::storage::{staged_path, FileTimes, OpenFlags, Storage};
 use crate::vault::open::OpenedVault;
@@ -35,6 +37,7 @@ pub struct CryptoFsOptions {
     pub read_only: bool,
     pub max_cleartext_name_length: usize,
     pub events: EventSink,
+    pub write_list: Arc<dyn WriteList>,
 }
 
 impl Default for CryptoFsOptions {
@@ -43,6 +46,7 @@ impl Default for CryptoFsOptions {
             read_only: false,
             max_cleartext_name_length: DEFAULT_MAX_CLEARTEXT_NAME_LENGTH,
             events: discard_events(),
+            write_list: noop_write_list(),
         }
     }
 }
@@ -64,6 +68,7 @@ pub struct CryptoFs {
     dir_ids: Arc<DirIdLoader>,
     mapper: Arc<CryptoPathMapper>,
     open_files: Arc<OpenCryptoFiles>,
+    unpublished: Arc<Unpublished>,
     symlinks: Symlinks,
     stats: Arc<CryptoFsStats>,
     options: CryptoFsOptions,
@@ -123,12 +128,21 @@ impl CryptoFs {
             config.shortening_threshold,
             options.events.clone(),
         ));
-        let open_files = Arc::new(OpenCryptoFiles::new(
+        let unpublished = Arc::new(Unpublished::default());
+        let publisher = Arc::new(PublishContext {
+            storage: storage.clone(),
+            mapper: mapper.clone(),
+            events: options.events.clone(),
+            unpublished: unpublished.clone(),
+        });
+        let open_files = Arc::new(OpenCryptoFiles::with_write_safety(
             storage.clone(),
             cryptor.clone(),
             stats.clone(),
             options.events.clone(),
+            options.write_list.clone(),
             rng_factory,
+            Some(publisher),
         ));
         let symlinks = Symlinks::new(mapper.clone(), open_files.clone(), options.read_only);
         Self {
@@ -139,6 +153,7 @@ impl CryptoFs {
             dir_ids,
             mapper,
             open_files,
+            unpublished,
             symlinks,
             stats,
             options,
@@ -204,13 +219,49 @@ impl CryptoFs {
         self.check_cleartext_name(name)
     }
 
+    /// Scans the vault's content directories for `.vdtmp` files not created by this process (D4).
+    pub fn scan_leftovers(&self) -> io::Result<Vec<PathBuf>> {
+        self.unpublished.scan_leftovers(
+            &self.storage,
+            &self.vault_path.join(DATA_DIR_NAME),
+            &self.options.events,
+        )
+    }
+
     fn lister(&self) -> DirectoryLister<'_> {
         DirectoryLister {
             mapper: &self.mapper,
             cryptor: &self.cryptor,
             events: &self.options.events,
             read_only: self.options.read_only,
+            open_files: Some(&self.open_files),
+            unpublished: Some(&self.unpublished),
         }
+    }
+
+    pub(super) fn file_type(&self, path: &CleartextPath) -> io::Result<CiphertextFileType> {
+        match self.mapper.ciphertext_file_type(path) {
+            Ok(t) => Ok(t),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Ok(ct) = self.mapper.ciphertext_file_path(path) {
+                    if self.unpublished.contains(&ct.file_path()) {
+                        return Ok(CiphertextFileType::File);
+                    }
+                }
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn assert_non_existing(&self, path: &CleartextPath) -> io::Result<()> {
+        self.mapper.assert_non_existing(path)?;
+        if let Ok(ct) = self.mapper.ciphertext_file_path(path) {
+            if self.unpublished.contains(&ct.file_path()) {
+                return Err(super::already_exists(path));
+            }
+        }
+        Ok(())
     }
 
     /// Sorted cleartext listing; `NotADirectory` for files and symlinks.
@@ -235,19 +286,26 @@ impl CryptoFs {
     fn attributes(&self, path: &CleartextPath, follow_links: bool) -> io::Result<FileAttributes> {
         self.stats.increment_accesses();
         let mut path = path.clone();
-        let mut file_type = self.mapper.ciphertext_file_type(&path)?;
+        let mut file_type = self.file_type(&path)?;
         if file_type == CiphertextFileType::Symlink && follow_links {
             path = self.symlinks.resolve_recursively(&path)?;
-            file_type = self.mapper.ciphertext_file_type(&path)?;
+            file_type = self.file_type(&path)?;
         }
         let ciphertext_path = self.ciphertext_path_for(&path, file_type)?;
         let open_file = match file_type {
             CiphertextFileType::Directory => None,
             _ => self.open_files.get(&ciphertext_path)?,
         };
+        let disk_path = if file_type == CiphertextFileType::File {
+            self.unpublished
+                .get(&ciphertext_path)
+                .map_or(ciphertext_path, |u| u.staged_path)
+        } else {
+            ciphertext_path
+        };
         attributes_of(
             &self.storage,
-            &ciphertext_path,
+            &disk_path,
             file_type,
             &self.cryptor,
             open_file,
@@ -270,10 +328,16 @@ impl CryptoFs {
     }
 
     /// `CryptoFileSystem.getCiphertextPath`: content dir for directories, `symlink.c9r` for links,
-    /// the ciphertext file (or `contents.c9r`) for files.
+    /// the ciphertext file (or `contents.c9r`, or `.vdtmp` while unpublished) for files.
     pub fn ciphertext_path(&self, path: &CleartextPath) -> io::Result<PathBuf> {
-        let file_type = self.mapper.ciphertext_file_type(path)?;
-        self.ciphertext_path_for(path, file_type)
+        let file_type = self.file_type(path)?;
+        let ct = self.ciphertext_path_for(path, file_type)?;
+        if file_type == CiphertextFileType::File {
+            if let Some(u) = self.unpublished.get(&ct) {
+                return Ok(u.staged_path);
+            }
+        }
+        Ok(ct)
     }
 
     /// `newFileChannel`: symlinks are followed; directories cannot be opened.
@@ -312,7 +376,7 @@ impl CryptoFs {
         path: &CleartextPath,
         options: OpenOptions,
     ) -> io::Result<CiphertextFileType> {
-        match self.mapper.ciphertext_file_type(path) {
+        match self.file_type(path) {
             Ok(t) => Ok(t),
             Err(e)
                 if e.kind() == io::ErrorKind::NotFound
@@ -329,35 +393,11 @@ impl CryptoFs {
         path: &CleartextPath,
         options: OpenOptions,
     ) -> io::Result<FileHandle> {
-        if options.create || options.create_new {
-            self.assert_cleartext_name_length_allowed(path)?;
-        }
-        let ciphertext = self.mapper.ciphertext_file_path(path)?;
-        let file_path = ciphertext.file_path();
-        if options.create_new && self.open_files.get(&file_path)?.is_some() {
-            return Err(super::already_exists(path));
-        }
-        if ciphertext.is_shortened() && options.create_new {
-            self.storage.create_dir(ciphertext.raw_path())?; // AlreadyExists if the node exists
-        } else if ciphertext.is_shortened() && options.write {
-            self.storage.create_dir_all(ciphertext.raw_path())?;
-        }
-        let handle = self.open_files.open(&file_path, options).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                super::not_found(path)
-            } else {
-                e
-            }
-        })?;
-        if options.write {
-            ciphertext.persist_long_file_name(&self.storage)?;
-            self.stats.increment_accesses_written();
-            handle.set_cleartext_path(path.to_string());
-        }
-        if options.read {
-            self.stats.increment_accesses_read();
-        }
-        self.stats.increment_accesses();
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(super::is_a_directory(path));
+        };
+        let parent_dir = self.mapper.ciphertext_dir(&parent)?;
+        let (_, handle) = self.create_file_in(&parent_dir, &parent, name, options)?;
         Ok(handle)
     }
 
@@ -432,42 +472,14 @@ impl CryptoFs {
     /// `createDirectory`: node dir + `dir.c9r`, then the content dir with its `dirid.c9r`.
     pub fn create_dir(&self, dir: &CleartextPath) -> io::Result<()> {
         self.assert_writable()?;
-        self.assert_cleartext_name_length_allowed(dir)?;
         let Some(parent) = dir.parent() else {
             return Err(super::already_exists(dir));
         };
-        let ciphertext_parent_dir = self.mapper.ciphertext_dir(&parent)?.path;
-        if !self.storage.is_dir(&ciphertext_parent_dir) {
-            return Err(super::not_found(&parent));
-        }
-        self.mapper.assert_non_existing(dir)?;
-        let ciphertext_path = self.mapper.ciphertext_file_path(dir)?;
-        let dir_file = ciphertext_path.dir_file_path();
-        // the id for a not-yet-existing dir.c9r is a fresh UUID, cached so we write exactly that one
-        let ciphertext_dir = self.mapper.ciphertext_dir(dir)?;
-        self.storage
-            .create_dir(ciphertext_path.raw_path())
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    super::already_exists(dir)
-                } else {
-                    e
-                }
-            })?;
-        let write_dir_file = self.storage.write_new(&dir_file, &ciphertext_dir.dir_id);
-        let result = write_dir_file.and_then(|()| {
-            self.storage.create_dir_all(&ciphertext_dir.path)?;
-            self.write_dir_id_backup(&ciphertext_dir)?;
-            ciphertext_path.persist_long_file_name(&self.storage)
-        });
-        if let Err(e) = result {
-            // make sure there is no orphan dir file
-            let _ = self.storage.remove_dir_all(ciphertext_path.raw_path());
-            self.mapper.invalidate_path_mapping(dir);
-            self.dir_ids.delete(&dir_file);
-            return Err(e);
-        }
-        Ok(())
+        let Some(name) = dir.file_name() else {
+            return Err(super::already_exists(dir));
+        };
+        let parent_dir = self.mapper.ciphertext_dir(&parent)?;
+        self.create_dir_in(&parent_dir, &parent, name).map(|_| ())
     }
 
     /// The random numbers are drawn first, so a slow storage holds up nobody else who needs some.
@@ -487,7 +499,7 @@ impl CryptoFs {
             current = current
                 .join(element)
                 .map_err(|e| super::invalid_input(e.to_string()))?;
-            match self.mapper.ciphertext_file_type(&current) {
+            match self.file_type(&current) {
                 Ok(CiphertextFileType::Directory) => {}
                 Ok(_) => return Err(super::not_a_directory(&current)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => self.create_dir(&current)?,
@@ -591,13 +603,34 @@ impl CryptoFs {
         if src == dst {
             return Ok(());
         }
-        let file_type = self.mapper.ciphertext_file_type(src)?;
+        let file_type = self.file_type(src)?;
         if !replace_existing {
-            self.mapper.assert_non_existing(dst)?;
+            self.assert_non_existing(dst)?;
+        }
+        if file_type == CiphertextFileType::File {
+            let (Some(sp), Some(dp), Some(dn)) = (src.parent(), dst.parent(), dst.file_name())
+            else {
+                return Err(super::invalid_input("invalid rename path"));
+            };
+            let s = self.mapper.ciphertext_file_path(src)?;
+            let src_parent = self.mapper.ciphertext_dir(&sp)?;
+            let dst_parent = self.mapper.ciphertext_dir(&dp)?;
+            let d = self.mapper.ciphertext_file_path_in(&dst_parent.path, &dst_parent.dir_id, dn);
+            let dst_type = self.node_type_at(&d, &dst.to_string())?;
+            return self.rename_file_node(
+                &src_parent,
+                s.raw_path(),
+                &dst_parent,
+                &dp,
+                dn,
+                &d,
+                dst_type,
+                replace_existing,
+            );
         }
         match file_type {
             CiphertextFileType::Symlink => self.move_symlink(src, dst, replace_existing),
-            CiphertextFileType::File => self.move_file(src, dst, replace_existing),
+            CiphertextFileType::File => unreachable!(),
             CiphertextFileType::Directory => self.move_directory(src, dst, replace_existing),
         }
     }
@@ -641,13 +674,19 @@ impl CryptoFs {
         d: &CiphertextFilePath,
         replace_existing: bool,
     ) -> io::Result<()> {
+        if self.unpublished.contains(&d.file_path()) {
+            if !replace_existing {
+                return Err(super::already_exists(dst));
+            }
+            return self.open_files.delete_unpublished(&d.file_path());
+        }
         if self.storage.symlink_metadata(d.raw_path()).is_err() {
             return Ok(());
         }
         if !replace_existing {
             return Err(super::already_exists(dst));
         }
-        let is_directory = match self.mapper.ciphertext_file_type(dst) {
+        let is_directory = match self.file_type(dst) {
             Ok(t) => t == CiphertextFileType::Directory,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
@@ -686,35 +725,6 @@ impl CryptoFs {
         }
     }
 
-    fn move_file(
-        &self,
-        src: &CleartextPath,
-        dst: &CleartextPath,
-        replace_existing: bool,
-    ) -> io::Result<()> {
-        let s = self.mapper.ciphertext_file_path(src)?;
-        let d = self.mapper.ciphertext_file_path(dst)?;
-        self.open_files.move_file(
-            &s.file_path(),
-            &d.file_path(),
-            &dst.to_string(),
-            replace_existing,
-            || {
-                self.put_file(dst, &d, replace_existing, |target, replace| {
-                    if replace {
-                        self.storage.rename(s.file_path(), target)
-                    } else {
-                        self.storage.rename_noreplace(s.file_path(), target)
-                    }
-                })
-            },
-        )?;
-        if s.is_shortened() {
-            remove_recursively(&self.storage, s.raw_path())?;
-        }
-        Ok(())
-    }
-
     /// Prepares the node of `dst` and puts a ciphertext file there: `put` gets its path and whether
     /// it has to replace a file, which must happen in one step so that there is a complete file at
     /// every moment.
@@ -725,32 +735,19 @@ impl CryptoFs {
         replace_existing: bool,
         put: impl FnOnce(&Path, bool) -> io::Result<()>,
     ) -> io::Result<()> {
-        let existing = match self.mapper.ciphertext_file_type(dst) {
+        let existing = match self.file_type(dst) {
             Ok(file_type) => Some(file_type),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        match existing {
-            Some(_) if !replace_existing => return Err(super::already_exists(dst)),
-            Some(CiphertextFileType::Directory) => return Err(super::is_a_directory(dst)),
-            Some(CiphertextFileType::Symlink) => remove_recursively(&self.storage, d.raw_path())?,
-            Some(CiphertextFileType::File) | None => {}
+        if existing == Some(CiphertextFileType::File) && self.unpublished.contains(&d.file_path()) {
+            if !replace_existing {
+                return Err(super::already_exists(dst));
+            }
+            self.open_files.delete_unpublished(&d.file_path())?;
+            return self.put_file_node(d, None, &dst.to_string(), replace_existing, put);
         }
-        let target = d.file_path();
-        if existing == Some(CiphertextFileType::File) {
-            return put(&target, true);
-        }
-        let new_node = d.is_shortened() && !self.storage.exists(d.raw_path());
-        if d.is_shortened() {
-            self.storage.create_dir_all(d.raw_path())?;
-        }
-        let result = d
-            .persist_long_file_name(&self.storage)
-            .and_then(|()| put(&target, false));
-        if result.is_err() && new_node {
-            let _ = remove_recursively(&self.storage, d.raw_path());
-        }
-        result
+        self.put_file_node(d, existing, &dst.to_string(), replace_existing, put)
     }
 
     fn move_directory(
@@ -761,8 +758,11 @@ impl CryptoFs {
     ) -> io::Result<()> {
         let s = self.mapper.ciphertext_file_path(src)?;
         let d = self.mapper.ciphertext_file_path(dst)?;
-        if replace_existing && self.storage.symlink_metadata(d.raw_path()).is_ok() {
-            let dst_type = self.mapper.ciphertext_file_type(dst)?;
+        if replace_existing
+            && (self.unpublished.contains(&d.file_path())
+                || self.storage.symlink_metadata(d.raw_path()).is_ok())
+        {
+            let dst_type = self.file_type(dst)?;
             if dst_type == CiphertextFileType::Directory {
                 self.replace_directory_node(dst, &d)?;
             } else {
@@ -795,7 +795,9 @@ impl CryptoFs {
     /// nor a full disk leaves half a file at `to`.
     fn copy_ciphertext(&self, from: &Path, to: &Path, replace: bool) -> io::Result<()> {
         let staged = staged_path(to);
-        self.storage
+        self.unpublished.track_staged(&staged);
+        let result = self
+            .storage
             .copy(from, &staged)
             .and_then(|()| match self.storage.open(&staged, OpenFlags::WRITE) {
                 Ok(file) => file.sync_all(),
@@ -812,7 +814,9 @@ impl CryptoFs {
             })
             .inspect_err(|_| {
                 let _ = remove_file_if_exists(&self.storage, &staged);
-            })
+            });
+        self.unpublished.untrack_staged(&staged);
+        result
     }
 
     /// `copy` (non-recursive for directories, like `Files.copy`): ciphertext files are copied as
@@ -833,18 +837,22 @@ impl CryptoFs {
                 "The filesystem root cannot be replaced.",
             ));
         }
-        let file_type = self.mapper.ciphertext_file_type(src)?;
+        let file_type = self.file_type(src)?;
         if !replace_existing {
-            self.mapper.assert_non_existing(dst)?;
+            self.assert_non_existing(dst)?;
         }
         let s = self.mapper.ciphertext_file_path(src)?;
         let d = self.mapper.ciphertext_file_path(dst)?;
         match file_type {
             CiphertextFileType::File => {
+                let src_disk = self
+                    .unpublished
+                    .get(&s.file_path())
+                    .map_or_else(|| s.file_path(), |u| u.staged_path);
                 self.open_files
                     .copy_file(&s.file_path(), &d.file_path(), || {
                         self.put_file(dst, &d, replace_existing, |target, replace| {
-                            self.copy_ciphertext(&s.file_path(), target, replace)
+                            self.copy_ciphertext(&src_disk, target, replace)
                         })
                     })
             }
@@ -879,7 +887,7 @@ impl CryptoFs {
     ) -> io::Result<()> {
         self.assert_writable()?;
         let resolved = self.symlinks.resolve_recursively(path)?;
-        let file_type = self.mapper.ciphertext_file_type(&resolved)?;
+        let file_type = self.file_type(&resolved)?;
         let ciphertext_path = self.ciphertext_path_for(&resolved, file_type)?;
         let times = FileTimes { modified, accessed };
         if file_type == CiphertextFileType::Directory {

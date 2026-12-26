@@ -5,8 +5,10 @@ use super::ciphertext_path::{CiphertextDirectory, CiphertextFileType};
 use super::conflict_resolver::{ConflictResolver, Resolution};
 use super::events::{EventSink, FilesystemEvent};
 use super::long_names::inflate;
+use super::open_files::OpenCryptoFiles;
 use super::path::{child_display, CleartextPath};
 use super::path_mapper::CryptoPathMapper;
+use super::unpublished::Unpublished;
 use crate::constants::{
     CONTENTS_FILE_NAME, CRYPTOMATOR_FILE_SUFFIX, DEFLATED_FILE_SUFFIX, DIR_FILE_NAME,
     INUSE_FILE_SUFFIX, MIN_CIPHER_NAME_LENGTH, SYMLINK_FILE_NAME,
@@ -63,6 +65,8 @@ pub struct DirectoryLister<'a> {
     pub cryptor: &'a Cryptor,
     pub events: &'a EventSink,
     pub read_only: bool,
+    pub open_files: Option<&'a OpenCryptoFiles>,
+    pub unpublished: Option<&'a Unpublished>,
 }
 
 impl std::fmt::Debug for DirectoryLister<'_> {
@@ -101,8 +105,71 @@ impl DirectoryLister<'_> {
             .into_iter()
             .filter_map(|(name, path, meta)| ctx.process(&name, path, &meta))
             .collect();
+        self.overlay_open_files(&mut out);
+        self.append_unpublished(dir, &mut out);
         out.sort_by(|a, b| a.cleartext_name.cmp(&b.cleartext_name));
         Ok(out)
+    }
+
+    /// Updates listed file entries with unsaved size and mtime from open handles (D12).
+    fn overlay_open_files(&self, entries: &mut [DirEntry]) {
+        let Some(open_files) = self.open_files else {
+            return;
+        };
+        for entry in entries {
+            if entry.attributes.file_type != CiphertextFileType::File {
+                continue;
+            }
+            let file_path = ciphertext_file_path_of(&entry.ciphertext_path);
+            if let Some(open) = open_files.get_cached(&file_path) {
+                let open = super::lock(&open);
+                entry.attributes.size = open.size();
+                entry.attributes.modified = open.reported_modified(entry.attributes.modified);
+            }
+        }
+    }
+
+    /// Includes unpublished new files in this directory with their live attributes (D1, D12).
+    fn append_unpublished(&self, dir: &CiphertextDirectory, out: &mut Vec<DirEntry>) {
+        let Some(unpublished) = self.unpublished else {
+            return;
+        };
+        for u in unpublished.in_dir(&dir.path) {
+            if out.iter().any(|e| e.ciphertext_path == u.target.raw_path()) {
+                continue;
+            }
+            out.push(self.unpublished_dir_entry(&u));
+        }
+    }
+
+    fn unpublished_dir_entry(&self, u: &super::unpublished::UnpublishedEntry) -> DirEntry {
+        let meta = self.mapper.storage.metadata(&u.staged_path).ok();
+        let mut attributes = match &meta {
+            Some(m) => attributes_from(m, CiphertextFileType::File, self.cryptor, self.read_only),
+            None => FileAttributes {
+                file_type: CiphertextFileType::File,
+                size: 0,
+                modified: None,
+                accessed: None,
+                created: None,
+                read_only: self.read_only,
+            },
+        };
+        if let Some(open) = self
+            .open_files
+            .and_then(|of| of.get_cached(&u.target.file_path()))
+        {
+            let open = super::lock(&open);
+            attributes.size = open.size();
+            attributes.modified = open.reported_modified(attributes.modified);
+        }
+        DirEntry {
+            cleartext_name: u.cleartext_name.clone(),
+            ciphertext_path: u.target.raw_path().to_path_buf(),
+            extracted_ciphertext: u.extracted_ciphertext.clone(),
+            attributes,
+            directory: None,
+        }
     }
 
     /// The entry stored under exactly this name, without listing the directory. `None` only if there
@@ -113,7 +180,12 @@ impl DirectoryLister<'_> {
             .ciphertext_file_path_in(&dir.path, &dir.dir_id, name);
         let meta = match self.mapper.storage.symlink_metadata(path.raw_path()) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(u) = self.unpublished.and_then(|u| u.get(&path.file_path())) {
+                    return Ok(Some(self.unpublished_dir_entry(&u)));
+                }
+                return Ok(None);
+            }
             Err(e) => return Err(e),
         };
         let encrypted = self.mapper.ciphertext_file_name(&dir.dir_id, name);
@@ -127,7 +199,10 @@ impl DirectoryLister<'_> {
         // only names the parent in events
         let shown_as = CleartextPath::root();
         match self.context(&shown_as, dir).describe(node, &meta) {
-            Some(entry) => Ok(Some(entry)),
+            Some(mut entry) => {
+                self.overlay_open_files(std::slice::from_mut(&mut entry));
+                Ok(Some(entry))
+            }
             None => Err(super::invalid_data("the entry cannot be read")),
         }
     }
@@ -145,6 +220,14 @@ impl DirectoryLister<'_> {
                 self.mapper.shortening_threshold(),
             ),
         }
+    }
+}
+
+fn ciphertext_file_path_of(node: &std::path::Path) -> PathBuf {
+    if node.to_string_lossy().ends_with(DEFLATED_FILE_SUFFIX) {
+        node.join(CONTENTS_FILE_NAME)
+    } else {
+        node.to_path_buf()
     }
 }
 
@@ -410,6 +493,8 @@ mod tests {
                 cryptor: &self.cryptor,
                 events: &self.events.sink(),
                 read_only,
+                open_files: None,
+                unpublished: None,
             };
             lister
                 .list(&CleartextPath::root())
@@ -507,6 +592,8 @@ mod tests {
             cryptor: &fx.cryptor,
             events: &events,
             read_only: false,
+            open_files: None,
+            unpublished: None,
         };
         let entries = lister.list(&CleartextPath::root()).unwrap();
         let [dir, plain, long] = &entries[..] else {
@@ -676,6 +763,8 @@ mod tests {
             cryptor: &cryptor,
             events: &events.sink(),
             read_only: false,
+            open_files: None,
+            unpublished: None,
         };
         assert!(lister.list(&CleartextPath::root()).unwrap().is_empty());
     }
