@@ -20,6 +20,11 @@ impl OpenCryptoFile {
         }
     }
 
+    /// Size and modification time as they are here, without asking the storage.
+    pub fn live_attributes(&self) -> (u64, Option<SystemTime>) {
+        (self.size, self.last_modified.or(self.time_baseline))
+    }
+
     /// Sets times on request of the user; the modification time becomes the file's own.
     pub fn set_times(&mut self, times: FileTimes) -> io::Result<()> {
         match (

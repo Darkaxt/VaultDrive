@@ -169,10 +169,8 @@ impl CryptoFs {
         let file_path = entry_file_path(&entry.ciphertext_path);
         let open = self.open_files.get_cached(&file_path)?;
         let open = fs::lock(&open);
-        Some((
-            open.size(),
-            open.reported_modified(entry.attributes.modified),
-        ))
+        let (size, modified) = open.live_attributes();
+        Some((size, modified.or(entry.attributes.modified)))
     }
 
     /// Returns the raw ciphertext node path if an exact node for `name` (NFC-composed) exists in

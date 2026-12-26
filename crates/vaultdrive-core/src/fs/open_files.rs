@@ -390,6 +390,10 @@ impl FileHandle {
     pub fn is_writable(&self) -> bool {
         self.writable
     }
+    /// Size and modification time as they are here, without asking the storage.
+    pub fn live_attributes(&self) -> (u64, Option<std::time::SystemTime>) {
+        super::lock(&self.file).live_attributes()
+    }
     pub fn size(&self) -> u64 {
         super::lock(&self.file).size()
     }

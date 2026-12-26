@@ -377,3 +377,38 @@ fn reading_on_gives_the_same_as_reading_anywhere() {
     let n = f.read_at(&mut rest, 12 * CHUNK as u64).unwrap();
     assert!(rest[..n] == data[12 * CHUNK..]);
 }
+
+#[test]
+fn long_writes_give_the_same_file_as_short_ones() {
+    const CHUNK: usize = 32 * 1024;
+    let cryptor = cryptor(CipherCombo::SivGcm);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f");
+    let mut f = open(&cryptor, &path, OpenOptions::write_new()).unwrap();
+    let mut expected: Vec<u8> = Vec::new();
+    // (position, length): appended, over unsaved chunks, unaligned, behind a gap, over the end
+    for (round, (at, len)) in [
+        (0, 40 * CHUNK + 5),
+        (40 * CHUNK + 5, 70 * CHUNK),
+        (3 * CHUNK + 1, 10),
+        (2 * CHUNK, 5 * CHUNK),
+        (7 * CHUNK - 9, 34 * CHUNK),
+        (130 * CHUNK + 77, 3 * CHUNK),
+        (132 * CHUNK, 4 * CHUNK),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let data: Vec<u8> = pattern(len).iter().map(|b| b ^ round as u8).collect();
+        assert_eq!(f.write_at(&data, at as u64).unwrap(), len);
+        expected.resize(expected.len().max(at + len), 0);
+        expected[at..at + len].copy_from_slice(&data);
+        assert_eq!(f.size(), expected.len() as u64);
+        let mut seen = vec![0u8; expected.len()];
+        assert_eq!(f.read_at(&mut seen, 0).unwrap(), seen.len());
+        assert!(seen == expected, "{len} bytes at {at}");
+    }
+    f.flush().unwrap();
+    let stored = std::fs::read(&path).unwrap();
+    assert!(decrypt_all(&cryptor, &stored).unwrap() == expected);
+}

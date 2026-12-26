@@ -301,13 +301,13 @@ fn a_link_to_a_damaged_file_leads_nowhere_else() {
 fn looking_at_a_file_does_not_open_it() {
     let (_dir, view) = view("symlinks");
     let open = OpenNode::from(node(&view, "\\target.txt"));
-    assert_eq!(view.size(&open), 12);
+    assert_eq!(view.file_info(&open).unwrap().size, 12);
     assert_eq!(view.open_files(), 0);
     let again = OpenNode::from(node(&view, "\\target.txt"));
     assert_eq!(read_all(&view, &open).unwrap().len(), 12);
     assert_eq!(read_all(&view, &again).unwrap().len(), 12);
     assert_eq!(view.open_files(), 2);
-    assert_eq!(view.size(&open), 12);
+    assert_eq!(view.file_info(&open).unwrap().size, 12);
     view.close(&open);
     view.close(&open);
     assert_eq!(view.open_files(), 1);

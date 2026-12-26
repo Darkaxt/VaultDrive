@@ -383,15 +383,6 @@ impl VaultView {
         self.file(open)?.read_at(buf, position)
     }
 
-    /// The size of a file, up to date if it has been read or written.
-    pub fn size(&self, open: &OpenNode) -> u64 {
-        let node = open.node();
-        let listed = node.item.as_ref().map_or(0, |i| i.attributes.size);
-        let id = *lock(&open.file);
-        id.and_then(|id| lock(&self.open).files.get(&id).cloned())
-            .map_or(listed, |file| file.size())
-    }
-
     /// The file behind a node, which is opened now if it is not yet.
     fn file(&self, open: &OpenNode) -> io::Result<Arc<FileHandle>> {
         let mut id = lock(&open.file);

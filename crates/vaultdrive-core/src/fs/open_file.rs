@@ -565,6 +565,14 @@ impl OpenCryptoFile {
                 .ok_or_else(|| super::invalid_input("file offset out of range"))?;
             let index = current / chunk_size as u64;
             let offset = (current % chunk_size as u64) as usize;
+            if offset == 0 {
+                let run = self.write_run(&mut src, index)?;
+                if run > 0 {
+                    written += run;
+                    self.last_modified = Some(SystemTime::now());
+                    continue;
+                }
+            }
             let len = src.remaining().min((chunk_size - offset) as u64) as usize;
             if offset == 0 && len == chunk_size {
                 // complete chunk: no need to load and decrypt it first
@@ -884,37 +892,6 @@ impl OpenCryptoFile {
         Ok(())
     }
 
-    /// `ChunkSaver.save` inside `guardedSave`
-    fn save_chunk(&mut self, index: u64) -> io::Result<()> {
-        self.before_guarded_write()?;
-        let position = ciphertext_position(&self.cryptor, index)?;
-        let Some(chunk) = self.chunks.get(index) else {
-            return Ok(());
-        };
-        if !self.is_unchanged_on_disk(position, &chunk.seen)? {
-            return Err(self.conflict());
-        }
-        self.stats.add_bytes_encrypted(chunk.data.len() as u64);
-        let ciphertext = self.cryptor.file_content_cryptor().encrypt_chunk(
-            &chunk.data,
-            index,
-            &self.header,
-            &mut *self.rng,
-        );
-        let (done, result) = write_counting_at(&*self.file, &ciphertext, position);
-        self.expected_size = self.expected_size.max(position + done as u64);
-        self.after_own_write();
-        if let Some(chunk) = self.chunks.get_mut(index) {
-            if result.is_ok() {
-                chunk.seen = Fingerprint::of(&ciphertext);
-                chunk.dirty = false;
-            } else {
-                chunk.seen = chunk.seen.after_partial_write(&ciphertext, done);
-            }
-        }
-        result
-    }
-
     /// `guardedTruncate`
     fn set_ciphertext_len(&mut self, len: u64) -> io::Result<()> {
         self.before_guarded_write()?;
@@ -984,6 +961,7 @@ fn ciphertext_position(cryptor: &Cryptor, index: u64) -> io::Result<u64> {
 mod reads_ahead;
 mod revoked;
 mod runs;
+mod saving;
 #[cfg(test)]
 mod tests;
 mod times;

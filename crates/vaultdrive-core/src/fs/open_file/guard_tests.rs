@@ -200,6 +200,22 @@ fn a_failed_eviction_keeps_the_unsaved_chunk() {
 }
 
 #[test]
+fn a_long_write_that_stops_halfway_leaves_a_readable_file() {
+    let x = Fixture::new();
+    let old = data(10 * CLEAR, 1);
+    let new = data(8 * CLEAR, 2);
+    let mut f = x.existing(&old);
+    x.accept_bytes(3 * (CLEAR + 28) + 1000);
+    assert!(!is_conflict(f.write_at(&new, 0)));
+    x.accept_bytes(NO_LIMIT);
+    f.flush().unwrap();
+    // the chunk that was cut off is complete again, what comes after it was never touched
+    let expected = [&new[..4 * CLEAR], &old[4 * CLEAR..]].concat();
+    assert!(x.cleartext() == expected);
+    assert_eq!(x.conflicts(), 0);
+}
+
+#[test]
 fn a_torn_header_write_is_retried() {
     for completed in [0, 10, HEADER - 1] {
         let x = Fixture::new();
@@ -257,7 +273,9 @@ fn a_chunk_that_was_absent_is_refused_once_another_writer_filled_it() {
         let x = Fixture::new();
         let mut f = x.open(OpenOptions::write_new());
         // chunk 0 stays unsaved while chunk 1 is saved behind it, which leaves a hole of zeros
-        f.write_at(&data(2 * CLEAR, 4), 0).unwrap();
+        for (i, chunk) in data(2 * CLEAR, 4).chunks(CLEAR).enumerate() {
+            f.write_at(chunk, (i * CLEAR) as u64).unwrap();
+        }
         f.save_chunk(1).unwrap();
         assert_eq!(x.raw().len(), HEADER + 2 * CIPHER);
         if filled {

@@ -122,7 +122,9 @@ impl VaultView {
         *slot = Some((*made, Arc::new(updated)));
     }
 
-    /// Live attributes of an open node, reflecting unsaved sizes and times across all handles (D12).
+    /// The attributes of an open node: size and time of the open file, whoever changes it, and else
+    /// what the listing said (D12). Never asks the storage: the system wants them several times per
+    /// open and after every write, and each question costs a streaming drive milliseconds.
     pub fn file_info(&self, open: &OpenNode) -> io::Result<FileAttributes> {
         let node = open.node();
         let Some(item) = &node.item else {
@@ -135,12 +137,15 @@ impl VaultView {
                 read_only: self.fs.is_read_only(),
             });
         };
-        let target = if item.link == Some(LinkTarget::File) {
-            item.file()?
-        } else {
-            &item.entry
+        let handle = (*lock(&open.file)).and_then(|id| lock(&self.open).files.get(&id).cloned());
+        let Some(handle) = handle else {
+            return Ok(self.with_live_attrs(item).attributes.clone());
         };
-        self.fs.entry_metadata(target)
+        let (size, modified) = handle.live_attributes();
+        let mut attributes = item.attributes.clone();
+        attributes.size = size;
+        attributes.modified = modified.or(attributes.modified);
+        Ok(attributes)
     }
 
     /// Creates a new file (staged as `.vdtmp`) or opens an existing one (D1, D7, D9, D12, Point 8).
@@ -326,9 +331,22 @@ impl VaultView {
             &item.entry
         };
         self.fs.set_entry_times(target, modified, accessed)?;
-        if let Ok(attrs) = self.file_info(open) {
-            self.listing_replace_attrs(&node.parent.content().path, &item.name, attrs);
-        }
+        let mut attributes = self.file_info(open)?;
+        attributes.modified = modified.or(attributes.modified);
+        attributes.accessed = accessed.or(attributes.accessed);
+        let changed = Item {
+            name: item.name.clone(),
+            aliased: item.aliased,
+            attributes: attributes.clone(),
+            link: item.link,
+            entry: item.entry.clone(),
+            target: item.target.clone(),
+        };
+        self.listing_replace_attrs(&node.parent.content().path, &item.name, attributes);
+        open.set_node(Node {
+            item: Some(Arc::new(changed)),
+            ..node
+        });
         Ok(())
     }
 
