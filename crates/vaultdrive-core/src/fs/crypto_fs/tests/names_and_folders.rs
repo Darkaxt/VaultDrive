@@ -256,11 +256,11 @@ fn a_symlink_does_not_replace_a_node_of_unknown_type() {
     fs.create_symlink(&link, "target").unwrap();
     let d = fs.mapper().ciphertext_file_path(&dst).unwrap();
     std::fs::create_dir(d.raw_path()).unwrap();
-    assert_eq!(
-        fs.clear_existing_node(&dst, &d, false).unwrap_err().kind(),
-        io::ErrorKind::AlreadyExists
-    );
-    assert!(d.raw_path().exists());
+    for replace in [false, true] {
+        fs.rename(&link, &dst, replace).unwrap_err();
+        assert!(d.raw_path().exists());
+        assert_eq!(fs.read_link(&link).unwrap(), "target");
+    }
 }
 
 /// The limit is in bytes, as it is when the link is read again.

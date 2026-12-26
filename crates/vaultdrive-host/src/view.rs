@@ -8,11 +8,13 @@ use crate::names::{fold_wide, NameIndex};
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use vaultdrive_core::fs::{CryptoFs, DirEntry, FileHandle, LinkEnd};
 use vaultdrive_core::{CiphertextDirectory, CiphertextFileType, CleartextPath, FileAttributes};
 
+mod bound;
 mod write;
 
 /// How long a listing is good for. What another device changed shows up after this at the latest.
@@ -47,7 +49,7 @@ pub enum LinkTarget {
 }
 
 /// One entry of a listing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Item {
     /// The name on the drive.
     pub name: Vec<u16>,
@@ -57,8 +59,8 @@ pub struct Item {
     pub attributes: FileAttributes,
     pub link: Option<LinkTarget>,
     entry: DirEntry,
-    /// What a link to a file leads to.
-    target: Option<DirEntry>,
+    /// What a link to a file leads to, and the content directory that is in.
+    target: Option<(DirEntry, CiphertextDirectory)>,
 }
 
 impl Item {
@@ -83,6 +85,7 @@ impl Item {
         };
         self.target
             .as_ref()
+            .map(|(entry, _)| entry)
             .ok_or_else(|| io::Error::new(kind, why))
     }
 }
@@ -129,8 +132,11 @@ pub enum Found {
 /// a file never downloads it.
 #[derive(Debug)]
 pub struct OpenNode {
-    node: Mutex<Node>,
+    /// Shared with the view, which follows renames through other handles.
+    node: Arc<Mutex<Node>>,
     file: Mutex<Option<u64>>,
+    /// The file a link leads to was found to be one that may be changed.
+    target_checked: AtomicBool,
 }
 
 impl OpenNode {
@@ -146,8 +152,9 @@ impl OpenNode {
 impl From<Node> for OpenNode {
     fn from(node: Node) -> Self {
         Self {
-            node: Mutex::new(node),
+            node: Arc::new(Mutex::new(node)),
             file: Mutex::new(None),
+            target_checked: AtomicBool::new(false),
         }
     }
 }
@@ -171,6 +178,8 @@ pub struct VaultView {
     /// By content directory. Whoever needs a listing first makes it while the others wait for it.
     listings: Mutex<HashMap<PathBuf, Slot>>,
     open: Mutex<OpenFiles>,
+    /// Everything that is open on the drive, whether or not its file is.
+    nodes: Mutex<Vec<Weak<Mutex<Node>>>>,
 }
 
 impl VaultView {
@@ -185,6 +194,7 @@ impl VaultView {
             listing_ttl,
             listings: Mutex::default(),
             open: Mutex::default(),
+            nodes: Mutex::default(),
         }
     }
 
@@ -284,7 +294,7 @@ impl VaultView {
         let target = match item.link {
             None => &item.entry,
             Some(LinkTarget::File) => match &item.target {
-                Some(t) => t,
+                Some((entry, _)) => entry,
                 None => return item.clone(),
             },
             Some(_) => return item.clone(),
@@ -299,12 +309,8 @@ impl VaultView {
         attrs.size = size;
         attrs.modified = modified;
         Arc::new(Item {
-            name: item.name.clone(),
-            aliased: item.aliased,
             attributes: attrs,
-            link: item.link,
-            entry: item.entry.clone(),
-            target: item.target.clone(),
+            ..(**item).clone()
         })
     }
 
@@ -359,7 +365,11 @@ impl VaultView {
         &self,
         dir: &Directory,
         entry: &DirEntry,
-    ) -> (FileAttributes, Option<LinkTarget>, Option<DirEntry>) {
+    ) -> (
+        FileAttributes,
+        Option<LinkTarget>,
+        Option<(DirEntry, CiphertextDirectory)>,
+    ) {
         if entry.attributes.file_type != CiphertextFileType::Symlink {
             return (entry.attributes.clone(), None, None);
         }
@@ -368,10 +378,10 @@ impl VaultView {
             ..entry.attributes.clone()
         };
         match self.fs.follow_link(&dir.trail, entry) {
-            Ok(LinkEnd::File(target)) => (
+            Ok(LinkEnd::File(target, dir)) => (
                 target.attributes.clone(),
                 Some(LinkTarget::File),
-                Some(target),
+                Some((*target, dir)),
             ),
             Ok(LinkEnd::Directory) => (empty, Some(LinkTarget::Directory), None),
             Err(_) => (empty, Some(LinkTarget::Broken), None),

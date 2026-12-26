@@ -38,7 +38,7 @@ pub fn noop_write_list() -> Arc<dyn WriteList> {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::WriteList;
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,8 +47,10 @@ pub(crate) mod testing {
     /// In-memory write list for tests, with injectable write failure.
     #[derive(Debug, Default)]
     pub struct MemoryWriteList {
-        entries: Mutex<BTreeSet<PathBuf>>,
+        entries: Mutex<BTreeMap<PathBuf, usize>>,
         pub fail_adds: AtomicBool,
+        /// Every `+path` and `-path` in order, as a crash would find them.
+        pub log: Mutex<Vec<(bool, PathBuf)>>,
     }
 
     impl MemoryWriteList {
@@ -57,7 +59,7 @@ pub(crate) mod testing {
         }
 
         pub fn snapshot(&self) -> Vec<PathBuf> {
-            self.entries.lock().unwrap().iter().cloned().collect()
+            self.entries.lock().unwrap().keys().cloned().collect()
         }
 
         pub fn is_empty(&self) -> bool {
@@ -70,15 +72,22 @@ pub(crate) mod testing {
             if self.fail_adds.load(Ordering::SeqCst) {
                 return Err(io::Error::other("injected write-list failure"));
             }
-            self.entries
-                .lock()
-                .unwrap()
-                .insert(ciphertext_path.to_path_buf());
+            let path = ciphertext_path.to_path_buf();
+            self.log.lock().unwrap().push((true, path.clone()));
+            *self.entries.lock().unwrap().entry(path).or_insert(0) += 1;
             Ok(())
         }
 
         fn remove(&self, ciphertext_path: &Path) -> io::Result<()> {
-            self.entries.lock().unwrap().remove(ciphertext_path);
+            let path = ciphertext_path.to_path_buf();
+            self.log.lock().unwrap().push((false, path.clone()));
+            let mut entries = self.entries.lock().unwrap();
+            if let Some(count) = entries.get_mut(&path) {
+                *count -= 1;
+                if *count == 0 {
+                    entries.remove(&path);
+                }
+            }
             Ok(())
         }
     }

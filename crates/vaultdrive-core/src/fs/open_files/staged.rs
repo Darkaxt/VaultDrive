@@ -5,7 +5,7 @@ use crate::fs::events::{EventSink, FilesystemEvent};
 use crate::fs::open_file::{OpenCryptoFile, OpenOptions};
 use crate::fs::path_mapper::CryptoPathMapper;
 use crate::fs::unpublished::{publish_staged, Unpublished, UnpublishedEntry};
-use crate::storage::Storage;
+use crate::storage::{FileId, Storage};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -77,11 +77,42 @@ impl OpenCryptoFiles {
         Ok(self.handle(file, options))
     }
 
+    /// What becomes of the open file at `dst` once another file took its place: it is a file without
+    /// a name, and if it never had its real name, its temporary one goes as well.
+    pub(super) fn drop_overwritten(&self, dst: &Path, open: Option<&mut OpenCryptoFile>) {
+        let entry = self
+            .registry
+            .publisher
+            .as_ref()
+            .and_then(|ctx| ctx.unpublished.remove(dst));
+        let Some(open) = open else { return };
+        if let Some(entry) = entry {
+            open.close_handle();
+            // What cannot be removed is found as a leftover the next time.
+            if open.is_at_its_path().unwrap_or(false) {
+                let _ = self.storage.remove_file(&entry.staged_path);
+            }
+        }
+        open.detach_deleted();
+    }
+
+    /// Closes the handle, so that a streaming drive lets go of the name, and makes sure that the name
+    /// still leads to this file. From here to the rename or delete it is one call to the storage.
+    fn release_name(open: &mut OpenCryptoFile) -> io::Result<()> {
+        open.close_handle();
+        if open.is_at_its_path()? {
+            Ok(())
+        } else {
+            Err(open.found_replaced())
+        }
+    }
+
     /// Renames an unpublished file without publishing it, moving its `.vdtmp` file if the parent
-    /// content directory changed (D3).
+    /// content directory changed (D3). An unpublished file at `dst_real` is dropped once that is done.
     pub(crate) fn move_unpublished(
         &self,
         src_real: &Path,
+        meant: Option<FileId>,
         dst_real: &Path,
         cleartext_dst: &str,
         mut new_entry: UnpublishedEntry,
@@ -89,52 +120,41 @@ impl OpenCryptoFiles {
     ) -> io::Result<()> {
         let (src, dst) = (normalize(src_real), normalize(dst_real));
         let _claim = self.registry.claims.claim(&[&src, &dst]);
-        let moved = self.registry.current(&src)?;
-        let mut moved_open = moved.as_ref().map(|f| crate::fs::lock(f));
+        let overwritten = self.registry.current(&dst)?;
+        let Some(moved) = self.registry.current(&src)? else {
+            return Err(crate::fs::write_conflict(cleartext_dst));
+        };
+        let mut open = crate::fs::lock(&moved);
+        let mut overwritten_open = overwritten.as_ref().map(|f| crate::fs::lock(f));
+        self.registry
+            .assert_same(&self.storage, &src, Some(&*open), meant)?;
+        let staged = open
+            .disk_path()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| crate::fs::not_found(cleartext_dst))?;
         if move_staged {
-            let old_staged = moved_open
-                .as_ref()
-                .and_then(|o| o.disk_path().map(Path::to_path_buf))
-                .or_else(|| {
-                    self.registry
-                        .publisher
-                        .as_ref()
-                        .and_then(|c| c.unpublished.get(&src))
-                        .map(|e| e.staged_path)
-                })
-                .ok_or_else(|| crate::fs::not_found(cleartext_dst))?;
-            if let Some(open) = &mut moved_open {
-                open.close_handle();
-                open.move_in_write_list(&new_entry.staged_path)?;
-            }
-            if let Err(e) = self.storage.rename(&old_staged, &new_entry.staged_path) {
-                if let Some(open) = &mut moved_open {
-                    let _ = open.move_in_write_list(&old_staged);
-                }
-                return Err(e);
-            }
-            if let Some(open) = &mut moved_open {
-                open.set_staged_path(new_entry.staged_path.clone());
-            }
-        } else if let Some(ctx) = &self.registry.publisher {
-            if let Some(prev) = ctx.unpublished.get(&src) {
-                new_entry.staged_path = prev.staged_path;
-            }
+            Self::release_name(&mut open)?;
+            open.begin_list_move(&new_entry.staged_path)?;
+            let result = self
+                .storage
+                .rename_noreplace(&staged, &new_entry.staged_path);
+            open.end_list_move(result.is_ok());
+            result?;
+            open.set_staged_path(new_entry.staged_path.clone());
+        } else {
+            new_entry.staged_path = staged;
         }
+        self.drop_overwritten(&dst, overwritten_open.as_deref_mut());
         if let Some(ctx) = &self.registry.publisher {
             ctx.unpublished.rename(&src, dst.clone(), new_entry);
         }
         {
             let mut files = crate::fs::lock(&self.registry.files);
             files.remove(&src);
-            if let Some(moved) = &moved {
-                files.insert(dst.clone(), moved.clone());
-            }
+            files.insert(dst.clone(), moved.clone());
         }
-        if let Some(mut open) = moved_open {
-            open.set_path(dst);
-            open.set_cleartext_path(cleartext_dst.to_string());
-        }
+        open.set_path(dst);
+        open.set_cleartext_path(cleartext_dst.to_string());
         Ok(())
     }
 
@@ -142,85 +162,67 @@ impl OpenCryptoFiles {
     pub(crate) fn publish_and_replace(
         &self,
         src_real: &Path,
+        meant: Option<FileId>,
         dst_real: &Path,
         cleartext_dst: &str,
         replace: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
         let (src, dst) = (normalize(src_real), normalize(dst_real));
         let _claim = self.registry.claims.claim(&[&src, &dst]);
-        let moved = self.registry.current(&src)?;
-        let overwritten = self.registry.current(&dst)?;
-        let mut moved_open = moved.as_ref().map(|f| crate::fs::lock(f));
-        let overwritten_open = overwritten.as_ref().map(|f| crate::fs::lock(f));
-        let staged_path = if let Some(open) = &mut moved_open {
-            open.flush_and_sync(false)?;
-            let staged = open
-                .disk_path()
-                .map(Path::to_path_buf)
-                .ok_or_else(|| crate::fs::not_found(cleartext_dst))?;
-            open.close_handle();
-            staged
-        } else {
-            self.registry
-                .publisher
-                .as_ref()
-                .and_then(|c| c.unpublished.get(&src))
-                .map(|e| e.staged_path)
-                .ok_or_else(|| crate::fs::not_found(cleartext_dst))?
+        let Some(moved) = self.registry.current(&src)? else {
+            return Err(crate::fs::write_conflict(cleartext_dst));
         };
-        replace(&staged_path)?;
-        if let Some(mut open) = overwritten_open {
-            open.detach_deleted();
-        }
+        let overwritten = self.registry.current(&dst)?;
+        let mut open = crate::fs::lock(&moved);
+        let mut overwritten_open = overwritten.as_ref().map(|f| crate::fs::lock(f));
+        self.registry
+            .assert_same(&self.storage, &src, Some(&*open), meant)?;
+        open.flush_and_sync(false)?;
+        let staged = open
+            .disk_path()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| crate::fs::not_found(cleartext_dst))?;
+        Self::release_name(&mut open)?;
+        replace(&staged)?;
+        self.drop_overwritten(&dst, overwritten_open.as_deref_mut());
         if let Some(ctx) = &self.registry.publisher {
             ctx.unpublished.remove(&src);
-            ctx.unpublished.remove(&dst);
         }
         {
             let mut files = crate::fs::lock(&self.registry.files);
             files.remove(&src);
-            files.remove(&dst);
-            if let Some(moved) = &moved {
-                files.insert(dst.clone(), moved.clone());
-            }
+            files.insert(dst.clone(), moved.clone());
         }
-        if let Some(mut open) = moved_open {
-            open.clear_write_list();
-            open.mark_published(dst);
-            open.set_cleartext_path(cleartext_dst.to_string());
-        }
+        open.clear_write_list();
+        open.mark_published(dst);
+        open.set_cleartext_path(cleartext_dst.to_string());
         Ok(())
     }
 
     /// Deletes an unpublished file: closes its handle, removes the `.vdtmp` file, and clears both
-    /// tables (D3).
-    pub(crate) fn delete_unpublished(&self, real_file_path: &Path) -> io::Result<()> {
+    /// tables (D3). Somebody else's file under the temporary name stays.
+    pub(crate) fn delete_unpublished(
+        &self,
+        real_file_path: &Path,
+        meant: Option<FileId>,
+    ) -> io::Result<()> {
         let key = normalize(real_file_path);
         let _claim = self.registry.claims.claim(&[&key]);
-        let file = crate::fs::lock(&self.registry.files).get(&key).cloned();
-        let mut open = file.as_ref().map(|f| crate::fs::lock(f));
-        let staged = open
-            .as_ref()
-            .and_then(|o| o.disk_path().map(Path::to_path_buf))
-            .or_else(|| {
-                self.registry
-                    .publisher
-                    .as_ref()
-                    .and_then(|c| c.unpublished.get(&key))
-                    .map(|e| e.staged_path)
-            });
-        if let Some(open) = &mut open {
-            open.close_handle();
-        }
-        if let Some(staged) = staged {
+        let Some(file) = self.registry.current(&key)? else {
+            return Ok(()); // it is gone already, and `current` dropped what was known of it
+        };
+        let mut open = crate::fs::lock(&file);
+        self.registry
+            .assert_same(&self.storage, &key, Some(&*open), meant)?;
+        let staged = open.disk_path().map(Path::to_path_buf);
+        open.close_handle();
+        if let (Some(staged), true) = (staged, open.is_at_its_path()?) {
             match self.storage.remove_file(&staged) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 other => other?,
             }
         }
-        if let Some(mut open) = open {
-            open.detach_deleted();
-        }
+        open.detach_deleted();
         if let Some(ctx) = &self.registry.publisher {
             ctx.unpublished.remove(&key);
         }
@@ -228,19 +230,27 @@ impl OpenCryptoFiles {
         Ok(())
     }
 
-    /// Deletes a published file, closing our own OS ciphertext handle first so streaming drives
-    /// do not deny the delete, then detaches and removes it from the registry (Point 1).
-    pub(crate) fn delete_closing(
+    /// Deletes exactly the published file `meant`, closing our own OS ciphertext handle first so
+    /// streaming drives do not deny the delete, then detaches and removes it from the registry
+    /// (Point 1).
+    pub(crate) fn delete_known(
         &self,
         ciphertext_path: &Path,
+        meant: Option<FileId>,
         delete: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let key = normalize(ciphertext_path);
         let _claim = self.registry.claims.claim(&[&key]);
-        let file = crate::fs::lock(&self.registry.files).get(&key).cloned();
+        let was_open = self.get_cached(&key).is_some();
+        let file = self.registry.current(&key)?;
+        if was_open && file.is_none() && meant.is_some() {
+            return Err(crate::fs::write_conflict(key.display())); // perhaps rewritten in place
+        }
         let mut open = file.as_ref().map(|f| crate::fs::lock(f));
+        self.registry
+            .assert_same(&self.storage, &key, open.as_deref(), meant)?;
         if let Some(open) = &mut open {
-            open.close_handle();
+            Self::release_name(open)?;
         }
         delete()?;
         if let Some(mut open) = open {
@@ -317,11 +327,20 @@ impl FileHandle {
             self.emit_save_failed(Some(&entry.staged_path), &e);
             return Err(e);
         }
-        file.close_handle();
         let Some(ctx) = &self.registry.publisher else {
             return Ok(());
         };
-        let published_path = match publish_staged(&ctx.storage, &ctx.mapper, &ctx.events, &entry) {
+        // Another draft may be about to get the conflict name, and has it on the drive already.
+        let reserve = |path: &Path| {
+            let key = normalize(path);
+            let claim = self.registry.claims.try_claim(&key)?;
+            let free = !ctx.unpublished.contains(&key)
+                && !crate::fs::lock(&self.registry.files).contains_key(&key);
+            free.then_some(claim)
+        };
+        let published = OpenCryptoFiles::release_name(file)
+            .and_then(|()| publish_staged(&ctx.storage, &ctx.mapper, &ctx.events, &entry, reserve));
+        let (published_path, _conflict_claim) = match published {
             Ok(p) => p,
             Err(e) => {
                 // Keep in `unpublished` while handles are open (Point 9); keep on write_list always.

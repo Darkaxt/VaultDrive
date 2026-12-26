@@ -243,6 +243,11 @@ pub struct OpenCryptoFile {
     foreign_time: bool,
     /// Whether any write or truncate happened since the last sync.
     changed: bool,
+    /// What somebody was told could not be written and has not written since. Until then the file is
+    /// not what it is meant to be: it does not count as saved, and a new one gets no real name.
+    failed: Vec<std::ops::Range<u64>>,
+    /// Where a rename in progress puts the file; on the write list like `listed_path`.
+    moving_to: Option<PathBuf>,
     handles: usize,
     active_handles: usize,
 }
@@ -347,6 +352,8 @@ impl OpenCryptoFile {
             own_changes: false,
             foreign_time: false,
             changed: false,
+            failed: Vec::new(),
+            moving_to: None,
             handles: 1,
             active_handles: 1,
         };
@@ -370,6 +377,7 @@ impl OpenCryptoFile {
         self.clear_write_list();
         self.path = None;
         self.staged_path = None;
+        self.failed.clear();
         if self.handle_closed {
             // Closed for the delete, so there is nothing left to write to.
             self.chunks.clear();
@@ -533,7 +541,10 @@ impl OpenCryptoFile {
         if position.checked_add(src.len() as u64).is_none() {
             return Err(super::invalid_input("file offset out of range"));
         }
-        self.admit_change()?;
+        if let Err(e) = self.admit_change() {
+            self.note_failed(self.size.min(position)..position + src.len() as u64);
+            return Err(e);
+        }
         let old_size = self.size;
         let written = if position > old_size {
             if self.adopted_shrink {
@@ -550,61 +561,6 @@ impl OpenCryptoFile {
         Ok(written as usize)
     }
 
-    fn write_internal(
-        &mut self,
-        mut src: write_safety::ByteSource<'_>,
-        position: u64,
-    ) -> io::Result<u64> {
-        self.changed = true;
-        self.write_header_if_needed()?;
-        let chunk_size = self.cryptor.file_content_cryptor().cleartext_chunk_size();
-        let mut written: u64 = 0;
-        while src.remaining() > 0 {
-            let current = position
-                .checked_add(written)
-                .ok_or_else(|| super::invalid_input("file offset out of range"))?;
-            let index = current / chunk_size as u64;
-            let offset = (current % chunk_size as u64) as usize;
-            if offset == 0 {
-                let run = self.write_run(&mut src, index)?;
-                if run > 0 {
-                    written += run;
-                    self.last_modified = Some(SystemTime::now());
-                    continue;
-                }
-            }
-            let len = src.remaining().min((chunk_size - offset) as u64) as usize;
-            if offset == 0 && len == chunk_size {
-                // complete chunk: no need to load and decrypt it first
-                let seen = self.observe_for_overwrite(index)?;
-                let mut data = Zeroizing::new(vec![0u8; chunk_size]);
-                src.copy_to(&mut data);
-                self.put_chunk(
-                    index,
-                    Chunk {
-                        data,
-                        dirty: true,
-                        seen,
-                    },
-                )?;
-            } else {
-                self.drop_outdated_chunk(index)?;
-                let chunk = self.chunk(index)?;
-                if chunk.data.len() < offset + len {
-                    chunk.data.resize(offset + len, 0);
-                }
-                src.copy_to(&mut chunk.data[offset..offset + len]);
-                chunk.dirty = true;
-            }
-            // An eviction that made room for this chunk may have found a conflict.
-            self.refuse_if_conflicted()?;
-            written += len as u64;
-            self.size = self.size.max(current + len as u64);
-            self.last_modified = Some(SystemTime::now());
-        }
-        Ok(written)
-    }
-
     /// `CleartextFileChannel.truncateLocked`
     pub fn truncate(&mut self, new_size: u64) -> io::Result<()> {
         self.assert_writable()?;
@@ -612,6 +568,7 @@ impl OpenCryptoFile {
         // A file of an invalid size counts as empty and still has something to cut off.
         let only_garbage = new_size == 0 && self.expected_size > self.header_size();
         if new_size >= self.size && !only_garbage {
+            self.give_up_failed_beyond(new_size);
             return Ok(());
         }
         self.flush()?;
@@ -645,6 +602,7 @@ impl OpenCryptoFile {
         }
         self.chunks.clear();
         self.size = new_size;
+        self.give_up_failed_beyond(new_size);
         self.adopted_shrink = false;
         self.changed = true;
         self.last_modified = Some(SystemTime::now());
@@ -687,10 +645,11 @@ impl OpenCryptoFile {
         self.ensure_open()?;
         if metadata {
             self.persist_own_times()?;
-            self.file.sync_all()
+            self.file.sync_all()?;
         } else {
-            self.file.sync_data()
+            self.file.sync_data()?;
         }
+        self.refuse_if_incomplete()
     }
 
     // ---- write guard -------------------------------------------------------------------------

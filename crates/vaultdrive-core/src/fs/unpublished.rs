@@ -213,22 +213,25 @@ pub fn is_temp_name(name: &str) -> bool {
 /// Publishes `entry.staged_path` to `entry.target` without ever overwriting an existing file (D2).
 ///
 /// If the real name appeared meanwhile, renames to a conflict name following `conflict_resolver`'s
-/// rules and emits `ConflictResolved`. Returns the final ciphertext file path on disk.
-pub(crate) fn publish_staged(
+/// rules and emits `ConflictResolved`. `reserve` says whether a conflict name is free among the open
+/// files as well, and keeps it so. Returns the final ciphertext file path on disk with what `reserve`
+/// gave for it; the caller holds on to that until everybody knows whose name it is.
+pub(crate) fn publish_staged<R>(
     storage: &Storage,
     mapper: &CryptoPathMapper,
     events: &EventSink,
     entry: &UnpublishedEntry,
-) -> io::Result<PathBuf> {
+    reserve: impl Fn(&Path) -> Option<R>,
+) -> io::Result<(PathBuf, Option<R>)> {
     match try_publish_to(storage, &entry.staged_path, &entry.target) {
         Ok(()) => {
             let _ = storage.sync_dir(&entry.parent_dir);
-            return Ok(entry.target.file_path());
+            return Ok((entry.target.file_path(), None));
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
-    publish_with_conflict_name(storage, mapper, events, entry)
+    publish_with_conflict_name(storage, mapper, events, entry, reserve)
 }
 
 fn try_publish_to(storage: &Storage, staged: &Path, target: &CiphertextFilePath) -> io::Result<()> {
@@ -245,12 +248,13 @@ fn try_publish_to(storage: &Storage, staged: &Path, target: &CiphertextFilePath)
     res
 }
 
-fn publish_with_conflict_name(
+fn publish_with_conflict_name<R>(
     storage: &Storage,
     mapper: &CryptoPathMapper,
     events: &EventSink,
     entry: &UnpublishedEntry,
-) -> io::Result<PathBuf> {
+    reserve: impl Fn(&Path) -> Option<R>,
+) -> io::Result<(PathBuf, Option<R>)> {
     let cleartext = entry.cleartext_name.as_str();
     let (basename, ext) = match cleartext.rfind('.') {
         Some(i) if i > 0 => cleartext.split_at(i),
@@ -270,6 +274,9 @@ fn publish_with_conflict_name(
             &entry.parent_dir_id,
             &candidate_name,
         );
+        let Some(reserved) = reserve(&candidate.file_path()) else {
+            continue;
+        };
         match try_publish_to(storage, &entry.staged_path, &candidate) {
             Ok(()) => {
                 let _ = storage.sync_dir(&entry.parent_dir);
@@ -279,7 +286,7 @@ fn publish_with_conflict_name(
                     resolved_cleartext_path: child_display(&entry.cleartext_dir, &candidate_name),
                     resolved_ciphertext_path: candidate.raw_path().to_path_buf(),
                 });
-                return Ok(candidate.file_path());
+                return Ok((candidate.file_path(), Some(reserved)));
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),

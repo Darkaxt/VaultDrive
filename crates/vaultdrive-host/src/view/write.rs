@@ -1,5 +1,6 @@
 //! Write, create, rename, delete, times and cleanup operations on [`VaultView`]
 //! (D7, D9, D10, D12, Points 1, 4, 5, 8, 9, 12).
+use super::bound::renamed;
 use super::{Directory, Found, Item, LinkTarget, Listing, Node, OpenNode, VaultView, SEPARATOR};
 use crate::lock;
 use crate::names::{fold, is_representable, NameIndex};
@@ -9,6 +10,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
 use vaultdrive_core::fs::{DirEntry, FileHandle, FilesystemEvent, OpenOptions};
+use vaultdrive_core::storage::FileTimes;
 use vaultdrive_core::FileAttributes;
 
 impl VaultView {
@@ -112,12 +114,8 @@ impl VaultView {
         let old = &listing.items[pos];
         let mut updated = (**listing).clone();
         updated.items[pos] = Arc::new(Item {
-            name: old.name.clone(),
-            aliased: old.aliased,
             attributes: attrs,
-            link: old.link,
-            entry: old.entry.clone(),
-            target: old.target.clone(),
+            ..(**old).clone()
         });
         *slot = Some((*made, Arc::new(updated)));
     }
@@ -137,8 +135,7 @@ impl VaultView {
                 read_only: self.fs.is_read_only(),
             });
         };
-        let handle = (*lock(&open.file)).and_then(|id| lock(&self.open).files.get(&id).cloned());
-        let Some(handle) = handle else {
+        let Some(handle) = self.open_handle(open) else {
             return Ok(self.with_live_attrs(item).attributes.clone());
         };
         let (size, modified) = handle.live_attributes();
@@ -167,11 +164,12 @@ impl VaultView {
             if existing.is_directory() {
                 return Err(io::Error::from(io::ErrorKind::IsADirectory));
             }
-            return Ok(OpenNode::from(Node {
+            let node = Node {
                 item: Some(existing),
                 path: real_path,
                 parent,
-            }));
+            };
+            return self.open_node(node, true);
         }
         let options = OpenOptions {
             read: true,
@@ -191,8 +189,10 @@ impl VaultView {
             entry,
             target: None,
         });
-        self.listing_insert(&parent.content().path, item.clone());
-        let open = OpenNode::from(Node {
+        let mut listed = (*item).clone();
+        listed.entry.identity = None;
+        self.listing_insert(&parent.content().path, Arc::new(listed));
+        let open = self.opened(Node {
             item: Some(item),
             path: real_path,
             parent,
@@ -225,7 +225,7 @@ impl VaultView {
             target: None,
         });
         self.listing_insert(&parent.content().path, item.clone());
-        Ok(OpenNode::from(Node {
+        Ok(self.opened(Node {
             item: Some(item),
             path: real_path,
             parent,
@@ -243,7 +243,7 @@ impl VaultView {
         constrained_io: bool,
     ) -> io::Result<usize> {
         self.assert_writable()?;
-        self.refuse_aliased(open)?;
+        self.assert_modifiable(open)?;
         let handle = self.writable_file(open)?;
         let current_size = handle.size();
         let pos = if write_to_eof { current_size } else { offset };
@@ -271,7 +271,7 @@ impl VaultView {
         allocation_only: bool,
     ) -> io::Result<()> {
         self.assert_writable()?;
-        self.refuse_aliased(open)?;
+        self.assert_modifiable(open)?;
         let handle = self.writable_file(open)?;
         let current = handle.size();
         if allocation_only {
@@ -282,6 +282,8 @@ impl VaultView {
             handle.truncate(new_size)?;
         } else if new_size > current {
             handle.write_at(&[], new_size)?;
+        } else {
+            handle.give_up_failed_beyond(new_size);
         }
         if let Ok(attrs) = self.file_info(open) {
             let node = open.node();
@@ -294,8 +296,7 @@ impl VaultView {
 
     /// Flushes and syncs `open` (D10).
     pub fn flush(&self, open: &OpenNode) -> io::Result<()> {
-        let id = *lock(&open.file);
-        if let Some(handle) = id.and_then(|id| lock(&self.open).files.get(&id).cloned()) {
+        if let Some(handle) = self.open_handle(open) {
             handle.flush()?;
             if handle.is_writable() {
                 handle.sync(true)?;
@@ -317,7 +318,7 @@ impl VaultView {
         accessed: Option<SystemTime>,
     ) -> io::Result<()> {
         self.assert_writable()?;
-        self.refuse_aliased(open)?;
+        self.assert_modifiable(open)?;
         if modified.is_none() && accessed.is_none() {
             return Ok(());
         }
@@ -330,17 +331,16 @@ impl VaultView {
         } else {
             &item.entry
         };
-        self.fs.set_entry_times(target, modified, accessed)?;
+        match self.open_handle(open) {
+            Some(file) => file.set_times(FileTimes { modified, accessed })?,
+            None => self.fs.set_entry_times(target, modified, accessed)?,
+        }
         let mut attributes = self.file_info(open)?;
         attributes.modified = modified.or(attributes.modified);
         attributes.accessed = accessed.or(attributes.accessed);
         let changed = Item {
-            name: item.name.clone(),
-            aliased: item.aliased,
             attributes: attributes.clone(),
-            link: item.link,
-            entry: item.entry.clone(),
-            target: item.target.clone(),
+            ..(**item).clone()
         };
         self.listing_replace_attrs(&node.parent.content().path, &item.name, attributes);
         open.set_node(Node {
@@ -358,27 +358,17 @@ impl VaultView {
         let Some(item) = &node.item else {
             return Err(denied("cannot delete root"));
         };
-        if item.is_directory() {
-            let dir = self.fs.directory_of(&item.entry)?;
-            let shown = node
-                .parent
-                .path
-                .join(&item.entry.cleartext_name)
-                .unwrap_or_else(|_| node.parent.path.clone());
-            if !self.fs.read_directory(&dir, &shown)?.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::DirectoryNotEmpty,
-                    "directory is not empty",
-                ));
-            }
-        }
-        Ok(())
+        let shown = node
+            .parent
+            .path
+            .join(&item.entry.cleartext_name)
+            .unwrap_or_else(|_| node.parent.path.clone());
+        self.fs.assert_deletable(&item.entry, &shown)
     }
 
     /// Publishes and syncs `open` on WinFsp `cleanup` (D2, D5, D10).
     pub fn cleanup(&self, open: &OpenNode) -> io::Result<()> {
-        let id = *lock(&open.file);
-        if let Some(handle) = id.and_then(|id| lock(&self.open).files.get(&id).cloned()) {
+        if let Some(handle) = self.open_handle(open) {
             let before = handle.current_path();
             handle.cleanup()?;
             let after = handle.current_path();
@@ -404,7 +394,7 @@ impl VaultView {
         };
         // Through a link the open file is the target, and it is the link that goes.
         let handle = match item.link {
-            None => (*lock(&open.file)).and_then(|id| lock(&self.open).files.get(&id).cloned()),
+            None => self.open_handle(open),
             Some(_) => None,
         };
         let shown = node
@@ -435,6 +425,9 @@ impl VaultView {
         if let Some(path) = dir_content {
             self.invalidate_dir(&path);
         }
+        if item.is_directory() || item.link.is_some() {
+            self.forget_links();
+        }
         Ok(())
     }
 
@@ -454,6 +447,13 @@ impl VaultView {
         };
         let (dst_parent, dst_name, dst_real_path) = self.split_new_path(new_path)?;
         self.check_new_name(&dst_name)?;
+
+        if src_item.is_directory() {
+            let dir = self.fs.directory_of(&src_item.entry)?;
+            if dst_parent.trail.contains(&dir) {
+                return Err(denied("a directory cannot be moved into itself"));
+            }
+        }
 
         let same_parent = node.parent.content().path == dst_parent.content().path;
         let same_folded = same_parent && fold(&src_item.entry.cleartext_name) == fold(&dst_name);
@@ -485,6 +485,10 @@ impl VaultView {
             }
             if existing.aliased {
                 return Err(denied("aliased destination cannot be replaced"));
+            }
+            if existing.is_directory() || src_item.is_directory() {
+                return Err(denied("directories neither replace nor are replaced"));
+                // as on NTFS
             }
             if existing.entry.cleartext_name == dst_name {
                 self.fs.rename_entry(
@@ -529,7 +533,8 @@ impl VaultView {
                 &dst_name,
                 false,
             )?;
-            simple_move = true;
+            // Where a link leads depends on where it is.
+            simple_move = src_item.link.is_none();
         }
 
         if simple_move {
@@ -539,20 +544,16 @@ impl VaultView {
                 &dst_parent.content().dir_id,
                 &dst_name,
             );
-            let mut new_entry = src_item.entry.clone();
-            new_entry.cleartext_name = dst_name.clone();
-            new_entry.ciphertext_path = new_ct.raw_path().to_path_buf();
-            let moved_item = Arc::new(Item {
-                name: wide_dst,
-                aliased: false,
-                attributes: src_item.attributes.clone(),
-                link: src_item.link,
-                entry: new_entry,
-                target: src_item.target.clone(),
-            });
-            self.listing_insert(&dst_parent.content().path, moved_item.clone());
+            let mut moved_item = (**src_item).clone();
+            moved_item.name = wide_dst;
+            moved_item.aliased = false;
+            moved_item.entry.cleartext_name = dst_name;
+            moved_item.entry.ciphertext_path = new_ct.raw_path().to_path_buf();
+            let mut listed = moved_item.clone();
+            listed.entry.identity = None;
+            self.listing_insert(&dst_parent.content().path, Arc::new(listed));
             open.set_node(Node {
-                item: Some(moved_item),
+                item: Some(Arc::new(moved_item)),
                 path: dst_real_path,
                 parent: dst_parent,
             });
@@ -561,10 +562,15 @@ impl VaultView {
             if !same_parent {
                 self.invalidate_dir(&dst_parent.content().path);
             }
-            if let Ok(Found::Node(updated)) = self.find(&dst_real_path) {
+            if let Ok(Found::Node(mut updated)) = self.find(&dst_real_path) {
+                updated.item = updated.item.map(|new| Arc::new(renamed(&new, src_item)));
                 open.set_node(updated);
             }
         }
+        if src_item.is_directory() || src_item.link.is_some() {
+            self.forget_links();
+        }
+        self.follow_rename(&src_item.entry.ciphertext_path, open);
         Ok(())
     }
 
@@ -575,10 +581,9 @@ impl VaultView {
     /// Opens or upgrades `open` to a writable `FileHandle`.
     pub(super) fn writable_file(&self, open: &OpenNode) -> io::Result<Arc<FileHandle>> {
         let mut id = lock(&open.file);
-        if let Some(file) = id.and_then(|id| lock(&self.open).files.get(&id).cloned()) {
-            if file.is_writable() {
-                return Ok(file);
-            }
+        let opened = id.and_then(|id| lock(&self.open).files.get(&id).cloned());
+        if let Some(file) = opened.as_ref().filter(|f| f.is_writable()) {
+            return Ok(file.clone());
         }
         let node = open.node();
         let target: &DirEntry = match &node.item {
@@ -586,6 +591,10 @@ impl VaultView {
             None => return Err(io::ErrorKind::IsADirectory.into()),
         };
         let file = Arc::new(self.fs.open_entry_with(target, OpenOptions::read_write())?);
+        if opened.is_some_and(|opened| !file.shares_file_with(&opened)) {
+            // What was read through this handle is not what would be written to.
+            return Err(io::Error::other("another file has this name now"));
+        }
         let mut table = lock(&self.open);
         if table.closed {
             return Err(io::Error::other("the vault is locked"));
@@ -598,6 +607,10 @@ impl VaultView {
         *id = Some(new_id);
         table.files.insert(new_id, file.clone());
         Ok(file)
+    }
+
+    fn open_handle(&self, open: &OpenNode) -> Option<Arc<FileHandle>> {
+        (*lock(&open.file)).and_then(|id| lock(&self.open).files.get(&id).cloned())
     }
 
     fn attach_handle(&self, open: &OpenNode, handle: FileHandle) -> io::Result<()> {
@@ -624,7 +637,7 @@ impl VaultView {
         }
     }
 
-    fn refuse_aliased(&self, open: &OpenNode) -> io::Result<()> {
+    pub(super) fn refuse_aliased(&self, open: &OpenNode) -> io::Result<()> {
         if self.is_aliased(open) {
             return Err(denied("aliased entry cannot be modified"));
         }
@@ -675,6 +688,6 @@ impl VaultView {
     }
 }
 
-fn denied(msg: &str) -> io::Error {
+pub(super) fn denied(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, msg)
 }

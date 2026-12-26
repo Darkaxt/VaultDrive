@@ -21,7 +21,7 @@ mod app {
     };
     use vaultdrive_core::{open_vault, MasterkeyFileAccess, Storage};
     use vaultdrive_host::mount::Mount;
-    use vaultdrive_host::session::{Session, LOCK_PATIENCE};
+    use vaultdrive_host::session::{unsaved_message, Session, LOCK_PATIENCE};
     use vaultdrive_host::sys;
     use vaultdrive_host::view::{VaultView, LISTING_TTL};
     use vaultdrive_host::watch::{StorageWatch, INTERVAL};
@@ -198,7 +198,7 @@ mod app {
         // The keys go first; whoever still reads gets an error instead of holding things up.
         let locked = session.lock(LOCK_PATIENCE);
         if let Err(e) = &locked.saved {
-            complain(&format!("error: changes may be lost: {e}"));
+            complain(&unsaved_message(e));
         }
         if let Some(list) = &host_write_list {
             let remaining = list.remaining();

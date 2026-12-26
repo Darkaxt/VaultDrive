@@ -111,3 +111,9 @@ impl Session {
 fn locked() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "the vault is locked")
 }
+
+/// What to print when the last save failed. Only the kind: the text of an error may have a name from
+/// the vault in it.
+pub fn unsaved_message(err: &std::io::Error) -> String {
+    format!("error: changes may be lost ({})", err.kind())
+}

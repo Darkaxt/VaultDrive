@@ -78,5 +78,6 @@ fn add_odd_names(fs: &CryptoFs) -> Result<(), Box<dyn Error>> {
     let dir = fs.mapper().ciphertext_dir(&odd)?;
     let name = fs.mapper().ciphertext_file_name(&dir.dir_id, DECOMPOSED);
     std::fs::rename(node, dir.path.join(name))?;
+    fs.create_symlink(&odd.join("link to twin.txt")?, "twin.txt")?;
     Ok(())
 }

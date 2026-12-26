@@ -204,7 +204,13 @@ impl FileSystemContext for Drive {
                 item.file().map_err(|e| status(&e))?;
             }
         }
-        let open = OpenNode::from(node.clone());
+        let open = self.with(|view| {
+            let open = view.open_node(node.clone(), granted_access & MODIFIES != 0)?;
+            if granted_access & WRITES_DATA != 0 {
+                view.assert_modifiable(&open)?;
+            }
+            Ok(open)
+        })?;
         if let Ok(attrs) = self.with(|view| view.file_info(&open)) {
             fill_info_from(node.item.as_deref(), &attrs, info.as_mut());
         } else {

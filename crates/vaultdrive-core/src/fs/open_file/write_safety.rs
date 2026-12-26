@@ -6,7 +6,7 @@ use crate::crypto::rng::Rng;
 use crate::fs::events::EventSink;
 use crate::fs::stats::CryptoFsStats;
 use crate::fs::write_list::WriteList;
-use crate::storage::{OpenFlags, Storage};
+use crate::storage::{FileId, OpenFlags, Storage};
 use crate::Cryptor;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -121,18 +121,58 @@ impl OpenCryptoFile {
         }
     }
 
-    /// Updates the write list when a file is renamed on disk.
-    pub(crate) fn move_in_write_list(&mut self, new_disk_path: &Path) -> io::Result<()> {
-        let Some(old) = self.listed_path.clone() else {
-            return Ok(());
-        };
-        if old == new_disk_path {
-            return Ok(());
+    /// Puts the name a listed file is about to get on the write list as well: after a crash one of the
+    /// two leads to it. If that fails the file must not be moved.
+    pub(crate) fn begin_list_move(&mut self, to: &Path) -> io::Result<()> {
+        if self.listed_path.as_deref().is_some_and(|old| old != to) {
+            self.write_list.add(to)?;
+            self.moving_to = Some(to.to_path_buf());
         }
-        self.write_list.add(new_disk_path)?;
-        self.listed_path = Some(new_disk_path.to_path_buf());
-        let _ = self.write_list.remove(&old);
         Ok(())
+    }
+
+    /// Takes the name off the write list that leads nowhere now that the move is over.
+    pub(crate) fn end_list_move(&mut self, moved: bool) {
+        let Some(to) = self.moving_to.take() else {
+            return;
+        };
+        let gone = if moved {
+            self.listed_path.replace(to)
+        } else {
+            Some(to)
+        };
+        if let Some(path) = gone {
+            let _ = self.write_list.remove(&path);
+        }
+    }
+
+    pub(crate) fn was_replaced(&self) -> bool {
+        self.replaced
+    }
+
+    pub(crate) fn file_id(&self) -> Option<FileId> {
+        self.file_id
+    }
+
+    /// Whether the file is still under its own name, asked right before that name is moved or
+    /// deleted, when the handle is closed already.
+    pub(crate) fn is_at_its_path(&self) -> io::Result<bool> {
+        let Some(path) = self.disk_path() else {
+            return Ok(false);
+        };
+        match self.storage.file_id(path) {
+            Ok(Some(id)) if self.file_id.is_some() => Ok(self.file_id == Some(id)),
+            Ok(_) => Ok(self.header_matches(&*self.storage.open(path, OpenFlags::READ)?)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Notes that somebody else's file is under this one's name, and returns the error to refuse
+    /// with. The write list keeps the name: what was written here is not in a file any more.
+    pub(crate) fn found_replaced(&mut self) -> io::Error {
+        self.replaced = true;
+        self.conflict()
     }
 
     /// Closes the underlying OS ciphertext handle while keeping the `OpenCryptoFile` alive so a
@@ -205,6 +245,7 @@ impl OpenCryptoFile {
             }
         }
         self.file.sync_all()?;
+        self.refuse_if_incomplete()?;
         self.changed = false;
         if remove_from_list {
             self.clear_write_list();

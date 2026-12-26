@@ -13,7 +13,7 @@ use crate::constants::{
     CONTENTS_FILE_NAME, CRYPTOMATOR_FILE_SUFFIX, DEFLATED_FILE_SUFFIX, DIR_FILE_NAME,
     INUSE_FILE_SUFFIX, MIN_CIPHER_NAME_LENGTH, SYMLINK_FILE_NAME,
 };
-use crate::storage::{Metadata, Storage};
+use crate::storage::{FileId, Metadata, Storage};
 use crate::Cryptor;
 use regex::Regex;
 use std::collections::HashSet;
@@ -46,6 +46,9 @@ pub struct DirEntry {
     pub attributes: FileAttributes,
     /// The content directory of a directory, if its id could be read.
     pub directory: Option<CiphertextDirectory>,
+    /// Which file (or link) a change is meant for, if the caller has to know: once another one has
+    /// the name, changes by this entry are refused. A listing leaves it open.
+    pub identity: Option<FileId>,
 }
 
 /// `DirectoryStreamFactory.matchesEncryptedContentPattern`
@@ -169,6 +172,7 @@ impl DirectoryLister<'_> {
             extracted_ciphertext: u.extracted_ciphertext.clone(),
             attributes,
             directory: None,
+            identity: None,
         }
     }
 
@@ -417,6 +421,7 @@ impl NodeContext<'_> {
             extracted_ciphertext: node.extracted_ciphertext,
             attributes: attributes_from(meta, file_type, self.cryptor(), self.lister.read_only),
             directory,
+            identity: None,
         }
     }
 }

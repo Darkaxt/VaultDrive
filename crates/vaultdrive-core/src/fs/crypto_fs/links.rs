@@ -13,7 +13,8 @@ const MAX_LINKS: usize = 40;
 /// What a link leads to in the end.
 #[derive(Debug)]
 pub enum LinkEnd {
-    File(DirEntry),
+    /// With the content directory it is in.
+    File(Box<DirEntry>, CiphertextDirectory),
     Directory,
 }
 
@@ -41,13 +42,12 @@ impl CryptoFs {
                 }
                 _ => {}
             }
-            let entry = self
-                .find_in(trail.last().ok_or_else(missing)?, &name)?
-                .ok_or_else(missing)?;
+            let dir = trail.last().ok_or_else(missing)?;
+            let entry = self.find_in(dir, &name)?.ok_or_else(missing)?;
             match entry.attributes.file_type {
                 CiphertextFileType::Directory => trail.push(self.directory_of(&entry)?),
                 CiphertextFileType::File if rest.iter().all(|r| r.is_empty() || r == ".") => {
-                    return Ok(LinkEnd::File(entry));
+                    return Ok(LinkEnd::File(Box::new(entry), dir.clone()));
                 }
                 CiphertextFileType::File => return Err(fs::not_a_directory(&name)),
                 CiphertextFileType::Symlink if links == MAX_LINKS => {

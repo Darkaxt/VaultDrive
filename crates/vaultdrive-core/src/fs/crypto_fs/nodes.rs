@@ -1,10 +1,11 @@
 //! Access and mutation by the stored node instead of a cleartext path (D7). A [`CleartextPath`]
 //! is always NFC, but other clients also store names that are not; whoever goes from listing to
 //! listing reaches and changes those as well, and never has a name encrypted unnecessarily.
-use super::{remove_file_if_exists, remove_recursively, CryptoFs};
+use super::replace::Destination;
+use super::CryptoFs;
 use crate::constants::{
     CONTENTS_FILE_NAME, CRYPTOMATOR_FILE_SUFFIX, DEFLATED_FILE_SUFFIX, DIR_FILE_NAME,
-    DIR_ID_BACKUP_FILE_NAME, SYMLINK_FILE_NAME,
+    SYMLINK_FILE_NAME,
 };
 use crate::fs::attrs::{attributes_from, attributes_of, FileAttributes};
 use crate::fs::events::FilesystemEvent;
@@ -17,7 +18,7 @@ use crate::fs::{
     self, CiphertextDirectory, CiphertextFilePath, CiphertextFileType, CleartextPath, DirEntry,
     FileHandle, OpenOptions,
 };
-use crate::storage::{staged_path, FileTimes};
+use crate::storage::{staged_path, FileId, FileTimes};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -100,6 +101,11 @@ impl CryptoFs {
                 e
             }
         })?;
+        if let (Some(meant), Some(found)) = (entry.identity, handle.file_id()) {
+            if meant != found {
+                return Err(fs::write_conflict(&entry.cleartext_name));
+            }
+        }
         if options.write {
             self.stats.increment_accesses_written();
             handle.set_cleartext_path(entry.cleartext_name.clone());
@@ -295,6 +301,7 @@ impl CryptoFs {
             extracted_ciphertext: extracted,
             attributes,
             directory: None,
+            identity: handle.file_id(),
         };
         Ok((entry, handle))
     }
@@ -364,6 +371,7 @@ impl CryptoFs {
                 self.options.read_only,
             ),
             directory: Some(ciphertext_dir),
+            identity: None,
         })
     }
 
@@ -381,17 +389,20 @@ impl CryptoFs {
                 let dir = self.directory_of(entry)?;
                 self.storage.set_times(dir.path, times)
             }
-            CiphertextFileType::Symlink => self
-                .open_files
-                .set_times(&entry.ciphertext_path.join(SYMLINK_FILE_NAME), times),
+            CiphertextFileType::Symlink => {
+                let file_path = entry.ciphertext_path.join(SYMLINK_FILE_NAME);
+                self.open_files.set_times(&file_path, entry.identity, times)
+            }
             CiphertextFileType::File => {
                 let file_path = entry_file_path(&entry.ciphertext_path);
-                self.open_files.set_times(&file_path, times)
+                self.open_files.set_times(&file_path, entry.identity, times)
             }
         }
     }
 
     /// Renames a listed entry into `dst_parent` under `dst_name` (NFC-composed) (D3, D7, Point 8).
+    /// The caller knows the way from the root to `dst_parent` and must not move a directory into
+    /// itself.
     pub fn rename_entry(
         &self,
         src_parent: &CiphertextDirectory,
@@ -411,37 +422,14 @@ impl CryptoFs {
         if entry.ciphertext_path == d.raw_path() {
             return Ok(());
         }
-        let dst_display = child_display(dst_shown_parent, dst_name);
-        let dst_type = self.node_type_at(&d, &dst_display)?;
-        if dst_type.is_some() && !replace_existing {
-            return Err(fs::already_exists(&dst_display));
-        }
-        match entry.attributes.file_type {
-            CiphertextFileType::File => self.rename_file_node(
-                src_parent,
-                &entry.ciphertext_path,
-                dst_parent,
-                dst_shown_parent,
-                dst_name,
-                &d,
-                dst_type,
-                replace_existing,
-            ),
-            CiphertextFileType::Symlink => self.rename_symlink_node(
-                &entry.ciphertext_path,
-                &d,
-                dst_type,
-                &dst_display,
-                replace_existing,
-            ),
-            CiphertextFileType::Directory => self.rename_dir_node(
-                &entry.ciphertext_path,
-                &d,
-                dst_type,
-                &dst_display,
-                replace_existing,
-            ),
-        }
+        let to = Destination {
+            node: &d,
+            existing: self.node_type_at(&d, &child_display(dst_shown_parent, dst_name))?,
+            shown_parent: dst_shown_parent,
+            name: dst_name,
+            replace: replace_existing,
+        };
+        self.move_entry(src_parent, entry, dst_parent, &to)
     }
 
     /// Atomically replaces `target_entry`'s exact stored node (preserving its case/composition)
@@ -468,24 +456,39 @@ impl CryptoFs {
             None
         };
         let d = CiphertextFilePath::new(target_entry.ciphertext_path.clone(), deflated);
-        let dst_display = child_display(dst_shown_parent, &target_entry.cleartext_name);
-        let dst_type = self.node_type_at(&d, &dst_display)?;
+        let name = &target_entry.cleartext_name;
+        let to = Destination {
+            node: &d,
+            existing: self.node_type_at(&d, &child_display(dst_shown_parent, name))?,
+            shown_parent: dst_shown_parent,
+            name,
+            replace: true,
+        };
+        self.move_entry(src_parent, entry, dst_parent, &to)
+    }
+
+    fn move_entry(
+        &self,
+        src_parent: &CiphertextDirectory,
+        entry: &DirEntry,
+        dst_parent: &CiphertextDirectory,
+        to: &Destination<'_>,
+    ) -> io::Result<()> {
+        if to.existing.is_some() && !to.replace {
+            return Err(fs::already_exists(to.display()));
+        }
+        let from = &entry.ciphertext_path;
         match entry.attributes.file_type {
-            CiphertextFileType::File => self.rename_file_node(
-                src_parent,
-                &entry.ciphertext_path,
-                dst_parent,
-                dst_shown_parent,
-                &target_entry.cleartext_name,
-                &d,
-                dst_type,
-                true,
-            ),
-            CiphertextFileType::Symlink => {
-                self.rename_symlink_node(&entry.ciphertext_path, &d, dst_type, &dst_display, true)
+            CiphertextFileType::File => {
+                self.rename_file_node(src_parent, from, entry.identity, dst_parent, to)
             }
+            CiphertextFileType::Symlink => self.rename_symlink_node(from, entry.identity, to),
             CiphertextFileType::Directory => {
-                self.rename_dir_node(&entry.ciphertext_path, &d, dst_type, &dst_display, true)
+                if entry.directory.as_ref() == Some(dst_parent) {
+                    return Err(fs::invalid_input("a directory cannot be moved into itself"));
+                }
+                self.assert_same_directory(entry)?;
+                self.rename_dir_node(from, to)
             }
         }
     }
@@ -520,51 +523,32 @@ impl CryptoFs {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn rename_file_node(
         &self,
         src_parent: &CiphertextDirectory,
         src_raw: &Path,
+        meant: Option<FileId>,
         dst_parent: &CiphertextDirectory,
-        dst_shown_parent: &CleartextPath,
-        dst_name: &str,
-        d: &CiphertextFilePath,
-        dst_type: Option<CiphertextFileType>,
-        replace_existing: bool,
+        to: &Destination<'_>,
     ) -> io::Result<()> {
         let src_file = entry_file_path(src_raw);
-        let dst_display = child_display(dst_shown_parent, dst_name);
         if self.unpublished.contains(&src_file) {
-            return self.rename_unpublished_file(
-                src_parent,
-                &src_file,
-                dst_parent,
-                dst_shown_parent,
-                dst_name,
-                d,
-                dst_type,
-                replace_existing,
-            );
+            return self.rename_unpublished_file(src_parent, &src_file, meant, dst_parent, to);
         }
-        self.open_files.move_file(
+        self.open_files.move_known(
             &src_file,
-            &d.file_path(),
-            &dst_display,
-            replace_existing,
+            meant,
+            &to.node.file_path(),
+            &to.display(),
+            to.replace,
             || {
-                self.put_file_node(
-                    d,
-                    dst_type,
-                    &dst_display,
-                    replace_existing,
-                    |target, rep| {
-                        if rep {
-                            self.storage.rename(&src_file, target)
-                        } else {
-                            self.storage.rename_noreplace(&src_file, target)
-                        }
-                    },
-                )
+                self.put_file_node(to, |target, replace| {
+                    if replace {
+                        self.storage.rename(&src_file, target)
+                    } else {
+                        self.storage.rename_noreplace(&src_file, target)
+                    }
+                })
             },
         )?;
         if is_shortened_node(src_raw) {
@@ -573,54 +557,37 @@ impl CryptoFs {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn rename_unpublished_file(
         &self,
         src_parent: &CiphertextDirectory,
         src_file: &Path,
+        meant: Option<FileId>,
         dst_parent: &CiphertextDirectory,
-        dst_shown_parent: &CleartextPath,
-        dst_name: &str,
-        d: &CiphertextFilePath,
-        dst_type: Option<CiphertextFileType>,
-        replace_existing: bool,
+        to: &Destination<'_>,
     ) -> io::Result<()> {
-        let dst_display = child_display(dst_shown_parent, dst_name);
-        let dst_file = d.file_path();
-        if let Some(existing) = dst_type {
-            if !replace_existing {
-                return Err(fs::already_exists(&dst_display));
-            }
-            if existing == CiphertextFileType::Directory {
-                return Err(fs::is_a_directory(&dst_display));
-            }
-            if self.unpublished.contains(&dst_file) {
-                self.open_files.delete_unpublished(&dst_file)?;
-            } else {
-                // D3: replacing an existing file by an unpublished file publishes atomically.
-                return self.open_files.publish_and_replace(
-                    src_file,
-                    &dst_file,
-                    &dst_display,
-                    |staged| {
-                        self.put_file_node(
-                            d,
-                            Some(existing),
-                            &dst_display,
-                            true,
-                            |target, rep| {
-                                if rep {
-                                    self.storage.rename(staged, target)
-                                } else {
-                                    self.storage.rename_noreplace(staged, target)
-                                }
-                            },
-                        )?;
-                        let _ = self.storage.sync_dir(&dst_parent.path);
-                        Ok(())
-                    },
-                );
-            }
+        let dst_file = to.node.file_path();
+        if to.existing.is_some() && !to.replace {
+            return Err(fs::already_exists(to.display()));
+        }
+        if to.existing.is_some() && !self.unpublished.contains(&dst_file) {
+            // D3: replacing an existing file by an unpublished file publishes atomically.
+            return self.open_files.publish_and_replace(
+                src_file,
+                meant,
+                &dst_file,
+                &to.display(),
+                |staged| {
+                    self.put_file_node(to, |target, replace| {
+                        if replace {
+                            self.storage.rename(staged, target)
+                        } else {
+                            self.storage.rename_noreplace(staged, target)
+                        }
+                    })?;
+                    let _ = self.storage.sync_dir(&dst_parent.path);
+                    Ok(())
+                },
+            );
         }
         let move_staged = normalize(&src_parent.path) != normalize(&dst_parent.path);
         let new_staged = if move_staged {
@@ -630,164 +597,63 @@ impl CryptoFs {
         };
         let encrypted = self
             .mapper
-            .ciphertext_file_name(&dst_parent.dir_id, dst_name);
+            .ciphertext_file_name(&dst_parent.dir_id, to.name);
         let new_entry = UnpublishedEntry {
             parent_dir: normalize(&dst_parent.path),
             parent_dir_id: dst_parent.dir_id.clone(),
-            target: d.clone(),
-            cleartext_name: dst_name.to_string(),
+            target: to.node.clone(),
+            cleartext_name: to.name.to_string(),
             extracted_ciphertext: encrypted
                 .trim_end_matches(CRYPTOMATOR_FILE_SUFFIX)
                 .to_string(),
-            cleartext_dir: dst_shown_parent.clone(),
+            cleartext_dir: to.shown_parent.clone(),
             staged_path: new_staged,
         };
-        self.open_files
-            .move_unpublished(src_file, &dst_file, &dst_display, new_entry, move_staged)
+        self.open_files.move_unpublished(
+            src_file,
+            meant,
+            &dst_file,
+            &to.display(),
+            new_entry,
+            move_staged,
+        )
     }
 
+    /// Prepares the node of `to` and puts a ciphertext file there: `put` gets its path and whether it
+    /// has to replace a file, which must happen in one step so that there is a complete file at every
+    /// moment. An open file there without a real name is not in the way; whoever holds the claim on
+    /// it drops it afterwards.
     pub(super) fn put_file_node(
         &self,
-        d: &CiphertextFilePath,
-        existing: Option<CiphertextFileType>,
-        dst_display: &str,
-        replace_existing: bool,
+        to: &Destination<'_>,
         put: impl FnOnce(&Path, bool) -> io::Result<()>,
     ) -> io::Result<()> {
-        match existing {
-            Some(_) if !replace_existing => return Err(fs::already_exists(dst_display)),
-            Some(CiphertextFileType::Directory) => return Err(fs::is_a_directory(dst_display)),
-            Some(CiphertextFileType::Symlink) => remove_recursively(&self.storage, d.raw_path())?,
-            Some(CiphertextFileType::File) | None => {}
-        }
+        let d = to.node;
         let target = d.file_path();
-        if existing == Some(CiphertextFileType::File) && !self.unpublished.contains(&target) {
-            return put(&target, true);
+        let unpublished = self.unpublished.contains(&target);
+        match to.existing {
+            Some(_) if !to.replace => return Err(fs::already_exists(to.display())),
+            Some(CiphertextFileType::Directory) => return Err(fs::is_a_directory(to.display())),
+            Some(CiphertextFileType::File) if !unpublished => return put(&target, true),
+            _ => {}
         }
-        let new_node = d.is_shortened() && !self.storage.exists(d.raw_path());
-        if d.is_shortened() {
-            self.storage.create_dir_all(d.raw_path())?;
-        }
-        let result = d
-            .persist_long_file_name(&self.storage)
-            .and_then(|()| put(&target, false));
-        if result.is_err() && new_node {
-            remove_empty_c9s_dir(&self.storage, d.raw_path());
-        }
-        result
-    }
-
-    fn rename_symlink_node(
-        &self,
-        src_raw: &Path,
-        d: &CiphertextFilePath,
-        dst_type: Option<CiphertextFileType>,
-        dst_display: &str,
-        replace_existing: bool,
-    ) -> io::Result<()> {
-        self.open_files.move_file(
-            &src_raw.join(SYMLINK_FILE_NAME),
-            &d.symlink_file_path(),
-            dst_display,
-            replace_existing,
-            || {
-                self.clear_existing_node_at(d, dst_type, dst_display, replace_existing)?;
-                self.storage.rename(src_raw, d.raw_path())
-            },
-        )?;
-        self.open_files.delete(&d.file_path(), || Ok(()))?;
-        if d.is_shortened() {
-            d.persist_long_file_name(&self.storage)
-        } else {
-            remove_file_if_exists(&self.storage, &d.inflated_name_path())
-        }
-    }
-
-    fn rename_dir_node(
-        &self,
-        src_raw: &Path,
-        d: &CiphertextFilePath,
-        dst_type: Option<CiphertextFileType>,
-        dst_display: &str,
-        replace_existing: bool,
-    ) -> io::Result<()> {
-        if let Some(existing) = dst_type {
-            if !replace_existing {
-                return Err(fs::already_exists(dst_display));
+        let place = || {
+            if !d.is_shortened() {
+                return put(&target, false);
             }
-            if existing == CiphertextFileType::Directory {
-                self.replace_dir_node_at(d, dst_display)?;
-            } else {
-                let open_path = match existing {
-                    CiphertextFileType::Symlink => d.symlink_file_path(),
-                    _ => d.file_path(),
-                };
-                if self.open_files.get(&open_path)?.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("{dst_display}: destination file is currently open"),
-                    ));
-                }
-                remove_recursively(&self.storage, d.raw_path())?;
+            let new_node = !self.storage.exists(d.raw_path());
+            let result = d
+                .persist_long_file_name(&self.storage)
+                .and_then(|()| put(&target, false));
+            if result.is_err() && new_node {
+                remove_empty_c9s_dir(&self.storage, d.raw_path());
             }
-        }
-        self.storage.rename(src_raw, d.raw_path())?;
-        if d.is_shortened() {
-            d.persist_long_file_name(&self.storage)?;
-        } else {
-            remove_file_if_exists(&self.storage, &d.inflated_name_path())?;
-        }
-        self.dir_ids
-            .move_id(&src_raw.join(DIR_FILE_NAME), &d.dir_file_path());
-        self.mapper.invalidate_path_mapping(&CleartextPath::root());
-        Ok(())
-    }
-
-    fn clear_existing_node_at(
-        &self,
-        d: &CiphertextFilePath,
-        dst_type: Option<CiphertextFileType>,
-        dst_display: &str,
-        replace_existing: bool,
-    ) -> io::Result<()> {
-        let Some(existing) = dst_type else {
-            return Ok(());
+            result
         };
-        if !replace_existing {
-            return Err(fs::already_exists(dst_display));
-        }
-        if existing == CiphertextFileType::Directory {
-            self.replace_dir_node_at(d, dst_display)
-        } else if self.unpublished.contains(&d.file_path()) {
-            self.open_files.delete_unpublished(&d.file_path())
+        if to.existing == Some(CiphertextFileType::Symlink) {
+            self.with_node_set_aside(d.raw_path(), place)
         } else {
-            remove_recursively(&self.storage, d.raw_path())
+            place()
         }
-    }
-
-    fn replace_dir_node_at(&self, d: &CiphertextFilePath, dst_display: &str) -> io::Result<()> {
-        let target_dir = self.mapper.resolve_existing_directory(&d.dir_file_path())?;
-        if self.unpublished.has_entries_in(&target_dir.path) {
-            return Err(fs::directory_not_empty(dst_display));
-        }
-        let mut target_exists = true;
-        match self.storage.read_dir(&target_dir.path) {
-            Ok(entries) => {
-                for entry in entries {
-                    if entry.file_name() != DIR_ID_BACKUP_FILE_NAME {
-                        return Err(fs::directory_not_empty(dst_display));
-                    }
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => target_exists = false,
-            Err(e) => return Err(e),
-        }
-        remove_recursively(&self.storage, d.raw_path())?;
-        if target_exists {
-            remove_recursively(&self.storage, &target_dir.path)?;
-        }
-        self.dir_ids.delete(&d.dir_file_path());
-        self.mapper.invalidate_path_mapping(&CleartextPath::root());
-        Ok(())
     }
 }

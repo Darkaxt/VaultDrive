@@ -272,11 +272,12 @@ fn a_chunk_that_was_absent_is_refused_once_another_writer_filled_it() {
     for filled in [false, true] {
         let x = Fixture::new();
         let mut f = x.open(OpenOptions::write_new());
-        // chunk 0 stays unsaved while chunk 1 is saved behind it, which leaves a hole of zeros
+        // Chunk 1 saved without the unsaved chunk 0 before it leaves a hole of zeros. No caller does
+        // that; other programs may.
         for (i, chunk) in data(2 * CLEAR, 4).chunks(CLEAR).enumerate() {
             f.write_at(chunk, (i * CLEAR) as u64).unwrap();
         }
-        f.save_chunk(1).unwrap();
+        f.save_one(1).unwrap();
         assert_eq!(x.raw().len(), HEADER + 2 * CIPHER);
         if filled {
             x.foreign_write(HEADER, &[0xAB; 40]);
@@ -626,4 +627,53 @@ fn before_any_edit_the_time_on_disk_is_reported() {
     let f = x.existing(b"abc");
     assert_eq!(f.reported_modified(Some(at(9))), Some(at(9)));
     assert_eq!(f.reported_modified(None), None);
+}
+
+#[test]
+fn a_run_of_chunks_never_leaves_a_hole_before_it() {
+    let x = Fixture::new();
+    let expected = data(5 * CLEAR, 3);
+    let mut f = x.existing(&expected[..CLEAR]);
+    f.write_at(&expected[CLEAR..2 * CLEAR], CLEAR as u64)
+        .unwrap();
+    f.write_at(&expected[2 * CLEAR..3 * CLEAR], 2 * CLEAR as u64)
+        .unwrap();
+    f.write_at(&expected[3 * CLEAR..], 3 * CLEAR as u64)
+        .unwrap();
+    // As a crash would leave it: nothing was flushed or closed.
+    assert_eq!(x.cleartext(), expected);
+}
+
+#[test]
+fn a_file_with_a_part_missing_is_not_taken_for_saved() {
+    let x = Fixture::new();
+    let mut f = x.existing(&data(10, 1));
+    let new = data(4 * CLEAR, 5);
+    // Fails exactly between two chunks, so no half chunk tells of it.
+    x.accept_bytes(2 * CIPHER);
+    f.write_at(&new, 0).unwrap_err();
+    x.accept_bytes(NO_LIMIT);
+    assert_eq!(f.size(), 2 * CLEAR as u64);
+    f.flush_and_sync(true).unwrap_err();
+
+    // Writing half of the missing part is not enough, all of it is.
+    f.write_at(&new[2 * CLEAR..3 * CLEAR], 2 * CLEAR as u64)
+        .unwrap();
+    f.flush_and_sync(true).unwrap_err();
+    f.write_at(&new[3 * CLEAR..], 3 * CLEAR as u64).unwrap();
+    f.flush_and_sync(true).unwrap();
+    assert_eq!(x.cleartext(), new);
+}
+
+#[test]
+fn a_missing_part_can_be_cut_off() {
+    let x = Fixture::new();
+    let mut f = x.existing(&data(10, 1));
+    let new = data(4 * CLEAR, 5);
+    x.accept_bytes(2 * CIPHER);
+    f.write_at(&new, 0).unwrap_err();
+    x.accept_bytes(NO_LIMIT);
+    f.truncate(2 * CLEAR as u64).unwrap(); // no change of size
+    f.flush_and_sync(true).unwrap();
+    assert_eq!(x.cleartext(), new[..2 * CLEAR]);
 }

@@ -35,15 +35,16 @@ impl HostWriteList {
     /// Any entries left from an unclean stop are moved to the `.check` list.
     /// Returns `(list, check_count)` where `check_count` is the total number of entries in `.check`.
     pub fn open(vault_path: &Path) -> io::Result<(Self, usize)> {
-        Self::in_dir(&default_storage_dir(), vault_path)
+        Self::in_dir(&storage_dir()?, vault_path)
     }
 
     /// Like [`Self::open`], storing the list files inside `dir` (for tests).
     pub fn in_dir(dir: &Path, vault_path: &Path) -> io::Result<(Self, usize)> {
         std::fs::create_dir_all(dir)?;
-        let vault_path =
-            std::path::absolute(vault_path).unwrap_or_else(|_| vault_path.to_path_buf());
-        let id = vault_id(&vault_path);
+        // Junctions, substituted drives and short names lead to the same vault and must find the same
+        // list, so that has its name from where the folder really is.
+        let id = vault_id(&std::fs::canonicalize(vault_path)?);
+        let vault_path = std::path::absolute(vault_path)?;
         let open_path = dir.join(format!("{id}.open"));
         let check_path = dir.join(format!("{id}.check"));
 
@@ -84,11 +85,10 @@ impl HostWriteList {
     }
 
     fn relative(&self, ciphertext_path: &Path) -> io::Result<String> {
-        let abs =
-            std::path::absolute(ciphertext_path).unwrap_or_else(|_| ciphertext_path.to_path_buf());
+        let abs = std::path::absolute(ciphertext_path)?;
         let rel = abs
             .strip_prefix(&self.vault_path)
-            .unwrap_or(ciphertext_path);
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a file outside the vault"))?;
         let text = rel.to_string_lossy().replace('\\', "/");
         if text.contains('\n') || text.contains('\r') {
             return Err(io::Error::new(
@@ -159,16 +159,16 @@ fn open_exclusive_writer(path: &Path) -> io::Result<File> {
     })
 }
 
-fn default_storage_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("VaultDrive")
-        .join("write-lists")
+/// There is no other place to fall back to: the next start would not look there.
+fn storage_dir() -> io::Result<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
+    Ok(PathBuf::from(base).join("VaultDrive").join("write-lists"))
 }
 
 fn vault_id(vault_path: &Path) -> String {
-    let normalized = vault_path.to_string_lossy().to_ascii_lowercase();
+    let normalized = vault_path.to_string_lossy().to_lowercase();
     let digest = Sha256::digest(normalized.as_bytes());
     digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -296,5 +296,30 @@ mod tests {
         let (second, check) = HostWriteList::in_dir(&store, &vault).unwrap();
         assert_eq!(check, 1);
         assert_eq!(second.check_entries().unwrap(), vec!["d/AA/BBBB/live.c9r"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_vault_is_the_same_through_a_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, junction) = (dir.path().join("vault"), dir.path().join("junction"));
+        std::fs::create_dir(&vault).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&junction, &vault])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let store = dir.path().join("lists");
+
+        let (first, _) = HostWriteList::in_dir(&store, &junction).unwrap();
+        first.add(&junction.join("d/AA/BBBB/f.c9r")).unwrap();
+        let err = HostWriteList::in_dir(&store, &vault).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
+        drop(first);
+        let (second, check) = HostWriteList::in_dir(&store, &vault).unwrap();
+        assert_eq!(check, 1);
+        assert_eq!(second.check_entries().unwrap(), ["d/AA/BBBB/f.c9r"]);
+        second.add(&dir.path().join("elsewhere.c9r")).unwrap_err();
     }
 }

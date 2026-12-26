@@ -31,6 +31,15 @@ impl Claims {
         taken.extend(paths.iter().cloned());
         Claim { owner: self, paths }
     }
+
+    /// Takes `path` if nobody uses it. Never waits, so also whoever holds a claim may ask.
+    pub fn try_claim(&self, path: &Path) -> Option<Claim<'_>> {
+        let new = super::lock(&self.taken).insert(path.to_path_buf());
+        new.then(|| Claim {
+            owner: self,
+            paths: vec![path.to_path_buf()],
+        })
+    }
 }
 
 impl Drop for Claim<'_> {

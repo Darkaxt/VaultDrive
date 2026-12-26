@@ -170,7 +170,8 @@ def check_contents():
     stored = sorted(read(f"{root}odd\\{name}").decode() for name in names)
     decomposed = "re\u0301sume\u0301.txt"
     check("every odd name opens its own file", stored == sorted(
-        ["a:b.txt", "CON", "end.", "Twin.txt", "twin.txt", "plain.txt", decomposed]),
+        ["a:b.txt", "CON", "end.", "Twin.txt", "twin.txt", "plain.txt", decomposed,
+         "twin.txt"]),
         ascii(names))
     check("another case", read(root + "ODD\\PLAIN.TXT") == b"plain.txt")
     check("decomposed name", read(f"{root}odd\\{decomposed}") == decomposed.encode())
@@ -311,6 +312,9 @@ def check_writes():
         refused("delete aliased entry", lambda: os.remove(f"{root}odd\\{aliased}"))
         refused("rename aliased entry",
                 lambda: os.rename(f"{root}odd\\{aliased}", f"{root}odd\\renamed.txt"))
+        link = f"{root}odd\\link to twin.txt"
+        refused("write to an aliased entry through a link", lambda: open(link, "r+b"))
+        check("read an aliased entry through a link", read(link) == b"twin.txt")
         # Delete and recreate the same name 50 times (also with a second handle closed just before).
         recreate_path = root + "stage4_work\\recreate.bin"
         recreate_ok = True

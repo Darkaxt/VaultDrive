@@ -4,6 +4,7 @@ use crate::crypto::rng::DetRng;
 use crate::fs::testutil;
 use crate::{open_vault_with_key, CipherCombo};
 
+mod interference;
 mod moves_and_copies;
 mod names_and_folders;
 mod open_handles;

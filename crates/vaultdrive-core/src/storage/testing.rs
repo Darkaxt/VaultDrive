@@ -16,6 +16,12 @@ pub struct Faults {
     /// How many more bytes file writes accept before they fail.
     pub writable_bytes: AtomicUsize,
     pub fail_renames: AtomicBool,
+    /// So many more renames work, the next one fails, and those after it work again.
+    pub renames_until_failure: AtomicUsize,
+    /// When a file with the first name is removed, one with the second appears beside it.
+    pub arrives_when_removed: Mutex<Option<(&'static str, &'static str)>>,
+    /// The next file that is synced under a temporary name is replaced by one with these bytes.
+    pub replaces_synced_draft: Mutex<Option<Vec<u8>>>,
     /// How often a file was read from.
     pub reads: AtomicUsize,
     pub hide_file_ids: AtomicBool,
@@ -43,6 +49,9 @@ impl Default for Faults {
         Self {
             writable_bytes: AtomicUsize::new(NO_LIMIT),
             fail_renames: AtomicBool::new(false),
+            renames_until_failure: AtomicUsize::new(NO_LIMIT),
+            arrives_when_removed: Mutex::new(None),
+            replaces_synced_draft: Mutex::new(None),
             reads: AtomicUsize::new(0),
             hide_file_ids: AtomicBool::new(false),
             arrives_with_removed_dir_id: Mutex::new(None),
@@ -129,6 +138,15 @@ impl TestStorage {
         if self.faults.fail_renames.load(Ordering::SeqCst) {
             return Err(io::Error::other("injected rename failure"));
         }
+        let left = &self.faults.renames_until_failure;
+        match left.load(Ordering::SeqCst) {
+            NO_LIMIT => {}
+            0 => {
+                left.store(NO_LIMIT, Ordering::SeqCst);
+                return Err(io::Error::other("injected rename failure"));
+            }
+            n => left.store(n - 1, Ordering::SeqCst),
+        }
         Ok(())
     }
 }
@@ -166,6 +184,13 @@ impl StorageFile for TestFile {
         self.inner.sync_all()?;
         self.faults.syncs.fetch_add(1, Ordering::SeqCst);
         self.faults.mark_durable(&self.real);
+        if self.real.extension().is_some_and(|e| e == "vdtmp") {
+            if let Some(bytes) = self.faults.replaces_synced_draft.lock().unwrap().take() {
+                let incoming = self.real.with_extension("incoming");
+                std::fs::write(&incoming, bytes)?;
+                std::fs::rename(&incoming, &self.real)?;
+            }
+        }
         Ok(())
     }
     fn sync_data(&self) -> io::Result<()> {
@@ -217,6 +242,12 @@ impl StorageBackend for TestStorage {
         let real = self.map(path)?;
         LocalStorage.remove_file(&real)?;
         self.faults.remove_durable(&real);
+        let mut arrival = self.faults.arrives_when_removed.lock().unwrap();
+        if arrival.is_some_and(|(gone, _)| real.ends_with(gone)) {
+            let (_, name) = arrival.take().unwrap();
+            std::fs::write(real.with_file_name(name), b"new")?;
+        }
+        drop(arrival);
         if real.ends_with(crate::constants::DIR_ID_BACKUP_FILE_NAME) {
             if let Some(name) = self
                 .faults
