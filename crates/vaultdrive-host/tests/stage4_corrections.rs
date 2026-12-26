@@ -83,13 +83,17 @@ fn p1_deleting_unpublished_file_never_publishes_over_or_deletes_foreign_file() {
 
     // Foreign device puts a file at the real ciphertext path while ours is unpublished.
     let target = open.node().item.unwrap().ciphertext_path().to_path_buf();
-    let foreign = vaultdrive_core::encrypt_all(&cryptor, &mut vaultdrive_core::OsRng, b"theirs").unwrap();
+    let foreign =
+        vaultdrive_core::encrypt_all(&cryptor, &mut vaultdrive_core::OsRng, b"theirs").unwrap();
     std::fs::write(&target, foreign).unwrap();
 
     // Deleting through the view removes only our `.vdtmp`, leaving the foreign file intact.
     view.delete(&open).unwrap();
     assert_eq!(read_text(&view, "\\race.txt"), "theirs");
-    assert!(matches!(view.find(&wide("\\race (1).txt")).unwrap(), Found::NoSuchName));
+    assert!(matches!(
+        view.find(&wide("\\race (1).txt")).unwrap(),
+        Found::NoSuchName
+    ));
     assert_eq!(list.remaining(), 0);
     assert_eq!(view.scan_leftovers().unwrap(), 0);
 }
@@ -114,7 +118,10 @@ fn p4_replacing_case_or_composition_differing_file_replaces_in_place() {
         .unwrap()
         .items
         .iter()
-        .filter(|i| text(&i.name).eq_ignore_ascii_case("report.txt") || text(&i.name).to_ascii_lowercase().starts_with("report"))
+        .filter(|i| {
+            text(&i.name).eq_ignore_ascii_case("report.txt")
+                || text(&i.name).to_ascii_lowercase().starts_with("report")
+        })
         .map(|i| (text(&i.name), i.aliased))
         .collect();
     assert_eq!(items, vec![("report.txt".to_string(), false)]);
@@ -157,7 +164,8 @@ impl StorageFile for ShortWriteFile {
         self.inner.read_at(buf, pos)
     }
     fn write_at(&self, buf: &[u8], pos: u64) -> io::Result<usize> {
-        self.inner.write_at(&buf[..buf.len().min(self.max_write)], pos)
+        self.inner
+            .write_at(&buf[..buf.len().min(self.max_write)], pos)
     }
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.inner.set_len(len)
@@ -180,29 +188,55 @@ impl StorageFile for ShortWriteFile {
 }
 
 impl StorageBackend for CountingShortWriteStorage {
-    fn metadata(&self, p: &Path) -> io::Result<Metadata> { LocalStorage.metadata(p) }
-    fn symlink_metadata(&self, p: &Path) -> io::Result<Metadata> { LocalStorage.symlink_metadata(p) }
+    fn metadata(&self, p: &Path) -> io::Result<Metadata> {
+        LocalStorage.metadata(p)
+    }
+    fn symlink_metadata(&self, p: &Path) -> io::Result<Metadata> {
+        LocalStorage.symlink_metadata(p)
+    }
     fn read_dir(&self, p: &Path) -> io::Result<Vec<DirEntry>> {
         self.read_dirs.fetch_add(1, Ordering::SeqCst);
         LocalStorage.read_dir(p)
     }
-    fn create_dir(&self, p: &Path) -> io::Result<()> { LocalStorage.create_dir(p) }
-    fn create_dir_all(&self, p: &Path) -> io::Result<()> { LocalStorage.create_dir_all(p) }
-    fn remove_dir(&self, p: &Path) -> io::Result<()> { LocalStorage.remove_dir(p) }
-    fn remove_file(&self, p: &Path) -> io::Result<()> { LocalStorage.remove_file(p) }
-    fn remove_dir_all(&self, p: &Path) -> io::Result<()> { LocalStorage.remove_dir_all(p) }
-    fn rename(&self, f: &Path, t: &Path) -> io::Result<()> { LocalStorage.rename(f, t) }
-    fn rename_noreplace(&self, f: &Path, t: &Path) -> io::Result<()> { LocalStorage.rename_noreplace(f, t) }
-    fn copy(&self, f: &Path, t: &Path) -> io::Result<()> { LocalStorage.copy(f, t) }
+    fn create_dir(&self, p: &Path) -> io::Result<()> {
+        LocalStorage.create_dir(p)
+    }
+    fn create_dir_all(&self, p: &Path) -> io::Result<()> {
+        LocalStorage.create_dir_all(p)
+    }
+    fn remove_dir(&self, p: &Path) -> io::Result<()> {
+        LocalStorage.remove_dir(p)
+    }
+    fn remove_file(&self, p: &Path) -> io::Result<()> {
+        LocalStorage.remove_file(p)
+    }
+    fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
+        LocalStorage.remove_dir_all(p)
+    }
+    fn rename(&self, f: &Path, t: &Path) -> io::Result<()> {
+        LocalStorage.rename(f, t)
+    }
+    fn rename_noreplace(&self, f: &Path, t: &Path) -> io::Result<()> {
+        LocalStorage.rename_noreplace(f, t)
+    }
+    fn copy(&self, f: &Path, t: &Path) -> io::Result<()> {
+        LocalStorage.copy(f, t)
+    }
     fn open(&self, p: &Path, flags: OpenFlags) -> io::Result<Box<dyn StorageFile>> {
         Ok(Box::new(ShortWriteFile {
             inner: LocalStorage.open(p, flags)?,
             max_write: self.max_write,
         }))
     }
-    fn sync_dir(&self, p: &Path) -> io::Result<()> { LocalStorage.sync_dir(p) }
-    fn set_times(&self, p: &Path, t: FileTimes) -> io::Result<()> { LocalStorage.set_times(p, t) }
-    fn file_id(&self, p: &Path) -> io::Result<Option<FileId>> { LocalStorage.file_id(p) }
+    fn sync_dir(&self, p: &Path) -> io::Result<()> {
+        LocalStorage.sync_dir(p)
+    }
+    fn set_times(&self, p: &Path, t: FileTimes) -> io::Result<()> {
+        LocalStorage.set_times(p, t)
+    }
+    fn file_id(&self, p: &Path) -> io::Result<Option<FileId>> {
+        LocalStorage.file_id(p)
+    }
 }
 
 #[test]
@@ -213,7 +247,11 @@ fn p5_write_writes_all_bytes_even_when_storage_short_writes() {
         read_dirs: Arc::new(AtomicUsize::new(0)),
         max_write: 7,
     };
-    let view = open_view(dir.path(), Storage::new(backend), CryptoFsOptions::default());
+    let view = open_view(
+        dir.path(),
+        Storage::new(backend),
+        CryptoFsOptions::default(),
+    );
     let f = view.create_file(&wide("\\short.bin"), true).unwrap();
     let payload = vec![b'A'; 100];
     let n = view.write(&f, &payload, 0, false, false).unwrap();
@@ -232,7 +270,9 @@ fn p8_view_composes_new_file_dir_and_rename_names_to_nfc() {
     let d = view.create_dir(&wide("\\cafe\u{301}")).unwrap();
     assert_eq!(text(&d.node().path), "\\caf\u{e9}");
 
-    let f = view.create_file(&wide("\\caf\u{e9}\\re\u{301}sume\u{301}.txt"), true).unwrap();
+    let f = view
+        .create_file(&wide("\\caf\u{e9}\\re\u{301}sume\u{301}.txt"), true)
+        .unwrap();
     assert_eq!(text(&f.node().path), "\\caf\u{e9}\\r\u{e9}sum\u{e9}.txt");
     view.write(&f, b"hi", 0, false, false).unwrap();
     view.cleanup(&f).unwrap();
@@ -276,7 +316,11 @@ fn p12_300_creates_and_writes_keep_read_dir_count_constant() {
         read_dirs: read_dirs.clone(),
         max_write: usize::MAX,
     };
-    let view = open_view(dir.path(), Storage::new(backend), CryptoFsOptions::default());
+    let view = open_view(
+        dir.path(),
+        Storage::new(backend),
+        CryptoFsOptions::default(),
+    );
     let _folder = view.create_dir(&wide("\\bulk")).unwrap();
     let before = read_dirs.load(Ordering::SeqCst);
 

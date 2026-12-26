@@ -22,7 +22,10 @@ impl OpenCryptoFile {
 
     /// Sets times on request of the user; the modification time becomes the file's own.
     pub fn set_times(&mut self, times: FileTimes) -> io::Result<()> {
-        match (self.disk_path().map(std::path::Path::to_path_buf), self.writable) {
+        match (
+            self.disk_path().map(std::path::Path::to_path_buf),
+            self.writable,
+        ) {
             (_, true) => {
                 self.ensure_open()?;
                 self.file.set_times(times)?;

@@ -175,9 +175,9 @@ impl VaultView {
             create_new: true,
             truncate: false,
         };
-        let (entry, handle) = self
-            .fs
-            .create_file_in(parent.content(), &parent.path, &name, options)?;
+        let (entry, handle) =
+            self.fs
+                .create_file_in(parent.content(), &parent.path, &name, options)?;
         let item = Arc::new(Item {
             name: wide_name,
             aliased: false,
@@ -406,7 +406,10 @@ impl VaultView {
         self.close(open);
         deleted?;
         let parent = node.parent.content();
-        match self.fs.node_exists_exact(parent, &item.entry.cleartext_name) {
+        match self
+            .fs
+            .node_exists_exact(parent, &item.entry.cleartext_name)
+        {
             Ok(None) => self.listing_remove(&parent.path, &item.name),
             // Another device's file of that name is there now, or nobody can tell.
             _ => self.invalidate_dir(&parent.path),
@@ -440,7 +443,9 @@ impl VaultView {
 
         let mut simple_move = false;
         if same_folded {
-            if let Some(existing_node) = self.fs.node_exists_exact(dst_parent.content(), &dst_name)? {
+            if let Some(existing_node) =
+                self.fs.node_exists_exact(dst_parent.content(), &dst_name)?
+            {
                 if existing_node != src_item.entry.ciphertext_path {
                     return Err(denied("aliased twin exists at destination"));
                 }

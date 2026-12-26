@@ -283,9 +283,8 @@ impl FileSystemContext for Drive {
         info: &mut FileInfo,
     ) -> winfsp::Result<u32> {
         self.assert_writable()?;
-        let written = self.with(|view| {
-            view.write(&context.open, buffer, offset, write_to_eof, constrained_io)
-        })?;
+        let written = self
+            .with(|view| view.write(&context.open, buffer, offset, write_to_eof, constrained_io))?;
         self.describe(&context.open, info)?;
         Ok(written as u32)
     }

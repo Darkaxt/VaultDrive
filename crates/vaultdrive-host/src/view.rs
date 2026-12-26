@@ -232,7 +232,9 @@ impl VaultView {
 
     fn find_in(&self, dir: &Directory, name: &[u16]) -> io::Result<Option<Arc<Item>>> {
         let listing = self.listing(dir)?;
-        Ok(listing.position(name).map(|i| self.with_live_attrs(&listing.items[i])))
+        Ok(listing
+            .position(name)
+            .map(|i| self.with_live_attrs(&listing.items[i])))
     }
 
     fn enter(&self, parent: &Directory, item: &Item) -> io::Result<Directory> {

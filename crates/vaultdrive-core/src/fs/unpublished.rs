@@ -119,15 +119,11 @@ impl Unpublished {
     }
 
     pub fn track_staged(&self, path: &Path) {
-        super::lock(&self.state)
-            .own_staged
-            .insert(normalize(path));
+        super::lock(&self.state).own_staged.insert(normalize(path));
     }
 
     pub fn untrack_staged(&self, path: &Path) {
-        super::lock(&self.state)
-            .own_staged
-            .remove(&normalize(path));
+        super::lock(&self.state).own_staged.remove(&normalize(path));
     }
 
     pub fn is_own_staged(&self, path: &Path) -> bool {
@@ -235,11 +231,7 @@ pub(crate) fn publish_staged(
     publish_with_conflict_name(storage, mapper, events, entry)
 }
 
-fn try_publish_to(
-    storage: &Storage,
-    staged: &Path,
-    target: &CiphertextFilePath,
-) -> io::Result<()> {
+fn try_publish_to(storage: &Storage, staged: &Path, target: &CiphertextFilePath) -> io::Result<()> {
     if !target.is_shortened() {
         return storage.rename_noreplace(staged, target.file_path());
     }
@@ -273,8 +265,11 @@ fn publish_with_conflict_name(
     };
     for i in 1..10 {
         let candidate_name = format!("{base_prefix} ({i}){ext}");
-        let candidate =
-            mapper.ciphertext_file_path_in(&entry.parent_dir, &entry.parent_dir_id, &candidate_name);
+        let candidate = mapper.ciphertext_file_path_in(
+            &entry.parent_dir,
+            &entry.parent_dir_id,
+            &candidate_name,
+        );
         match try_publish_to(storage, &entry.staged_path, &candidate) {
             Ok(()) => {
                 let _ = storage.sync_dir(&entry.parent_dir);

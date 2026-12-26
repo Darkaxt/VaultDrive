@@ -615,7 +615,9 @@ impl CryptoFs {
             let s = self.mapper.ciphertext_file_path(src)?;
             let src_parent = self.mapper.ciphertext_dir(&sp)?;
             let dst_parent = self.mapper.ciphertext_dir(&dp)?;
-            let d = self.mapper.ciphertext_file_path_in(&dst_parent.path, &dst_parent.dir_id, dn);
+            let d = self
+                .mapper
+                .ciphertext_file_path_in(&dst_parent.path, &dst_parent.dir_id, dn);
             let dst_type = self.node_type_at(&d, &dst.to_string())?;
             return self.rename_file_node(
                 &src_parent,

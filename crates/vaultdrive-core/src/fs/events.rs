@@ -140,11 +140,7 @@ impl fmt::Display for FilesystemEvent {
                 )
             }
             FilesystemEvent::LeftoverTempFile { ciphertext_path } => {
-                write!(
-                    f,
-                    "leftover temporary file {}",
-                    ciphertext_path.display()
-                )
+                write!(f, "leftover temporary file {}", ciphertext_path.display())
             }
             FilesystemEvent::SaveFailed {
                 ciphertext_path,

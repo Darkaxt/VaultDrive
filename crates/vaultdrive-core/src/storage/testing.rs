@@ -77,7 +77,10 @@ impl Faults {
 
     fn mark_durable(&self, real: &Path) {
         if let Ok(bytes) = std::fs::read(real) {
-            self.durable.lock().unwrap().insert(real.to_path_buf(), bytes);
+            self.durable
+                .lock()
+                .unwrap()
+                .insert(real.to_path_buf(), bytes);
         }
     }
 
@@ -241,7 +244,9 @@ impl StorageBackend for TestStorage {
                 if guard.as_ref().is_some_and(|(p, _)| p == parent) {
                     let (_, bytes) = guard.take().unwrap();
                     let _ = std::fs::write(
-                        t.parent().unwrap().join(crate::constants::CONTENTS_FILE_NAME),
+                        t.parent()
+                            .unwrap()
+                            .join(crate::constants::CONTENTS_FILE_NAME),
                         bytes,
                     );
                 }

@@ -65,7 +65,10 @@ fn d2_publish_resolves_conflict_when_real_name_appeared_meanwhile() {
 
     // Original synced file is untouched; ours got a conflict name and emitted ConflictResolved.
     assert_eq!(fs.read_file(&p).unwrap(), b"phone version");
-    assert_eq!(fs.read_file(&path("/report (1).txt")).unwrap(), b"local version");
+    assert_eq!(
+        fs.read_file(&path("/report (1).txt")).unwrap(),
+        b"local version"
+    );
     assert!(events.take().iter().any(|e| matches!(
         e,
         FilesystemEvent::ConflictResolved { resolved_cleartext_path, .. }
@@ -79,32 +82,42 @@ fn d3_rename_replace_and_delete_unpublished_files() {
     fs.create_dir(&path("/sub")).unwrap();
 
     // Rename unpublished in same dir: table entry changes, same `.vdtmp` stays.
-    let h = fs.open_file(&path("/a.txt"), OpenOptions::write_new()).unwrap();
+    let h = fs
+        .open_file(&path("/a.txt"), OpenOptions::write_new())
+        .unwrap();
     h.write_all_at(b"draft", 0).unwrap();
     let staged1 = fs.ciphertext_path(&path("/a.txt")).unwrap();
     fs.rename(&path("/a.txt"), &path("/b.txt"), false).unwrap();
     assert_eq!(fs.ciphertext_path(&path("/b.txt")).unwrap(), staged1);
 
     // Move unpublished across directories: `.vdtmp` moves to destination content dir.
-    fs.rename(&path("/b.txt"), &path("/sub/b.txt"), false).unwrap();
+    fs.rename(&path("/b.txt"), &path("/sub/b.txt"), false)
+        .unwrap();
     let staged2 = fs.ciphertext_path(&path("/sub/b.txt")).unwrap();
     assert_ne!(staged1, staged2);
     assert!(!staged1.exists() && staged2.exists());
 
     // Replace existing file by unpublished: publishes atomically.
-    fs.write_file(&path("/sub/target.txt"), b"old", false).unwrap();
-    fs.rename(&path("/sub/b.txt"), &path("/sub/target.txt"), true).unwrap();
+    fs.write_file(&path("/sub/target.txt"), b"old", false)
+        .unwrap();
+    fs.rename(&path("/sub/b.txt"), &path("/sub/target.txt"), true)
+        .unwrap();
     assert!(!staged2.exists());
     assert_eq!(fs.read_file(&path("/sub/target.txt")).unwrap(), b"draft");
     h.close().unwrap();
 
     // Delete unpublished file: removes `.vdtmp`.
-    let d = fs.open_file(&path("/temp.txt"), OpenOptions::write_new()).unwrap();
+    let d = fs
+        .open_file(&path("/temp.txt"), OpenOptions::write_new())
+        .unwrap();
     d.write_all_at(b"discard", 0).unwrap();
     let temp_staged = fs.ciphertext_path(&path("/temp.txt")).unwrap();
     fs.delete(&path("/temp.txt")).unwrap();
     assert!(!temp_staged.exists());
-    assert_eq!(fs.metadata(&path("/temp.txt")).unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        fs.metadata(&path("/temp.txt")).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
     d.close().unwrap();
 }
 
@@ -120,7 +133,9 @@ fn d4_leftover_scan_finds_foreign_vdtmp_and_ignores_active_ones() {
             ..Default::default()
         },
     );
-    let active = fs.open_file(&path("/active.txt"), OpenOptions::write_new()).unwrap();
+    let active = fs
+        .open_file(&path("/active.txt"), OpenOptions::write_new())
+        .unwrap();
     active.write_all_at(b"live", 0).unwrap();
 
     let foreign = fs.root_directory().path.join(".deadbeef.vdtmp");
@@ -145,7 +160,9 @@ fn d5_d6_write_list_records_before_change_and_clears_after_sync() {
 
     // Failing write-list refuses any change.
     list.fail_adds.store(true, Ordering::SeqCst);
-    let h = fs.open_file(&path("/doc.txt"), OpenOptions::read_write()).unwrap();
+    let h = fs
+        .open_file(&path("/doc.txt"), OpenOptions::read_write())
+        .unwrap();
     assert!(h.write_at(b"v2", 0).is_err());
     assert!(list.is_empty());
 
@@ -174,7 +191,9 @@ fn d7_node_operations_work_on_non_nfc_names() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].cleartext_name, decomposed);
 
-    let rw = fs.open_entry_with(&listed[0], OpenOptions::read_write()).unwrap();
+    let rw = fs
+        .open_entry_with(&listed[0], OpenOptions::read_write())
+        .unwrap();
     rw.write_all_at(b"v2!", 0).unwrap();
     assert_eq!(fs.entry_metadata(&listed[0]).unwrap().size, 3);
     rw.close().unwrap();
@@ -189,14 +208,25 @@ fn d7_node_operations_work_on_non_nfc_names() {
         .unwrap();
     assert_eq!(dir_entry.cleartext_name, "caf\u{e9}");
     let sub = fs.directory_of(&dir_entry).unwrap();
-    fs.rename_entry(&root, &listed[0], &sub, &path("/caf\u{e9}"), decomposed, false)
-        .unwrap();
+    fs.rename_entry(
+        &root,
+        &listed[0],
+        &sub,
+        &path("/caf\u{e9}"),
+        decomposed,
+        false,
+    )
+    .unwrap();
     let sub_entries = fs.read_directory(&sub, &path("/caf\u{e9}")).unwrap();
     assert_eq!(sub_entries.len(), 1);
     assert_eq!(sub_entries[0].cleartext_name, "r\u{e9}sum\u{e9}.txt");
-    fs.delete_entry(&sub_entries[0], &path("/caf\u{e9}")).unwrap();
+    fs.delete_entry(&sub_entries[0], &path("/caf\u{e9}"))
+        .unwrap();
     fs.delete_entry(&dir_entry, &CleartextPath::root()).unwrap();
-    assert!(fs.read_directory(&root, &CleartextPath::root()).unwrap().is_empty());
+    assert!(fs
+        .read_directory(&root, &CleartextPath::root())
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -232,16 +262,25 @@ fn power_cut_mid_write_preserves_closed_files_and_health() {
     });
     // Baseline files that must survive untouched.
     fs.create_dir(&path("/keep")).unwrap();
-    fs.write_file(&path("/keep/safe.txt"), b"safe content", false).unwrap();
-    fs.write_file(&path("/overwrite.bin"), &vec![1u8; 70_000], false).unwrap();
-    fs.write_file(&path("/middle.bin"), &vec![2u8; 100_000], false).unwrap();
+    fs.write_file(&path("/keep/safe.txt"), b"safe content", false)
+        .unwrap();
+    fs.write_file(&path("/overwrite.bin"), &vec![1u8; 70_000], false)
+        .unwrap();
+    fs.write_file(&path("/middle.bin"), &vec![2u8; 100_000], false)
+        .unwrap();
 
     // Start writing: a large new file, an overwritten file, and a middle edit.
-    let new_h = fs.open_file(&path("/new-large.bin"), OpenOptions::write_new()).unwrap();
+    let new_h = fs
+        .open_file(&path("/new-large.bin"), OpenOptions::write_new())
+        .unwrap();
     new_h.write_all_at(&vec![9u8; 80_000], 0).unwrap();
-    let over_h = fs.open_file(&path("/overwrite.bin"), OpenOptions::write_truncate()).unwrap();
+    let over_h = fs
+        .open_file(&path("/overwrite.bin"), OpenOptions::write_truncate())
+        .unwrap();
     over_h.write_all_at(&vec![3u8; 40_000], 0).unwrap();
-    let mid_h = fs.open_file(&path("/middle.bin"), OpenOptions::read_write()).unwrap();
+    let mid_h = fs
+        .open_file(&path("/middle.bin"), OpenOptions::read_write())
+        .unwrap();
     mid_h.write_all_at(&vec![4u8; 32_768], 32_768).unwrap();
 
     // All three in-flight writes are on the write list before power cut.
@@ -253,7 +292,10 @@ fn power_cut_mid_write_preserves_closed_files_and_health() {
 
     // Reopen vault: safe files intact, new partial file has NO real name, health is clean.
     let fs2 = reopen(dir.path());
-    assert_eq!(fs2.read_file(&path("/keep/safe.txt")).unwrap(), b"safe content");
+    assert_eq!(
+        fs2.read_file(&path("/keep/safe.txt")).unwrap(),
+        b"safe content"
+    );
     assert_eq!(
         fs2.metadata(&path("/new-large.bin")).unwrap_err().kind(),
         io::ErrorKind::NotFound,
@@ -301,7 +343,11 @@ fn p3_reopening_after_cleanup_detects_replaced_file_on_write_and_read() {
     w.cleanup().unwrap();
     replace_on_disk(&fs, &p, b"foreign");
     assert!(w.write_at(b"second", 0).is_err());
-    assert_eq!(fs.read_file(&p).unwrap(), b"foreign", "foreign file untouched");
+    assert_eq!(
+        fs.read_file(&p).unwrap(),
+        b"foreign",
+        "foreign file untouched"
+    );
     let _ = w.close();
 
     // Same for a read after cleanup + replacement.
@@ -364,13 +410,19 @@ fn p9_failed_publish_reports_save_failed_and_keeps_file_on_write_list() {
         write_list: list.clone(),
         ..Default::default()
     });
-    let h = fs.open_file(&path("/stuck.txt"), OpenOptions::write_new()).unwrap();
+    let h = fs
+        .open_file(&path("/stuck.txt"), OpenOptions::write_new())
+        .unwrap();
     h.write_all_at(b"data", 0).unwrap();
     faults.fail_renames.store(true, Ordering::SeqCst);
     assert!(h.cleanup().is_err());
     assert!(events.kinds().contains(&"SAVE_FAILED"));
     assert_eq!(list.snapshot().len(), 1, "stays on write list");
-    assert_eq!(fs.read_dir(&CleartextPath::root()).unwrap().len(), 1, "still visible while open");
+    assert_eq!(
+        fs.read_dir(&CleartextPath::root()).unwrap().len(),
+        1,
+        "still visible while open"
+    );
     faults.fail_renames.store(false, Ordering::SeqCst);
     let _ = h.close();
 }

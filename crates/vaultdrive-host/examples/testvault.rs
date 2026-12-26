@@ -14,7 +14,11 @@ const DECOMPOSED: &str = "re\u{301}sume\u{301}.txt";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let clean = args.iter().position(|a| a == "--clean").map(|i| args.remove(i)).is_some();
+    let clean = args
+        .iter()
+        .position(|a| a == "--clean")
+        .map(|i| args.remove(i))
+        .is_some();
     let [vault, password, source] = args.as_slice() else {
         return Err("expected: [--clean] NEW_VAULT PASSWORD SOURCE_FOLDER".into());
     };

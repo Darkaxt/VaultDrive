@@ -433,8 +433,16 @@ fn d9_aliased_entries_refuse_changes_while_inside_aliased_folder_works() {
         fs.create_dir(&odd.join("dir:").unwrap()).unwrap();
     });
     let listed = names(&view, "\\odd");
-    let aliased_file = &listed.iter().find(|(n, a)| *a && n.starts_with("a_b")).unwrap().0;
-    let aliased_dir = &listed.iter().find(|(n, a)| *a && n.starts_with("dir_")).unwrap().0;
+    let aliased_file = &listed
+        .iter()
+        .find(|(n, a)| *a && n.starts_with("a_b"))
+        .unwrap()
+        .0;
+    let aliased_dir = &listed
+        .iter()
+        .find(|(n, a)| *a && n.starts_with("dir_"))
+        .unwrap()
+        .0;
 
     let open = OpenNode::from(node(&view, &format!("\\odd\\{aliased_file}")));
     assert_eq!(
@@ -488,7 +496,10 @@ fn d9_aliased_entries_refuse_changes_while_inside_aliased_folder_works() {
     let moved_to = format!("\\odd\\{aliased_dir}\\renamed.txt");
     view.rename(&moved_from, &wide(&moved_to), false).unwrap();
     view.delete(&moved_from).unwrap();
-    assert!(matches!(view.find(&wide(&moved_to)).unwrap(), Found::NoSuchName));
+    assert!(matches!(
+        view.find(&wide(&moved_to)).unwrap(),
+        Found::NoSuchName
+    ));
 }
 
 #[test]
@@ -502,12 +513,18 @@ fn d9_file_links_write_through_and_rename_or_delete_the_link_itself() {
 
     let link2 = OpenNode::from(node(&view, "\\relative-link"));
     view.rename(&link2, &wide("\\moved-link"), false).unwrap();
-    assert!(matches!(view.find(&wide("\\relative-link")).unwrap(), Found::NoSuchName));
+    assert!(matches!(
+        view.find(&wide("\\relative-link")).unwrap(),
+        Found::NoSuchName
+    ));
     assert!(text_of(&view, "\\moved-link").starts_with("updated"));
     // also when the contents were read through it before
     view.read(&link2, &mut [0; 4], 0).unwrap();
     view.delete(&link2).unwrap();
-    assert!(matches!(view.find(&wide("\\moved-link")).unwrap(), Found::NoSuchName));
+    assert!(matches!(
+        view.find(&wide("\\moved-link")).unwrap(),
+        Found::NoSuchName
+    ));
     assert!(text_of(&view, "\\target.txt").starts_with("updated"));
 }
 
@@ -546,7 +563,9 @@ fn d7_d10_create_rename_truncate_delete_and_decomposed_names() {
         fs.write_file(&CleartextPath::parse("/stand-in"), b"old", false)
             .unwrap();
         let root = fs.root_directory();
-        let from = fs.ciphertext_path(&CleartextPath::parse("/stand-in")).unwrap();
+        let from = fs
+            .ciphertext_path(&CleartextPath::parse("/stand-in"))
+            .unwrap();
         let name = fs.mapper().ciphertext_file_name(&root.dir_id, DECOMPOSED);
         std::fs::rename(from, root.path.join(name)).unwrap();
     });

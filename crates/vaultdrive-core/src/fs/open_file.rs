@@ -544,7 +544,11 @@ impl OpenCryptoFile {
         Ok(written as usize)
     }
 
-    fn write_internal(&mut self, mut src: write_safety::ByteSource<'_>, position: u64) -> io::Result<u64> {
+    fn write_internal(
+        &mut self,
+        mut src: write_safety::ByteSource<'_>,
+        position: u64,
+    ) -> io::Result<u64> {
         self.changed = true;
         self.write_header_if_needed()?;
         let chunk_size = self.cryptor.file_content_cryptor().cleartext_chunk_size();

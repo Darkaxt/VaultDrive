@@ -8,7 +8,9 @@ use crate::constants::{
 };
 use crate::fs::attrs::{attributes_from, attributes_of, FileAttributes};
 use crate::fs::events::FilesystemEvent;
-use crate::fs::long_names::{inflate, remove_empty_c9s_dir, remove_empty_dir_node, DeflatedFileName};
+use crate::fs::long_names::{
+    inflate, remove_empty_c9s_dir, remove_empty_dir_node, DeflatedFileName,
+};
 use crate::fs::path::child_display;
 use crate::fs::unpublished::{normalize, UnpublishedEntry};
 use crate::fs::{
@@ -217,8 +219,8 @@ impl CryptoFs {
         let file_path = ciphertext.file_path();
         let display = child_display(shown_parent, name);
         let exists_unpublished = self.unpublished.contains(&file_path);
-        let exists_on_disk = !exists_unpublished
-            && self.storage.symlink_metadata(ciphertext.raw_path()).is_ok();
+        let exists_on_disk =
+            !exists_unpublished && self.storage.symlink_metadata(ciphertext.raw_path()).is_ok();
 
         if exists_unpublished || exists_on_disk {
             if options.create_new {
@@ -381,10 +383,9 @@ impl CryptoFs {
                 let dir = self.directory_of(entry)?;
                 self.storage.set_times(dir.path, times)
             }
-            CiphertextFileType::Symlink => {
-                self.open_files
-                    .set_times(&entry.ciphertext_path.join(SYMLINK_FILE_NAME), times)
-            }
+            CiphertextFileType::Symlink => self
+                .open_files
+                .set_times(&entry.ciphertext_path.join(SYMLINK_FILE_NAME), times),
             CiphertextFileType::File => {
                 let file_path = entry_file_path(&entry.ciphertext_path);
                 self.open_files.set_times(&file_path, times)
@@ -428,12 +429,20 @@ impl CryptoFs {
                 dst_type,
                 replace_existing,
             ),
-            CiphertextFileType::Symlink => {
-                self.rename_symlink_node(&entry.ciphertext_path, &d, dst_type, &dst_display, replace_existing)
-            }
-            CiphertextFileType::Directory => {
-                self.rename_dir_node(&entry.ciphertext_path, &d, dst_type, &dst_display, replace_existing)
-            }
+            CiphertextFileType::Symlink => self.rename_symlink_node(
+                &entry.ciphertext_path,
+                &d,
+                dst_type,
+                &dst_display,
+                replace_existing,
+            ),
+            CiphertextFileType::Directory => self.rename_dir_node(
+                &entry.ciphertext_path,
+                &d,
+                dst_type,
+                &dst_display,
+                replace_existing,
+            ),
         }
     }
 
@@ -507,7 +516,9 @@ impl CryptoFs {
         } else if node.is_shortened() && exists(node.file_path()) {
             Ok(Some(CiphertextFileType::File))
         } else {
-            Err(fs::invalid_data(format!("{display}: broken ciphertext node")))
+            Err(fs::invalid_data(format!(
+                "{display}: broken ciphertext node"
+            )))
         }
     }
 
@@ -543,13 +554,19 @@ impl CryptoFs {
             &dst_display,
             replace_existing,
             || {
-                self.put_file_node(d, dst_type, &dst_display, replace_existing, |target, rep| {
-                    if rep {
-                        self.storage.rename(&src_file, target)
-                    } else {
-                        self.storage.rename_noreplace(&src_file, target)
-                    }
-                })
+                self.put_file_node(
+                    d,
+                    dst_type,
+                    &dst_display,
+                    replace_existing,
+                    |target, rep| {
+                        if rep {
+                            self.storage.rename(&src_file, target)
+                        } else {
+                            self.storage.rename_noreplace(&src_file, target)
+                        }
+                    },
+                )
             },
         )?;
         if is_shortened_node(src_raw) {
@@ -613,7 +630,9 @@ impl CryptoFs {
         } else {
             PathBuf::new() // filled from existing entry in `move_unpublished`
         };
-        let encrypted = self.mapper.ciphertext_file_name(&dst_parent.dir_id, dst_name);
+        let encrypted = self
+            .mapper
+            .ciphertext_file_name(&dst_parent.dir_id, dst_name);
         let new_entry = UnpublishedEntry {
             parent_dir: normalize(&dst_parent.path),
             parent_dir_id: dst_parent.dir_id.clone(),
