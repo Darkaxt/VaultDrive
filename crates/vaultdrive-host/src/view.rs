@@ -88,7 +88,7 @@ impl Item {
 }
 
 /// A directory as it was at one moment, sorted by name.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Listing {
     pub items: Vec<Arc<Item>>,
     index: NameIndex,
@@ -232,7 +232,7 @@ impl VaultView {
 
     fn find_in(&self, dir: &Directory, name: &[u16]) -> io::Result<Option<Arc<Item>>> {
         let listing = self.listing(dir)?;
-        Ok(listing.position(name).map(|i| listing.items[i].clone()))
+        Ok(listing.position(name).map(|i| self.with_live_attrs(&listing.items[i])))
     }
 
     fn enter(&self, parent: &Directory, item: &Item) -> io::Result<Directory> {
@@ -247,12 +247,63 @@ impl VaultView {
         })
     }
 
-    /// The entries of a directory.
+    /// The entries of a directory, overlaid with live size and mtime of open files (D12, Point 12).
     pub fn list(&self, node: &Node) -> io::Result<Arc<Listing>> {
-        match &node.item {
-            None => self.listing(&self.root),
-            Some(item) => self.listing(&self.enter(&node.parent, item)?),
+        let listing = match &node.item {
+            None => self.listing(&self.root)?,
+            Some(item) => self.listing(&self.enter(&node.parent, item)?)?,
+        };
+        if self.open_files() == 0 {
+            return Ok(listing);
         }
+        let mut changed = false;
+        let items: Vec<Arc<Item>> = listing
+            .items
+            .iter()
+            .map(|item| {
+                let live = self.with_live_attrs(item);
+                if !Arc::ptr_eq(&live, item) {
+                    changed = true;
+                }
+                live
+            })
+            .collect();
+        if !changed {
+            return Ok(listing);
+        }
+        Ok(Arc::new(Listing {
+            items,
+            index: listing.index.clone(),
+        }))
+    }
+
+    /// Overlays live size and mtime from the core's open-file table without touching storage.
+    fn with_live_attrs(&self, item: &Arc<Item>) -> Arc<Item> {
+        let target = match item.link {
+            None => &item.entry,
+            Some(LinkTarget::File) => match &item.target {
+                Some(t) => t,
+                None => return item.clone(),
+            },
+            Some(_) => return item.clone(),
+        };
+        let Some((size, modified)) = self.fs.open_file_attrs(target) else {
+            return item.clone();
+        };
+        if size == item.attributes.size && modified == item.attributes.modified {
+            return item.clone();
+        }
+        let mut attrs = item.attributes.clone();
+        attrs.size = size;
+        attrs.modified = modified;
+        Arc::new(Item {
+            name: item.name.clone(),
+            aliased: item.aliased,
+            attributes: attrs,
+            link: item.link,
+            entry: item.entry.clone(),
+            target: item.target.clone(),
+        })
     }
 
     fn listing(&self, dir: &Directory) -> io::Result<Arc<Listing>> {

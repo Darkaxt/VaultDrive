@@ -15,13 +15,13 @@ import threading, time
 ap = argparse.ArgumentParser()
 for name in ("host", "testvault", "work"):
     ap.add_argument("--" + name, required=True)
-for name in ("place", "drive", "spare"):
+for name in ("place", "drive", "spare", "keep-vault"):
     ap.add_argument("--" + name)
 ap.add_argument("--strict", action="store_true")
 ap.add_argument("--measure-only", action="store_true")
 args = ap.parse_args()
 
-PASSWORD = "only for this test"
+PASSWORD = "test-password-123"
 MIB = 1 << 20
 LARGE = 128 * MIB
 work = pathlib.Path(args.work).resolve()
@@ -311,20 +311,41 @@ def check_writes():
         refused("delete aliased entry", lambda: os.remove(f"{root}odd\\{aliased}"))
         refused("rename aliased entry",
                 lambda: os.rename(f"{root}odd\\{aliased}", f"{root}odd\\renamed.txt"))
+        # Delete and recreate the same name 50 times (also with a second handle closed just before).
+        recreate_path = root + "stage4_work\\recreate.bin"
+        recreate_ok = True
+        for i in range(50):
+            payload = f"round-{i:02}".encode()
+            with open(recreate_path, "wb") as f:
+                f.write(payload)
+            second = open(recreate_path, "rb")
+            second.read(4)
+            second.close()
+            os.remove(recreate_path)
+            with open(recreate_path, "wb") as f:
+                f.write(payload + b"!")
+            if read(recreate_path) != payload + b"!":
+                recreate_ok = False
+                break
+            os.remove(recreate_path)
+        check("delete and recreate same name 50 times", recreate_ok)
         host.tell("lock")
         check("locked after write checks", host.end() == 0)
 
-    # Kill mid-write: large new file, overwritten file, middle edit.
+    if args.keep_vault:
+        save_interop_vault(pathlib.Path(args.keep_vault))
+
+    # Kill mid-write: large new file, overwritten file, middle edit (full 32 KiB block).
     with Host(vault, read_only=False) as host:
         (pathlib.Path(root) / "kill_over.bin").write_bytes(b"O" * 100_000)
-        (pathlib.Path(root) / "kill_mid.bin").write_bytes(b"M" * 100_000)
+        (pathlib.Path(root) / "kill_mid.bin").write_bytes(b"M" * (3 * 32_768))
         f_new = open(root + "kill_new.bin", "wb", buffering=0)
         f_new.write(b"N" * 80_000)
         f_over = open(root + "kill_over.bin", "wb", buffering=0)
         f_over.write(b"X" * 40_000)
         f_mid = open(root + "kill_mid.bin", "r+b", buffering=0)
         f_mid.seek(32_768)
-        f_mid.write(b"Z" * 16_384)
+        f_mid.write(b"Z" * 32_768)
         host.process.kill()
         host.end()
         for f in (f_new, f_over, f_mid):
@@ -340,8 +361,69 @@ def check_writes():
               not os.path.exists(root + "kill_new.bin"))
         check("untouched files intact after kill",
               read(root + "stage4_work\\over.txt") == b"atomic save v2")
+        # Both modified files open; every 32 KiB block of kill_mid.bin is wholly old or wholly new.
+        over_data = read(root + "kill_over.bin")
+        mid_data = read(root + "kill_mid.bin")
+        blocks_ok = (len(mid_data) == 3 * 32_768 and all(
+            mid_data[off:off + 32_768] in (b"M" * 32_768, b"Z" * 32_768)
+            for off in range(0, len(mid_data), 32_768)
+        ))
+        check("kill_over.bin and kill_mid.bin readable with whole blocks",
+              len(over_data) > 0 and blocks_ok)
+        # Wait briefly for background leftover scan to finish and report LEFTOVER_TEMP_FILE.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and "event: LEFTOVER_TEMP_FILE" not in host.errors:
+            time.sleep(0.1)
+        has_vdtmp = any(vault.rglob("*.vdtmp"))
+        check("leftover .vdtmp kept and reported",
+              has_vdtmp and "event: LEFTOVER_TEMP_FILE" in host.errors, host.errors)
         host.tell("lock")
         check("locked after kill recovery", host.end() == 0)
+
+
+def save_interop_vault(keep_dir):
+    """Creates a clean vault, runs write_workload through the drive, and saves it + expected.json
+    in the layout that `Gen accept` in tools/fixture-gen reads."""
+    empty_src = work / "interop_empty"
+    empty_src.mkdir(exist_ok=True)
+    clean_vault = place / "interop_vault"
+    subprocess.run(
+        [args.testvault, "--clean", str(clean_vault), PASSWORD, str(empty_src)],
+        check=True,
+    )
+    with Host(clean_vault, read_only=False) as host:
+        write_workload(root)
+        expected = expected_json_entries(root)
+        host.tell("lock")
+        check("locked interop vault", host.end() == 0)
+    out = keep_dir / "drive"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    shutil.copytree(clean_vault, out / "vault")
+    (out / "expected.json").write_text(json.dumps(expected, indent=2), encoding="utf-8")
+
+
+def expected_json_entries(top):
+    entries = []
+    for folder, dirs, files in os.walk(top):
+        rel_dir = os.path.relpath(folder, top)
+        for name in dirs:
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            entries.append({"path": "/" + rel.replace("\\", "/"), "type": "dir"})
+        for name in files:
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            full = os.path.join(folder, name)
+            with open(full, "rb") as f:
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
+            entries.append({
+                "path": "/" + rel.replace("\\", "/"),
+                "type": "file",
+                "size": os.path.getsize(full),
+                "sha256": digest,
+            })
+    entries.sort(key=lambda e: e["path"])
+    return entries
 
 
 def measure_writes():
@@ -349,8 +431,21 @@ def measure_writes():
         d = pathlib.Path(folder) / "bench_small"
         d.mkdir(exist_ok=True)
         payload = b"x" * 4096
-        for i in range(200):
+        times = []
+        for i in range(500):
+            t0 = time.perf_counter()
             (d / f"f{i:03}.bin").write_bytes(payload)
+            times.append(time.perf_counter() - t0)
+        return sum(times), sum(times[:100]) / 100 * 1000, sum(times[-100:]) / 100 * 1000
+
+    def write_1000_open(folder):
+        p = pathlib.Path(folder) / "bench_1000_writes.bin"
+        block = b"w" * 4096
+        t0 = time.perf_counter()
+        with open(p, "wb", buffering=0) as f:
+            for _ in range(1000):
+                f.write(block)
+        return time.perf_counter() - t0
 
     def write_large(folder):
         p = pathlib.Path(folder) / "bench_large.bin"
@@ -361,14 +456,18 @@ def measure_writes():
 
     plain_bench = place / "plain_bench"
     plain_bench.mkdir(exist_ok=True)
-    p_small = timed(write_small, plain_bench)
+    p_tot, p_first, p_last = write_small(plain_bench)
+    p_1k = write_1000_open(plain_bench)
     p_large = 64 / timed(write_large, plain_bench)
     with Host(vault, read_only=False) as host:
-        v_small = timed(write_small, root)
+        v_tot, v_first, v_last = write_small(root)
+        v_1k = write_1000_open(root)
         v_large = 64 / timed(write_large, root)
         host.tell("lock")
         check("locked after write benchmark", host.end() == 0)
-    print(f"     write 200x4KiB: plain {p_small:.2f} s, vault {v_small:.2f} s")
+    print(f"     write 500x4KiB: plain {p_tot:.2f} s ({p_first:.2f}/{p_last:.2f} ms first/last 100), "
+          f"vault {v_tot:.2f} s ({v_first:.2f}/{v_last:.2f} ms first/last 100)")
+    print(f"     1000x4KiB open writes: plain {p_1k * 1000:.1f} ms, vault {v_1k * 1000:.1f} ms")
     print(f"     write 64 MiB:   plain {p_large:.0f} MiB/s, vault {v_large:.0f} MiB/s")
 
 
@@ -394,9 +493,14 @@ def check_locks():
         except OSError:
             pass
         check("the drive is gone", not os.path.exists(root))
-        # Kinds only: names from the vault must not get into anybody's log.
-        check("nothing but kinds of events was said", all(
-            e.startswith("event: ") and " " not in e[7:] for e in host.errors), host.errors)
+        # Kinds (and optional numeric count) only: names from the vault must not get into a log.
+        def is_safe_event(line):
+            parts = line.split()
+            return (len(parts) == 2 and parts[0] == "event:") or (
+                len(parts) == 3 and parts[0] == "event:" and parts[2].isdigit()
+            )
+        check("nothing but kinds of events was said",
+              all(is_safe_event(e) for e in host.errors), host.errors)
     with Host(vault, read_only=True) as host:
         host.process.stdin.close()
         check("locked when the input ends", host.end() == 0 and not os.path.exists(root))

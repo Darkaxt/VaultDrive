@@ -349,8 +349,16 @@ impl FileSystemContext for Drive {
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
         if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
-            let _ = self.session.with(|view| view.delete(&context.open));
+            if let Err(e) = self.session.with(|view| view.delete(&context.open)) {
+                if e.kind() != io::ErrorKind::NotConnected {
+                    let _ = self.session.with(|view| {
+                        view.report_delete_failed(&context.open, &e);
+                        Ok(())
+                    });
+                }
+            }
         } else {
+            // Core `sync_and_publish` emits `SaveFailed` on any flush/sync/publish error.
             let _ = self.session.with(|view| view.cleanup(&context.open));
         }
     }

@@ -7,7 +7,7 @@
 #[cfg(windows)]
 mod app {
     use clap::{Parser, Subcommand};
-    use std::collections::HashSet;
+    use std::collections::HashMap;
     use std::io::{self, IsTerminal, Read, Write};
     use std::os::windows::io::AsHandle;
     use std::path::{Path, PathBuf};
@@ -129,8 +129,13 @@ mod app {
         let (host_write_list, check_on_unlock): (Option<Arc<HostWriteList>>, usize) = if read_only {
             (None, 0)
         } else {
-            let (list, check) = HostWriteList::open(vault)
-                .map_err(|e| Failure(MOUNT_FAILED, format!("cannot open write list: {e}")))?;
+            let (list, check) = HostWriteList::open(vault).map_err(|e| {
+                if e.kind() == io::ErrorKind::ResourceBusy {
+                    Failure(MOUNT_FAILED, e.to_string())
+                } else {
+                    Failure(MOUNT_FAILED, format!("cannot open write list: {e}"))
+                }
+            })?;
             (Some(Arc::new(list)), check)
         };
         let write_list: Arc<dyn WriteList> = match &host_write_list {
@@ -258,14 +263,23 @@ mod app {
         }
     }
 
-    /// Prints the kind of each event once. What it is about would put names from the vault where
-    /// they do not belong.
+    /// Prints event kinds (and counts for save/delete failures). No names from the vault ever go
+    /// to stderr (Point 9).
     fn report_events() -> EventSink {
-        let seen = Mutex::new(HashSet::new());
+        let counts: Mutex<HashMap<&'static str, usize>> = Mutex::default();
         Arc::new(move |event: FilesystemEvent| {
-            let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-            if seen.insert(event.kind()) {
-                complain(&format!("event: {}", event.kind()));
+            let kind = event.kind();
+            let mut map = counts.lock().unwrap_or_else(|e| e.into_inner());
+            let count = map.entry(kind).or_insert(0);
+            *count += 1;
+            match event {
+                FilesystemEvent::SaveFailed { .. } | FilesystemEvent::DeleteFailed { .. } => {
+                    complain(&format!("event: {kind} {count}"));
+                }
+                _ if *count == 1 => {
+                    complain(&format!("event: {kind}"));
+                }
+                _ => {}
             }
         })
     }

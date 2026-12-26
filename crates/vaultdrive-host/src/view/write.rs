@@ -1,12 +1,14 @@
-//! Write, create, rename, delete, times and cleanup operations on [`VaultView`] (D7, D9, D10, D12).
-use super::{Directory, Found, Item, LinkTarget, Node, OpenNode, VaultView, SEPARATOR};
+//! Write, create, rename, delete, times and cleanup operations on [`VaultView`]
+//! (D7, D9, D10, D12, Points 1, 4, 5, 8, 9, 12).
+use super::{Directory, Found, Item, LinkTarget, Listing, Node, OpenNode, VaultView, SEPARATOR};
 use crate::lock;
-use crate::names::{fold, is_representable};
+use crate::names::{fold, is_representable, NameIndex};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
-use vaultdrive_core::fs::{DirEntry, FileHandle, OpenOptions};
+use unicode_normalization::UnicodeNormalization;
+use vaultdrive_core::fs::{DirEntry, FileHandle, FilesystemEvent, OpenOptions};
 use vaultdrive_core::FileAttributes;
 
 impl VaultView {
@@ -19,12 +21,119 @@ impl VaultView {
         self.fs.scan_leftovers().map(|v| v.len())
     }
 
-    /// Drops cached listing for `dir_path` so the next lookup or `read_directory` sees changes (D12).
+    /// Reports a cleanup-time save failure through the vault's event sink (Point 9).
+    pub fn report_save_failed(&self, open: &OpenNode, err: &io::Error) {
+        let path = open
+            .node()
+            .item
+            .as_ref()
+            .map(|i| i.ciphertext_path().to_path_buf())
+            .unwrap_or_default();
+        self.fs.report_event(FilesystemEvent::SaveFailed {
+            ciphertext_path: path,
+            reason: err.to_string(),
+        });
+    }
+
+    /// Reports a cleanup-time delete failure through the vault's event sink (Point 9).
+    pub fn report_delete_failed(&self, open: &OpenNode, err: &io::Error) {
+        let path = open
+            .node()
+            .item
+            .as_ref()
+            .map(|i| i.ciphertext_path().to_path_buf())
+            .unwrap_or_default();
+        self.fs.report_event(FilesystemEvent::DeleteFailed {
+            ciphertext_path: path,
+            reason: err.to_string(),
+        });
+    }
+
+    /// Drops cached listing for `dir_path` when an in-place update is not certain.
     pub(super) fn invalidate_dir(&self, dir_path: &Path) {
         let slot = lock(&self.listings).get(dir_path).cloned();
         if let Some(slot) = slot {
             *lock(&slot) = None;
         }
+    }
+
+    /// Inserts a newly created, unaliased item into the cached listing without extending its TTL
+    /// (Point 12). Falls back to invalidation if aliases or a collision exist.
+    fn listing_insert(&self, dir_path: &Path, item: Arc<Item>) {
+        let Some(slot) = lock(&self.listings).get(dir_path).cloned() else {
+            return;
+        };
+        let mut slot = lock(&slot);
+        let Some((made, listing)) = slot.as_ref() else {
+            return;
+        };
+        if made.elapsed() >= self.listing_ttl || listing.items.iter().any(|i| i.aliased) {
+            *slot = None;
+            return;
+        }
+        let mut updated = (**listing).clone();
+        if updated
+            .index
+            .insert_unaliased(&item.entry.cleartext_name)
+            .is_none()
+        {
+            *slot = None;
+            return;
+        }
+        updated.items.push(item);
+        *slot = Some((*made, Arc::new(updated)));
+    }
+
+    /// Removes an item from the cached listing in place without extending its TTL (Point 12).
+    /// Falls back to invalidation if any aliased item exists in the folder.
+    fn listing_remove(&self, dir_path: &Path, name: &[u16]) {
+        let Some(slot) = lock(&self.listings).get(dir_path).cloned() else {
+            return;
+        };
+        let mut slot = lock(&slot);
+        let Some((made, listing)) = slot.as_ref() else {
+            return;
+        };
+        if made.elapsed() >= self.listing_ttl || listing.items.iter().any(|i| i.aliased) {
+            *slot = None;
+            return;
+        }
+        let Some(pos) = listing.position(name) else {
+            return;
+        };
+        let mut items = listing.items.clone();
+        items.remove(pos);
+        let index = NameIndex::new(items.iter().map(|i| i.entry.cleartext_name.as_str()));
+        *slot = Some((*made, Arc::new(Listing { items, index })));
+    }
+
+    /// Replaces one item's attributes in place without extending the listing's TTL (Point 12).
+    fn listing_replace_attrs(&self, dir_path: &Path, name: &[u16], attrs: FileAttributes) {
+        let Some(slot) = lock(&self.listings).get(dir_path).cloned() else {
+            return;
+        };
+        let mut slot = lock(&slot);
+        let Some((made, listing)) = slot.as_ref() else {
+            return;
+        };
+        if made.elapsed() >= self.listing_ttl {
+            *slot = None;
+            return;
+        }
+        let Some(pos) = listing.position(name) else {
+            return;
+        };
+        let old = &listing.items[pos];
+        let mut updated = (**listing).clone();
+        updated.items[pos] = Arc::new(Item {
+            name: old.name.clone(),
+            aliased: old.aliased,
+            attributes: attrs,
+            link: old.link,
+            entry: old.entry.clone(),
+            target: old.target.clone(),
+        });
+        *slot = Some((*made, Arc::new(updated)));
     }
 
     /// Live attributes of an open node, reflecting unsaved sizes and times across all handles (D12).
@@ -48,12 +157,13 @@ impl VaultView {
         self.fs.entry_metadata(target)
     }
 
-    /// Creates a new file (staged as `.vdtmp`) or opens an existing one (D1, D7, D9, D12).
+    /// Creates a new file (staged as `.vdtmp`) or opens an existing one (D1, D7, D9, D12, Point 8).
     pub fn create_file(&self, path: &[u16], create_new: bool) -> io::Result<OpenNode> {
         self.assert_writable()?;
         let (parent, name, real_path) = self.split_new_path(path)?;
         self.check_new_name(&name)?;
-        if let Some(existing) = self.find_in(&parent, &name.encode_utf16().collect::<Vec<_>>())? {
+        let wide_name: Vec<u16> = name.encode_utf16().collect();
+        if let Some(existing) = self.find_in(&parent, &wide_name)? {
             if create_new {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -66,12 +176,11 @@ impl VaultView {
             if existing.is_directory() {
                 return Err(io::Error::from(io::ErrorKind::IsADirectory));
             }
-            let node = Node {
+            return Ok(OpenNode::from(Node {
                 item: Some(existing),
                 path: real_path,
                 parent,
-            };
-            return Ok(OpenNode::from(node));
+            }));
         }
         let options = OpenOptions {
             read: true,
@@ -83,34 +192,31 @@ impl VaultView {
         let (entry, handle) = self
             .fs
             .create_file_in(parent.content(), &parent.path, &name, options)?;
-        self.invalidate_dir(&parent.content().path);
         let item = Arc::new(Item {
-            name: name.encode_utf16().collect(),
+            name: wide_name,
             aliased: false,
             attributes: entry.attributes.clone(),
             link: None,
             entry,
             target: None,
         });
-        let node = Node {
+        self.listing_insert(&parent.content().path, item.clone());
+        let open = OpenNode::from(Node {
             item: Some(item),
             path: real_path,
             parent,
-        };
-        let open = OpenNode::from(node);
+        });
         self.attach_handle(&open, handle)?;
         Ok(open)
     }
 
-    /// Creates a new directory (D7, D9, D12).
+    /// Creates a new directory (D7, D9, D12, Point 8).
     pub fn create_dir(&self, path: &[u16]) -> io::Result<OpenNode> {
         self.assert_writable()?;
         let (parent, name, real_path) = self.split_new_path(path)?;
         self.check_new_name(&name)?;
-        if self
-            .find_in(&parent, &name.encode_utf16().collect::<Vec<_>>())?
-            .is_some()
-        {
+        let wide_name: Vec<u16> = name.encode_utf16().collect();
+        if self.find_in(&parent, &wide_name)?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "directory already exists",
@@ -119,15 +225,15 @@ impl VaultView {
         let entry = self
             .fs
             .create_dir_in(parent.content(), &parent.path, &name)?;
-        self.invalidate_dir(&parent.content().path);
         let item = Arc::new(Item {
-            name: name.encode_utf16().collect(),
+            name: wide_name,
             aliased: false,
             attributes: entry.attributes.clone(),
             link: None,
             entry,
             target: None,
         });
+        self.listing_insert(&parent.content().path, item.clone());
         Ok(OpenNode::from(Node {
             item: Some(item),
             path: real_path,
@@ -135,7 +241,8 @@ impl VaultView {
         }))
     }
 
-    /// Writes `data` to `open`, handling `write_to_eof` and `constrained_io` (D9, D10, D12).
+    /// Writes all of `data` to `open`, handling `write_to_eof` and `constrained_io` (Point 5).
+    /// Does not invalidate the cached listing: open-file sizes/times are overlaid in memory (Point 12).
     pub fn write(
         &self,
         open: &OpenNode,
@@ -161,10 +268,8 @@ impl VaultView {
         if slice.is_empty() {
             return Ok(0);
         }
-        let written = handle.write_at(slice, pos)?;
-        let node = open.node();
-        self.invalidate_dir(&node.parent.content().path);
-        Ok(written)
+        handle.write_all_at(slice, pos)?;
+        Ok(slice.len())
     }
 
     /// Truncates or extends `open` (D9, D10, D12).
@@ -187,8 +292,12 @@ impl VaultView {
         } else if new_size > current {
             handle.write_at(&[], new_size)?;
         }
-        let node = open.node();
-        self.invalidate_dir(&node.parent.content().path);
+        if let Ok(attrs) = self.file_info(open) {
+            let node = open.node();
+            if let Some(item) = &node.item {
+                self.listing_replace_attrs(&node.parent.content().path, &item.name, attrs);
+            }
+        }
         Ok(())
     }
 
@@ -231,7 +340,9 @@ impl VaultView {
             &item.entry
         };
         self.fs.set_entry_times(target, modified, accessed)?;
-        self.invalidate_dir(&node.parent.content().path);
+        if let Ok(attrs) = self.file_info(open) {
+            self.listing_replace_attrs(&node.parent.content().path, &item.name, attrs);
+        }
         Ok(())
     }
 
@@ -264,14 +375,22 @@ impl VaultView {
     pub fn cleanup(&self, open: &OpenNode) -> io::Result<()> {
         let id = *lock(&open.file);
         if let Some(handle) = id.and_then(|id| lock(&self.open).files.get(&id).cloned()) {
+            let before = handle.current_path();
             handle.cleanup()?;
+            let after = handle.current_path();
             let node = open.node();
-            self.invalidate_dir(&node.parent.content().path);
+            if before != after {
+                // Published under a conflict name: drop listing so the new name appears.
+                self.invalidate_dir(&node.parent.content().path);
+            } else if let (Some(item), Ok(attrs)) = (&node.item, self.file_info(open)) {
+                self.listing_replace_attrs(&node.parent.content().path, &item.name, attrs);
+            }
         }
         Ok(())
     }
 
-    /// Deletes `open` during WinFsp `cleanup` when `FspCleanupDelete` is set (D3, D7, D9, D10).
+    /// Deletes `open` during WinFsp `cleanup` without publishing an unpublished file first
+    /// (D3, D7, D9, D10, Point 1).
     pub fn delete(&self, open: &OpenNode) -> io::Result<()> {
         self.assert_writable()?;
         self.refuse_aliased(open)?;
@@ -279,8 +398,8 @@ impl VaultView {
         let Some(item) = &node.item else {
             return Err(denied("cannot delete root"));
         };
-        // Release our own ciphertext handle first so streaming drives don't deny the delete.
-        self.close(open);
+        let handle = (*lock(&open.file))
+            .and_then(|id| lock(&self.open).files.get(&id).cloned());
         let shown = node
             .parent
             .path
@@ -291,15 +410,21 @@ impl VaultView {
         } else {
             None
         };
-        self.fs.delete_entry(&item.entry, &shown)?;
-        self.invalidate_dir(&node.parent.content().path);
+        let deleted = self
+            .fs
+            .delete_open_or_entry(handle.as_deref(), &item.entry, &shown);
+        drop(handle);
+        self.close(open);
+        deleted?;
+        self.listing_remove(&node.parent.content().path, &item.name);
         if let Some(path) = dir_content {
             self.invalidate_dir(&path);
         }
         Ok(())
     }
 
-    /// Renames `open` to `new_path` (D3, D7, D9, D12).
+    /// Renames `open` to `new_path`, handling case/composition-differing replacements in two steps
+    /// and refusing to overwrite aliased twins (D3, D7, D9, D12, Point 4, Point 8).
     pub fn rename(
         &self,
         open: &OpenNode,
@@ -317,36 +442,111 @@ impl VaultView {
 
         let same_parent = node.parent.content().path == dst_parent.content().path;
         let same_folded = same_parent && fold(&src_item.entry.cleartext_name) == fold(&dst_name);
-        if !same_folded {
-            if let Some(existing) =
-                self.find_in(&dst_parent, &dst_name.encode_utf16().collect::<Vec<_>>())?
-            {
-                if !replace_if_exists {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "destination already exists",
-                    ));
-                }
-                if existing.aliased {
-                    return Err(denied("aliased destination cannot be replaced"));
+        let wide_dst: Vec<u16> = dst_name.encode_utf16().collect();
+
+        let mut simple_move = false;
+        if same_folded {
+            if let Some(existing_node) = self.fs.node_exists_exact(dst_parent.content(), &dst_name)? {
+                if existing_node != src_item.entry.ciphertext_path {
+                    return Err(denied("aliased twin exists at destination"));
                 }
             }
+            self.fs.rename_entry(
+                node.parent.content(),
+                &src_item.entry,
+                dst_parent.content(),
+                &dst_parent.path,
+                &dst_name,
+                false,
+            )?;
+        } else if let Some(existing) = self.find_in(&dst_parent, &wide_dst)? {
+            if !replace_if_exists {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
+            }
+            if existing.aliased {
+                return Err(denied("aliased destination cannot be replaced"));
+            }
+            if existing.entry.cleartext_name == dst_name {
+                self.fs.rename_entry(
+                    node.parent.content(),
+                    &src_item.entry,
+                    dst_parent.content(),
+                    &dst_parent.path,
+                    &dst_name,
+                    true,
+                )?;
+            } else {
+                // Step 1: atomically replace the existing entry's exact stored node.
+                self.fs.replace_entry_node(
+                    node.parent.content(),
+                    &src_item.entry,
+                    dst_parent.content(),
+                    &dst_parent.path,
+                    &existing.entry,
+                )?;
+                // Step 2: rename that node to the wanted spelling without replacing.
+                if self
+                    .fs
+                    .node_exists_exact(dst_parent.content(), &dst_name)?
+                    .is_none()
+                {
+                    let _ = self.fs.rename_entry(
+                        dst_parent.content(),
+                        &existing.entry,
+                        dst_parent.content(),
+                        &dst_parent.path,
+                        &dst_name,
+                        false,
+                    );
+                }
+            }
+        } else {
+            self.fs.rename_entry(
+                node.parent.content(),
+                &src_item.entry,
+                dst_parent.content(),
+                &dst_parent.path,
+                &dst_name,
+                false,
+            )?;
+            simple_move = true;
         }
-        self.fs.rename_entry(
-            node.parent.content(),
-            &src_item.entry,
-            dst_parent.content(),
-            &dst_parent.path,
-            &dst_name,
-            replace_if_exists,
-        )?;
-        self.invalidate_dir(&node.parent.content().path);
-        if !same_parent {
-            self.invalidate_dir(&dst_parent.content().path);
-        }
-        // Update the open node so subsequent operations on this handle see the new location.
-        if let Ok(Found::Node(updated)) = self.find(&dst_real_path) {
-            open.set_node(updated);
+
+        if simple_move {
+            self.listing_remove(&node.parent.content().path, &src_item.name);
+            let new_ct = self.fs.mapper().ciphertext_file_path_in(
+                &dst_parent.content().path,
+                &dst_parent.content().dir_id,
+                &dst_name,
+            );
+            let mut new_entry = src_item.entry.clone();
+            new_entry.cleartext_name = dst_name.clone();
+            new_entry.ciphertext_path = new_ct.raw_path().to_path_buf();
+            let moved_item = Arc::new(Item {
+                name: wide_dst,
+                aliased: false,
+                attributes: src_item.attributes.clone(),
+                link: src_item.link,
+                entry: new_entry,
+                target: src_item.target.clone(),
+            });
+            self.listing_insert(&dst_parent.content().path, moved_item.clone());
+            open.set_node(Node {
+                item: Some(moved_item),
+                path: dst_real_path,
+                parent: dst_parent,
+            });
+        } else {
+            self.invalidate_dir(&node.parent.content().path);
+            if !same_parent {
+                self.invalidate_dir(&dst_parent.content().path);
+            }
+            if let Ok(Found::Node(updated)) = self.find(&dst_real_path) {
+                open.set_node(updated);
+            }
         }
         Ok(())
     }
@@ -421,6 +621,7 @@ impl VaultView {
         self.fs.check_cleartext_name(name)
     }
 
+    /// Splits a Windows path into `(parent_dir, nfc_name, normalized_wide_path)` (Point 8).
     fn split_new_path(&self, path: &[u16]) -> io::Result<(Arc<Directory>, String, Vec<u16>)> {
         let parts: Vec<&[u16]> = path
             .split(|u| *u == SEPARATOR)
@@ -429,8 +630,9 @@ impl VaultView {
         let Some((last, above)) = parts.split_last() else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
         };
-        let name = String::from_utf16(last)
+        let raw_name = String::from_utf16(last)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid UTF-16 name"))?;
+        let name: String = raw_name.nfc().collect();
         let mut parent = self.root.clone();
         let mut real_path = Vec::with_capacity(path.len());
         for part in above {

@@ -13,12 +13,16 @@ use vaultdrive_core::{
 const DECOMPOSED: &str = "re\u{301}sume\u{301}.txt";
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let clean = args.iter().position(|a| a == "--clean").map(|i| args.remove(i)).is_some();
     let [vault, password, source] = args.as_slice() else {
-        return Err("expected: NEW_VAULT PASSWORD SOURCE_FOLDER".into());
+        return Err("expected: [--clean] NEW_VAULT PASSWORD SOURCE_FOLDER".into());
     };
     let (storage, access) = (Storage::local(), MasterkeyFileAccess::new(Vec::new()));
-    let options = CreateVaultOptions::default();
+    let mut options = CreateVaultOptions::default();
+    if clean {
+        options.write_readme_files = false;
+    }
     let vault = Path::new(vault);
     create_vault(&storage, vault, password, &options, &access, &mut OsRng)?;
     let fs = CryptoFs::open(
@@ -26,7 +30,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         CryptoFsOptions::default(),
     );
     copy(&fs, Path::new(source), &CleartextPath::root())?;
-    add_odd_names(&fs)?;
+    if !clean {
+        add_odd_names(&fs)?;
+    }
     fs.close()?;
     Ok(())
 }

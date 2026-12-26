@@ -1,19 +1,21 @@
-//! Persistent per-vault list of ciphertext files open for writing (D8, D14).
+//! Persistent per-vault list of ciphertext files open for writing (D8, D14, Point 10).
 //!
 //! Stored in local application data (never inside the vault) so it survives the backing storage
 //! vanishing (S3) and never triggers cloud uploads. Entries are vault-relative ciphertext paths
-//! only; no cleartext names ever touch disk.
+//! only; no cleartext names ever touch disk. The `.open` file is held with read-only sharing so a
+//! second read/write mount of the same vault is refused instead of corrupting the first's list.
 use crate::lock;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use vaultdrive_core::fs::WriteList;
 
 #[derive(Debug)]
 struct State {
+    #[allow(dead_code)]
     open_path: PathBuf,
     check_path: PathBuf,
     file: File,
@@ -39,12 +41,14 @@ impl HostWriteList {
     /// Like [`Self::open`], storing the list files inside `dir` (for tests).
     pub fn in_dir(dir: &Path, vault_path: &Path) -> io::Result<(Self, usize)> {
         std::fs::create_dir_all(dir)?;
-        let vault_path = std::path::absolute(vault_path).unwrap_or_else(|_| vault_path.to_path_buf());
+        let vault_path =
+            std::path::absolute(vault_path).unwrap_or_else(|_| vault_path.to_path_buf());
         let id = vault_id(&vault_path);
         let open_path = dir.join(format!("{id}.open"));
         let check_path = dir.join(format!("{id}.check"));
 
-        let leftover = replay_open_file(&open_path)?;
+        let mut file = open_exclusive_writer(&open_path)?;
+        let leftover = replay_open_handle(&mut file)?;
         let mut check_entries = read_check_file(&check_path)?;
         if !leftover.is_empty() {
             check_entries.extend(leftover);
@@ -52,7 +56,10 @@ impl HostWriteList {
         }
         let check_count = check_entries.len();
 
-        let file = open_fresh_append(&open_path)?;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.sync_all()?;
+
         let list = Self {
             vault_path,
             state: Mutex::new(State {
@@ -77,8 +84,8 @@ impl HostWriteList {
     }
 
     fn relative(&self, ciphertext_path: &Path) -> io::Result<String> {
-        let abs = std::path::absolute(ciphertext_path)
-            .unwrap_or_else(|_| ciphertext_path.to_path_buf());
+        let abs =
+            std::path::absolute(ciphertext_path).unwrap_or_else(|_| ciphertext_path.to_path_buf());
         let rel = abs
             .strip_prefix(&self.vault_path)
             .unwrap_or(ciphertext_path);
@@ -97,6 +104,7 @@ impl WriteList for HostWriteList {
     fn add(&self, ciphertext_path: &Path) -> io::Result<()> {
         let rel = self.relative(ciphertext_path)?;
         let mut state = lock(&self.state);
+        state.file.seek(SeekFrom::End(0))?;
         writeln!(state.file, "+{rel}")?;
         state.file.sync_data()?;
         *state.active.entry(rel).or_insert(0) += 1;
@@ -116,13 +124,39 @@ impl WriteList for HostWriteList {
         }
         if state.active.is_empty() {
             state.file.set_len(0)?;
+            state.file.seek(SeekFrom::Start(0))?;
             state.file.sync_data()?;
         } else {
+            state.file.seek(SeekFrom::End(0))?;
             writeln!(state.file, "-{rel}")?;
             state.file.sync_data()?;
         }
         Ok(())
     }
+}
+
+/// Opens `.open` allowing other processes read-only access so only one read/write mount can own
+/// the vault at a time (Point 10).
+fn open_exclusive_writer(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        opts.share_mode(FILE_SHARE_READ);
+    }
+    opts.open(path).map_err(|e| {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "the vault is already open for writing",
+            )
+        } else {
+            e
+        }
+    })
 }
 
 fn default_storage_dir() -> PathBuf {
@@ -139,12 +173,10 @@ fn vault_id(vault_path: &Path) -> String {
     digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn replay_open_file(path: &Path) -> io::Result<BTreeSet<String>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(e) => return Err(e),
-    };
+fn replay_open_handle(file: &mut File) -> io::Result<BTreeSet<String>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
     let mut active = BTreeSet::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix('+') {
@@ -189,16 +221,6 @@ fn write_check_file(path: &Path, entries: &BTreeSet<String>) -> io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-fn open_fresh_append(path: &Path) -> io::Result<File> {
-    let f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
-    f.sync_all()?;
-    OpenOptions::new().append(true).open(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,7 +244,11 @@ mod tests {
         list.remove(&b).unwrap();
         assert_eq!(list.remaining(), 0);
         let open_path = lock(&list.state).open_path.clone();
-        assert_eq!(std::fs::metadata(&open_path).unwrap().len(), 0, "rewritten when empty");
+        assert_eq!(
+            std::fs::metadata(&open_path).unwrap().len(),
+            0,
+            "rewritten when empty"
+        );
     }
 
     #[test]
@@ -239,16 +265,36 @@ mod tests {
         list.add(&a).unwrap();
         list.add(&b).unwrap();
         list.remove(&a).unwrap();
-        // Simulate crash: `b` stays on the active list.
         drop(list);
 
         let (list2, check2) = HostWriteList::in_dir(&store, &vault).unwrap();
         assert_eq!(check2, 1);
         assert_eq!(list2.check_entries().unwrap(), vec!["d/AA/BBBB/fileB.c9r"]);
         assert_eq!(list2.remaining(), 0);
-        // Kept across another unlock until the owner decides.
         drop(list2);
         let (_list3, check3) = HostWriteList::in_dir(&store, &vault).unwrap();
         assert_eq!(check3, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn second_writer_is_refused_while_first_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        let store = dir.path().join("lists");
+
+        let (first, _) = HostWriteList::in_dir(&store, &vault).unwrap();
+        first.add(&vault.join("d/AA/BBBB/live.c9r")).unwrap();
+        let err = HostWriteList::in_dir(&store, &vault).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
+        assert!(err.to_string().contains("already open for writing"));
+        assert!(first.check_entries().unwrap().is_empty());
+        drop(first);
+
+        // Once the first releases its handle, the next open succeeds and moves the leftover.
+        let (second, check) = HostWriteList::in_dir(&store, &vault).unwrap();
+        assert_eq!(check, 1);
+        assert_eq!(second.check_entries().unwrap(), vec!["d/AA/BBBB/live.c9r"]);
     }
 }

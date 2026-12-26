@@ -127,7 +127,7 @@ pub struct ShownName {
 }
 
 /// The names of one directory. Entry `i` is the `i`-th of the names it was made from.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct NameIndex {
     shown: Vec<ShownName>,
     by_name: HashMap<Folded, usize>,
@@ -185,6 +185,25 @@ impl NameIndex {
 
     pub fn find(&self, name: &Folded) -> Option<usize> {
         self.by_name.get(name).copied()
+    }
+
+    /// Inserts a representable, non-colliding name in place (Point 12). Returns `None` if a
+    /// case/NFC twin already exists.
+    pub fn insert_unaliased(&mut self, name: &str) -> Option<usize> {
+        if !is_representable(name) {
+            return None;
+        }
+        let folded = fold(name);
+        if self.by_name.contains_key(&folded) {
+            return None;
+        }
+        let idx = self.shown.len();
+        self.by_name.insert(folded, idx);
+        self.shown.push(ShownName {
+            name: name.to_string(),
+            aliased: false,
+        });
+        Some(idx)
     }
 }
 
