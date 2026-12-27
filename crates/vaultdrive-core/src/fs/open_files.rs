@@ -272,6 +272,7 @@ impl OpenCryptoFiles {
                 return Err(super::already_exists(key.display()));
             }
             if open.path().is_none() {
+                open.close_unused_handle();
                 continue; // somebody else noticed that it was replaced
             }
             let is_ready = match options.write {
