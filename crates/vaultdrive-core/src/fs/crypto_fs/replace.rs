@@ -5,7 +5,9 @@ use super::{remove_file_if_exists, CryptoFs};
 use crate::constants::{DIR_FILE_NAME, INFLATED_FILE_NAME, SYMLINK_FILE_NAME};
 use crate::fs::long_names::remove_empty_c9s_dir;
 use crate::fs::unpublished::is_temp_name;
-use crate::fs::{self, CiphertextFilePath, CiphertextFileType, CleartextPath, DirEntry};
+use crate::fs::{
+    self, CiphertextFilePath, CiphertextFileType, CleartextPath, DirEntry, FileHandle,
+};
 use crate::storage::{staged_path, DirEntry as StoredEntry, FileId, NodeType, Storage};
 use std::io;
 use std::path::Path;
@@ -238,5 +240,17 @@ impl CryptoFs {
             entry.attributes.modified = now.modified;
         }
         Ok(())
+    }
+
+    /// Opens a listed file for reading and [ties](Self::bind) the entry to it. That takes one look at
+    /// the storage where doing both in turn takes four; on a streaming drive each costs milliseconds.
+    pub fn open_bound(&self, entry: &mut DirEntry) -> io::Result<FileHandle> {
+        entry.identity = None; // whatever file has the name now
+        let handle = self.open_entry(entry)?;
+        let (size, modified) = handle.attributes_now()?;
+        entry.identity = handle.file_id();
+        entry.attributes.size = size;
+        entry.attributes.modified = modified;
+        Ok(handle)
     }
 }

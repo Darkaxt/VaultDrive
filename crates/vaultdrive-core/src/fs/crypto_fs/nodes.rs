@@ -8,6 +8,7 @@ use crate::constants::{
     SYMLINK_FILE_NAME,
 };
 use crate::fs::attrs::{attributes_from, attributes_of, FileAttributes};
+use crate::fs::dir_id::Asked;
 use crate::fs::events::FilesystemEvent;
 use crate::fs::long_names::{
     inflate, remove_empty_c9s_dir, remove_empty_dir_node, DeflatedFileName,
@@ -70,16 +71,20 @@ impl CryptoFs {
         self.mapper.invalidate_path_mapping(&CleartextPath::root());
     }
 
-    /// Whether the directory stored at `node` still is `dir`, asked right before something is put into
-    /// it. If not, the node is forgotten.
-    pub fn is_directory_at(&self, node: &Path, dir: &CiphertextDirectory) -> io::Result<bool> {
-        match self.dir_ids.read_now(&node.join(DIR_FILE_NAME)) {
-            Ok(Some(id)) if id == dir.dir_id => return Ok(true),
-            Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(e),
-            _ => {}
+    /// Whether the directory stored at `node` still is `dir`, asked before something is put into it. If
+    /// not, the node is forgotten.
+    pub fn is_directory_at(
+        &self,
+        node: &Path,
+        dir: &CiphertextDirectory,
+        asked: Asked,
+    ) -> io::Result<bool> {
+        let dir_file = node.join(DIR_FILE_NAME);
+        let is_there = self.dir_ids.is_still(&dir_file, &dir.dir_id, asked)?;
+        if !is_there {
+            self.forget_node(node);
         }
-        self.forget_node(node);
-        Ok(false)
+        Ok(is_there)
     }
 
     /// Ties the open file of a node to the folders on its way, as `(node, directory)`. If it is new and

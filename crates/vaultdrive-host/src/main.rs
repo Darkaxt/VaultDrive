@@ -85,6 +85,10 @@ mod app {
     const UNMOUNT_PATIENCE: Duration = Duration::from_secs(5);
     /// How long the drive waits for what other devices say.
     const FIRST_LOOK: Duration = Duration::from_secs(3);
+    /// Long enough for a program to read on, too short for anybody to notice.
+    const TRUST_CHECKS_FOR: Duration = Duration::from_millis(20);
+    /// Long enough for one file after the other to be copied into a folder.
+    const TRUST_FOLDERS_FOR: Duration = Duration::from_secs(1);
 
     // Not `println!`, which panics if nobody listens any more: the drive must still be taken down.
     fn say(line: &str) {
@@ -153,6 +157,8 @@ mod app {
             read_only,
             events: report_events(),
             write_list,
+            trust_checks_for: TRUST_CHECKS_FOR,
+            trust_folders_for: TRUST_FOLDERS_FOR,
             ..CryptoFsOptions::default()
         };
         let view = VaultView::new(CryptoFs::open(opened, options), LISTING_TTL);

@@ -257,6 +257,7 @@ pub struct OpenCryptoFile {
     changed: bool,
     /// How often the contents were changed through a handle.
     changes: u64,
+    checked: elsewhere::Checked,
     /// What somebody was told could not be written and has not written since. Until then the file is
     /// not what it is meant to be: it does not count as saved, and a new one gets no real name.
     failed: Vec<std::ops::Range<u64>>,
@@ -370,6 +371,7 @@ impl OpenCryptoFile {
             foreign_time: false,
             changed: false,
             changes: 0,
+            checked: elsewhere::Checked::default(),
             failed: Vec::new(),
             moving_to: None,
             handles: 1,
@@ -388,6 +390,7 @@ impl OpenCryptoFile {
     pub fn set_path(&mut self, path: PathBuf) {
         self.last_path.clone_from(&path);
         self.path = Some(path);
+        self.checked.forget();
     }
     /// The file was deleted (or overwritten by a rename) through this file system. Its handles stay
     /// usable and their changes vanish with it, as on any file system.

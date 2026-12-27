@@ -24,6 +24,8 @@ pub struct Faults {
     pub replaces_synced_draft: Mutex<Option<Vec<u8>>>,
     /// How often a file was read from.
     pub reads: AtomicUsize,
+    /// How often something was asked by its path.
+    pub lookups: AtomicUsize,
     pub hide_file_ids: AtomicBool,
     /// Puts a file with this name next to a `dirid.c9r` that is removed, like a sync client whose
     /// change arrives at that moment.
@@ -53,6 +55,7 @@ impl Default for Faults {
             arrives_when_removed: Mutex::new(None),
             replaces_synced_draft: Mutex::new(None),
             reads: AtomicUsize::new(0),
+            lookups: AtomicUsize::new(0),
             hide_file_ids: AtomicBool::new(false),
             arrives_with_removed_dir_id: Mutex::new(None),
             gone: AtomicBool::new(false),
@@ -125,6 +128,7 @@ impl TestStorage {
     }
 
     fn map(&self, path: &Path) -> io::Result<PathBuf> {
+        self.faults.lookups.fetch_add(1, Ordering::SeqCst);
         if self.faults.gone.load(Ordering::SeqCst) {
             return Err(io::Error::other("injected: the storage is gone"));
         }

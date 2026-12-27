@@ -22,7 +22,7 @@ use crate::{Cryptor, VaultConfig};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use replace::Destination;
 
@@ -46,6 +46,13 @@ pub struct CryptoFsOptions {
     pub max_cleartext_name_length: usize,
     pub events: EventSink,
     pub write_list: Arc<dyn WriteList>,
+    /// For how long a read relies on the last check that a file still has its name: not at all unless
+    /// set. Asking costs more than reading on a streaming drive. Opening and saving always ask, and
+    /// whatever says that something changed ends it at once.
+    pub trust_checks_for: Duration,
+    /// The same for folders on the way to a new file. The one it is in is always asked for right before
+    /// the file gets its name.
+    pub trust_folders_for: Duration,
 }
 
 impl Default for CryptoFsOptions {
@@ -55,6 +62,8 @@ impl Default for CryptoFsOptions {
             max_cleartext_name_length: DEFAULT_MAX_CLEARTEXT_NAME_LENGTH,
             events: discard_events(),
             write_list: noop_write_list(),
+            trust_checks_for: Duration::ZERO,
+            trust_folders_for: Duration::ZERO,
         }
     }
 }
@@ -137,7 +146,8 @@ impl CryptoFs {
         });
         let cryptor = Arc::new(cryptor);
         let stats = Arc::new(CryptoFsStats::default());
-        let dir_ids = Arc::new(DirIdLoader::new(storage.clone(), options.events.clone()));
+        let dir_ids = DirIdLoader::new(storage.clone(), options.events.clone());
+        let dir_ids = Arc::new(dir_ids.trust_for(options.trust_folders_for));
         let mapper = Arc::new(CryptoPathMapper::new(
             storage.clone(),
             &path,
@@ -153,7 +163,7 @@ impl CryptoFs {
             events: options.events.clone(),
             unpublished: unpublished.clone(),
         });
-        let open_files = Arc::new(OpenCryptoFiles::with_write_safety(
+        let open_files = OpenCryptoFiles::with_write_safety(
             storage.clone(),
             cryptor.clone(),
             stats.clone(),
@@ -161,7 +171,8 @@ impl CryptoFs {
             options.write_list.clone(),
             rng_factory,
             Some(publisher),
-        ));
+        );
+        let open_files = Arc::new(open_files.trust_checks_for(options.trust_checks_for));
         let symlinks = Symlinks::new(mapper.clone(), open_files.clone(), options.read_only);
         Self {
             storage,

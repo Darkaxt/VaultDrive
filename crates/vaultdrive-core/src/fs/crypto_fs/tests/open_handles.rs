@@ -1,4 +1,6 @@
 use super::*;
+use crate::storage::testing::virtual_root;
+use std::sync::atomic::Ordering;
 
 #[test]
 fn write_from_reader_syncs_the_file_before_it_returns() {
@@ -168,4 +170,158 @@ fn times_set_on_an_open_file_survive_its_close() {
     h.close().unwrap();
     assert_eq!(fs.metadata(&p).unwrap().modified, Some(t));
     assert_eq!(fs.read_file(&p).unwrap(), b"data");
+}
+
+/// Each look at the storage costs milliseconds on a streaming drive, and the system keeps files open
+/// that programs closed, so most of what is opened is open already.
+#[test]
+fn opening_a_listed_file_looks_at_the_storage_once() {
+    let (_dir, fs, faults) = faulty_fs(CryptoFsOptions::default());
+    fs.write_file(&path("/a.txt"), b"text", true).unwrap();
+    let mut entry = fs.read_dir(&CleartextPath::root()).unwrap().remove(0);
+    let reads = || faults.reads.swap(0, Ordering::SeqCst);
+    reads();
+    let first = fs.open_bound(&mut entry).unwrap();
+    assert_eq!(reads(), 1);
+    let second = fs.open_bound(&mut entry).unwrap();
+    assert_eq!(reads(), 1);
+    assert!(second.shares_file_with(&first));
+    assert_eq!(
+        (entry.identity, entry.attributes.size),
+        (first.file_id(), 4)
+    );
+}
+
+/// The system tells much later that a file was closed than that the program is done with it. The
+/// storage gets it back at once, so who comes next opens it there again: once, and not to look first
+/// and to read then.
+#[test]
+fn a_file_everybody_is_done_with_is_opened_again_with_one_look() {
+    let (dir, fs, faults) = faulty_fs(CryptoFsOptions {
+        trust_checks_for: Duration::from_secs(3600),
+        ..Default::default()
+    });
+    fs.write_file(&path("/a.txt"), b"old", true).unwrap();
+    let mut entry = fs.read_dir(&CleartextPath::root()).unwrap().remove(0);
+    let done = fs.open_bound(&mut entry).unwrap();
+    done.cleanup().unwrap();
+    let mut buf = [0; 3];
+    let count = |n: &std::sync::atomic::AtomicUsize| n.swap(0, Ordering::SeqCst);
+    count(&faults.lookups);
+    count(&faults.reads);
+    let next = fs.open_bound(&mut entry).unwrap();
+    assert!(next.shares_file_with(&done));
+    next.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"old");
+    assert_eq!(count(&faults.lookups), 1);
+    assert_eq!(count(&faults.reads), 2, "the header and the contents");
+    next.cleanup().unwrap();
+
+    // Another file has the name by then.
+    let bytes = crate::encrypt_all(fs.cryptor_ref(), &mut OsRng, b"new").unwrap();
+    let relative = entry.ciphertext_path.strip_prefix(virtual_root()).unwrap();
+    let stored = dir.path().join(relative);
+    std::fs::rename(&stored, dir.path().join("aside")).unwrap();
+    std::fs::write(&stored, bytes).unwrap();
+    let new = fs.open_bound(&mut entry).unwrap();
+    assert!(!new.shares_file_with(&next));
+    new.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"new");
+}
+
+/// Or a sync client could not put another file there.
+#[test]
+fn who_does_not_get_a_file_leaves_it_closed() {
+    let (_dir, fs, faults) = faulty_fs(CryptoFsOptions::default());
+    fs.write_file(&path("/a.txt"), b"old", true).unwrap();
+    let done = fs
+        .open_file(&path("/a.txt"), OpenOptions::read_only())
+        .unwrap();
+    done.cleanup().unwrap();
+    let node = fs.ciphertext_path(&path("/a.txt")).unwrap();
+    let refused = fs.open_files.open(&node, OpenOptions::write_new());
+    let refused = refused.map(|_| ()).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+    faults.lookups.store(0, Ordering::SeqCst);
+    done.read_exact_at(&mut [0; 3], 0).unwrap();
+    assert!(faults.lookups.load(Ordering::SeqCst) > 0, "opened again");
+}
+
+#[test]
+fn opening_a_listed_file_opens_what_has_its_name_now() {
+    let (_dir, fs) = test_fs(220, false);
+    fs.write_file(&path("/a.txt"), b"old", true).unwrap();
+    let mut entry = fs.read_dir(&CleartextPath::root()).unwrap().remove(0);
+    let old = fs.open_bound(&mut entry).unwrap();
+    let before = entry.identity;
+    replace_on_disk(&fs, &path("/a.txt"), b"another");
+    let new = fs.open_bound(&mut entry).unwrap();
+    assert!(!new.shares_file_with(&old) && entry.identity != before);
+    assert_eq!(entry.identity, new.file_id());
+    assert_eq!(entry.attributes.size, 7);
+    let stored = std::fs::metadata(fs.ciphertext_path(&path("/a.txt")).unwrap()).unwrap();
+    assert_eq!(entry.attributes.modified, stored.modified().ok());
+    let mut buf = [0; 7];
+    new.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"another");
+    old.read_exact_at(&mut buf[..3], 0).unwrap_err();
+}
+
+/// Reading on does not ask again and again whether it still is the same file. Whatever says that
+/// something changed ends that, and what is opened is always looked at.
+#[test]
+fn reads_rely_on_the_last_check_until_a_change_is_reported() {
+    let (dir, fs, faults) = faulty_fs(CryptoFsOptions {
+        trust_checks_for: Duration::from_secs(3600),
+        ..Default::default()
+    });
+    let root = CleartextPath::root();
+    fs.write_file(&path("/a.txt"), b"old", true).unwrap();
+    let mut entry = fs.read_dir(&root).unwrap().remove(0);
+    let handle = fs.open_bound(&mut entry).unwrap();
+    let mut buf = [0; 3];
+    let reads = || faults.reads.swap(0, Ordering::SeqCst);
+    reads();
+    handle.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(reads(), 1, "the contents, and not the header as well");
+
+    // Another file takes the name.
+    let bytes = crate::encrypt_all(fs.cryptor_ref(), &mut OsRng, b"new").unwrap();
+    let relative = entry.ciphertext_path.strip_prefix(virtual_root()).unwrap();
+    let stored = dir.path().join(relative);
+    std::fs::rename(&stored, dir.path().join("aside")).unwrap();
+    std::fs::write(&stored, bytes).unwrap();
+    handle.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"old", "never a mixture");
+    let new = fs.open_bound(&mut entry).unwrap();
+    new.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"new");
+    handle.read_exact_at(&mut buf, 0).unwrap_err();
+}
+
+#[test]
+fn a_reported_change_ends_the_reliance_on_the_last_check() {
+    type Report = fn(&CryptoFs, &Path);
+    let reports: [Report; 2] = [
+        |fs, node| assert!(fs.look_again(node).unwrap()),
+        |fs, _| fs.forget_all_nodes(),
+    ];
+    for report in reports {
+        let (dir, fs, _faults) = faulty_fs(CryptoFsOptions {
+            trust_checks_for: Duration::from_secs(3600),
+            ..Default::default()
+        });
+        fs.write_file(&path("/a.txt"), b"old", true).unwrap();
+        let mut entry = fs.read_dir(&CleartextPath::root()).unwrap().remove(0);
+        let handle = fs.open_bound(&mut entry).unwrap();
+        let mut buf = [0; 3];
+        handle.read_exact_at(&mut buf, 0).unwrap();
+        let bytes = crate::encrypt_all(fs.cryptor_ref(), &mut OsRng, b"new").unwrap();
+        let relative = entry.ciphertext_path.strip_prefix(virtual_root()).unwrap();
+        let stored = dir.path().join(relative);
+        std::fs::rename(&stored, dir.path().join("aside")).unwrap();
+        std::fs::write(&stored, bytes).unwrap();
+        report(&fs, &entry.ciphertext_path);
+        handle.read_exact_at(&mut buf, 0).unwrap_err();
+    }
 }

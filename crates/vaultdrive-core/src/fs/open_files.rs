@@ -18,7 +18,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 mod staged;
 pub(crate) use staged::PublishContext;
@@ -49,6 +49,7 @@ pub struct OpenCryptoFiles {
     rng_factory: RngFactory,
     registry: Arc<Registry>,
     reads_ahead: Arc<ReadsAhead>,
+    trust: Duration,
 }
 
 impl std::fmt::Debug for OpenCryptoFiles {
@@ -69,6 +70,14 @@ impl Registry {
 
     /// The open file at `key`, unless another file (or none) is there by now; then the entry goes.
     fn current(&self, key: &Path) -> io::Result<Option<SharedFile>> {
+        self.current_if(key, |open| Ok(!open.is_replaced()?))
+    }
+
+    fn current_if(
+        &self,
+        key: &Path,
+        is_still: impl FnOnce(&mut OpenCryptoFile) -> io::Result<bool>,
+    ) -> io::Result<Option<SharedFile>> {
         let found = super::lock(&self.files).get(key).cloned();
         let Some(file) = found else {
             return Ok(None);
@@ -77,7 +86,9 @@ impl Registry {
             let mut open = super::lock(&file);
             // Without a claim the file may have been renamed or deleted since it was looked up.
             if open.path() == Some(key) {
-                if !open.is_replaced()? {
+                let since = Instant::now();
+                if is_still(&mut open)? {
+                    open.note_checked(since);
                     drop(open);
                     return Ok(Some(file));
                 }
@@ -168,7 +179,14 @@ impl OpenCryptoFiles {
                 ..Registry::default()
             }),
             reads_ahead: Arc::default(),
+            trust: Duration::ZERO,
         }
+    }
+
+    /// See [`CryptoFsOptions::trust_checks_for`](super::CryptoFsOptions).
+    pub(crate) fn trust_checks_for(mut self, trust: Duration) -> Self {
+        self.trust = trust;
+        self
     }
 
     pub fn reads_ahead(&self) -> &ReadsAhead {
@@ -224,7 +242,9 @@ impl OpenCryptoFiles {
         let key = normalize(ciphertext_path);
         let _claim = self.registry.claims.claim(&[&key]);
         for _ in 0..OPEN_ATTEMPTS {
-            let Some(existing) = self.registry.current(&key)? else {
+            let since = Instant::now();
+            let resumed = self.registry.current_if(&key, OpenCryptoFile::resume);
+            let Some(existing) = resumed? else {
                 let mut open = OpenCryptoFile::open_with(
                     self.storage.clone(),
                     self.cryptor.clone(),
@@ -237,6 +257,8 @@ impl OpenCryptoFiles {
                     options,
                 )?;
                 open.count_reads_ahead_in(&self.reads_ahead);
+                open.trust_checks_for(self.trust);
+                open.note_checked(since);
                 let file = Arc::new(Mutex::new(open));
                 let mut files = super::lock(&self.registry.files);
                 self.registry.refuse_if_revoked()?;
@@ -244,14 +266,19 @@ impl OpenCryptoFiles {
                 drop(files);
                 return Ok(self.handle(file, options));
             };
+            let mut open = super::lock(&existing);
             if options.create_new {
+                open.close_unused_handle();
                 return Err(super::already_exists(key.display()));
             }
-            let mut open = super::lock(&existing);
             if open.path().is_none() {
                 continue; // somebody else noticed that it was replaced
             }
-            if options.write && !open.reopen_writable()? {
+            let is_ready = match options.write {
+                true => open.reopen_writable(),
+                false => Ok(true),
+            };
+            if !is_ready.inspect_err(|_| open.close_unused_handle())? {
                 open.detach_replaced(); // replaced since `current` looked
                 self.registry.forget(&key, &existing);
                 continue;
@@ -260,7 +287,7 @@ impl OpenCryptoFiles {
                 match open.truncate(0) {
                     // The old handles lost their file; this one wants an empty one anyway.
                     Err(_) if open.is_conflicted() => continue,
-                    result => result?,
+                    result => result.inspect_err(|_| open.close_unused_handle())?,
                 }
             }
             open.retain();
@@ -492,6 +519,10 @@ impl FileHandle {
     /// Size and modification time as they are here, without asking the storage.
     pub fn live_attributes(&self) -> (u64, Option<std::time::SystemTime>) {
         super::lock(&self.file).live_attributes()
+    }
+    /// The same as the storage has them now.
+    pub fn attributes_now(&self) -> io::Result<(u64, Option<std::time::SystemTime>)> {
+        super::lock(&self.file).attributes_now()
     }
     pub fn size(&self) -> u64 {
         super::lock(&self.file).size()

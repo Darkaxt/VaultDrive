@@ -77,7 +77,8 @@ VaultDrive cannot stop the sync client from reading a file between two chunk wri
 ## Live changes and conflicts (#4)
 
 Danger case: the sync client replaces a file that is open on the PC.
-- Per-open-file guard: each open handle records the ciphertext file identity and header; on every I/O it detects replacement and fails that handle's I/O cleanly instead of mixing old and new. Both are recorded when a program opens the file for its contents, not at its first read.
+- Per-open-file guard: each open handle records the ciphertext file identity and header; on every I/O it detects replacement and fails that handle's I/O cleanly instead of mixing old and new. Reads may rely on a check that is at most 20 ms old and that no report of a change came after; opening and saving always check. Both are recorded when a program opens the file for its contents, not at its first read.
+- A new file is only saved into the folder it was made in: that folder is asked for right before the file gets its name. For the folders above it, and when the file is made, an answer that is at most 1 s old and that no report of a change came after will do. Folders are made, and things moved, only after asking for the whole way.
 - Directory watcher on the ciphertext tree invalidates the in-memory caches and sends WinFsp change notifications so Explorer refreshes. Watcher overflow triggers a full cache flush.
 - Caches also expire on their own (backstop), and WinFsp kernel info timeouts are finite.
 - A directory that arrives in pieces (missing `dir.c9r` or contents) is hidden and retried, never shown as empty or errored permanently.

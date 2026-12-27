@@ -195,30 +195,52 @@ impl OpenCryptoFile {
         let Some(path) = self.disk_path().map(Path::to_path_buf) else {
             return Err(crate::fs::not_found("the deleted file"));
         };
-        let file = match self.storage.open(
-            &path,
-            OpenFlags {
-                write: self.writable,
-                create: false,
-                create_new: false,
-            },
-        ) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        match self.reopen(&path) {
+            Ok(true) => Ok(()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => {
                 self.replaced = true;
-                return Err(self.conflict());
+                Err(self.conflict())
             }
-            Err(e) => return Err(e),
+        }
+    }
+
+    /// Opens what is at `path` and goes on with it, if that still is this file.
+    fn reopen(&mut self, path: &Path) -> io::Result<bool> {
+        let flags = OpenFlags {
+            write: self.writable,
+            create: false,
+            create_new: false,
         };
-        let new_id = file.file_id()?;
-        if super::ids_differ(self.file_id, new_id) || !self.header_matches(&*file)? {
-            drop(file);
-            self.replaced = true;
-            return Err(self.conflict());
+        let file = self.storage.open(path, flags)?;
+        let id = file.file_id()?;
+        if super::ids_differ(self.file_id, id) || !self.header_matches(&*file)? {
+            return Ok(false);
         }
         self.file = file.into();
         self.handle_closed = false;
-        Ok(())
+        self.checked.forget();
+        Ok(true)
+    }
+
+    /// Whether this still is the file under its name, asked by somebody who is going to use it: if the
+    /// handle was closed it is open afterwards, so that nobody has to look a second time.
+    pub(crate) fn resume(&mut self) -> io::Result<bool> {
+        if self.handle_closed && !self.conflicted && !self.replaced {
+            if let Some(path) = self.disk_path().map(Path::to_path_buf) {
+                if let Ok(is_this) = self.reopen(&path) {
+                    return Ok(is_this);
+                }
+            }
+        }
+        Ok(!self.is_replaced()?) // it also knows what a denial means
+    }
+
+    /// Closes the handle again if whoever wanted to use the file does not get it.
+    pub(crate) fn close_unused_handle(&mut self) {
+        if self.active_handles == 0 {
+            self.close_handle();
+        }
     }
 
     /// Marks one handle as cleaned up; returns how many handles are still active (not cleaned up).

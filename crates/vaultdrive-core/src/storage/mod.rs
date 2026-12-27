@@ -287,8 +287,11 @@ impl Storage {
         while out.len() < max {
             let want = block.len().min(max - out.len());
             match read_fully_at(&*file, &mut block[..want], out.len() as u64)? {
-                0 => break,
-                n => out.extend_from_slice(&block[..n]),
+                n if n < want => {
+                    out.extend_from_slice(&block[..n]);
+                    break; // that was the end
+                }
+                _ => out.extend_from_slice(&block[..want]),
             }
         }
         Ok(out)
@@ -357,11 +360,27 @@ pub(crate) fn staged_path(path: &Path) -> PathBuf {
 
 /// Reads until `buf` is full or the file ends; returns the number of bytes read.
 pub fn read_fully_at(file: &dyn StorageFile, buf: &mut [u8], position: u64) -> io::Result<usize> {
+    read_to_end_at(file, buf, position, None)
+}
+
+/// The same for a file that is thought to end at `end`. A read that gets less than it wants and stops
+/// right there was at the end, so nobody asks once more only to hear that nothing follows.
+pub(crate) fn read_to_end_at(
+    file: &dyn StorageFile,
+    buf: &mut [u8],
+    position: u64,
+    end: Option<u64>,
+) -> io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
         match file.read_at(&mut buf[total..], position + total as u64) {
             Ok(0) => break,
-            Ok(n) => total += n,
+            Ok(n) => {
+                total += n;
+                if end == Some(position + total as u64) {
+                    break;
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }

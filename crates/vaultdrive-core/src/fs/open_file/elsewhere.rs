@@ -5,6 +5,7 @@ use crate::fs::attrs::cleartext_size_of;
 use crate::storage::OpenFlags;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Which file a name leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +13,23 @@ pub(super) enum Owner {
     This,
     Another,
     Nobody,
+}
+
+/// When the name was last seen to lead to this file, and for how long reads rely on that.
+#[derive(Debug, Default)]
+pub(super) struct Checked {
+    trust: Duration,
+    at: Option<Instant>,
+}
+
+impl Checked {
+    pub(super) fn forget(&mut self) {
+        self.at = None;
+    }
+
+    fn is_recent(&self) -> bool {
+        self.at.is_some_and(|at| at.elapsed() < self.trust)
+    }
 }
 
 /// Where to write.
@@ -100,6 +118,21 @@ impl OpenCryptoFile {
         Ok(self.changed_elsewhere)
     }
 
+    /// Size and modification time as the storage has them now, asked through the open file: once it is
+    /// known to be the right one there is no need to look it up again.
+    pub fn attributes_now(&mut self) -> io::Result<(u64, Option<SystemTime>)> {
+        let stored = if self.handle_closed {
+            let path = self.disk_path().unwrap_or(&self.last_path);
+            self.storage.metadata(path)?
+        } else {
+            self.file.metadata()?
+        };
+        if !self.handle_closed && !self.conflicted && stored.len != self.expected_size {
+            self.adopt_size(stored.len);
+        }
+        Ok((self.size, self.reported_modified(stored.modified)))
+    }
+
     /// Everybody knows now what somebody else did to the size.
     pub fn told(&mut self) {
         self.changed_elsewhere = false;
@@ -108,6 +141,7 @@ impl OpenCryptoFile {
     /// Forgets contents that were read, because somebody else may have changed them in place. What is
     /// unsaved stays, and is compared with the file before it is saved.
     pub fn forget_read(&mut self) {
+        self.checked.forget();
         self.chunks.drop_clean();
         self.ahead = runs::ReadAhead::default();
     }
@@ -146,17 +180,37 @@ impl OpenCryptoFile {
         Ok(if is_this { Owner::This } else { Owner::Another })
     }
 
+    /// For how long a read relies on the last check that the name leads to this file.
+    pub(in crate::fs) fn trust_checks_for(&mut self, trust: Duration) {
+        self.checked.trust = trust;
+    }
+
+    /// The name led to this file at some moment after `since`.
+    pub(in crate::fs) fn note_checked(&mut self, since: Instant) {
+        self.checked.at = Some(since);
+    }
+
     /// Asked before every read, also of what is in memory: nobody may take that for the contents of the
-    /// file that has the name now. One that was only deleted can still be read.
+    /// file that has the name now. One that was only deleted can still be read. The last answer counts
+    /// for the moments a program needs to read on. Old and new do not mix meanwhile: what is open stays
+    /// the old file, and in one that is rewritten in place no chunk fits the old header.
     pub(super) fn refuse_to_read_if_replaced(&mut self) -> io::Result<()> {
         let path = match self.disk_path() {
             Some(path) => path,
             None if self.replaced => &self.last_path,
             None => return Ok(()), // deleted or overwritten by us
         };
-        if self.who_has(path)? == Owner::Another {
-            self.replaced = true;
-            return Err(self.refusal());
+        if !self.replaced && !self.conflicted && self.checked.is_recent() {
+            return Ok(());
+        }
+        let since = Instant::now();
+        match self.who_has(path)? {
+            Owner::This => self.note_checked(since),
+            Owner::Another => {
+                self.replaced = true;
+                return Err(self.refusal());
+            }
+            Owner::Nobody => {}
         }
         Ok(())
     }

@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use vaultdrive_core::constants::DATA_DIR_NAME;
-use vaultdrive_core::fs::{is_node_name, DirEntry};
+use vaultdrive_core::fs::{is_node_name, Asked, DirEntry};
 use vaultdrive_core::storage::FileId;
 
 /// A listing nobody asks for is read again by itself after this many times its usual life.
@@ -220,7 +220,7 @@ impl VaultView {
                 None => return Ok(()),
             }
         };
-        if is_doubtful && !self.is_reachable(&dir)? {
+        if is_doubtful && !self.is_reachable(&dir, Asked::Now)? {
             lock(&self.listings).remove(content); // it would be told under a path it does not have
             return Ok(());
         }
@@ -320,9 +320,9 @@ impl VaultView {
 
     /// Makes sure that `dir` still is where its path leads, before something is put into it. If not,
     /// the way there has to be looked for again.
-    pub(super) fn is_reachable(&self, dir: &Directory) -> io::Result<bool> {
+    pub(super) fn is_reachable(&self, dir: &Directory, asked: Asked) -> io::Result<bool> {
         for (i, node) in dir.nodes.iter().enumerate() {
-            if !self.fs.is_directory_at(node, &dir.trail[i + 1])? {
+            if !self.fs.is_directory_at(node, &dir.trail[i + 1], asked)? {
                 self.invalidate_dir(&dir.trail[i].path);
                 return Ok(false);
             }

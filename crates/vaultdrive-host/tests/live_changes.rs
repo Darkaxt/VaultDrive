@@ -34,12 +34,16 @@ fn open_fs(vault: &Path, options: CryptoFsOptions) -> CryptoFs {
 
 /// A vault with `/shared/old.txt`, the other device, and what is shown here.
 fn vault(ttl: Duration) -> (TempDir, CryptoFs, VaultView) {
+    vault_with(ttl, CryptoFsOptions::default())
+}
+
+fn vault_with(ttl: Duration, options: CryptoFsOptions) -> (TempDir, CryptoFs, VaultView) {
     let (dir, opened) = open_fixture("nested");
     drop(opened);
     let other = open_fs(dir.path(), CryptoFsOptions::default());
     other.create_dir(&CleartextPath::parse("/shared")).unwrap();
     put(&other, "/shared/old.txt", "old");
-    let shown = open_fs(dir.path(), CryptoFsOptions::default());
+    let shown = open_fs(dir.path(), options);
     let view = VaultView::new(shown, ttl);
     (dir, other, view)
 }
@@ -217,26 +221,34 @@ fn a_folder_that_was_replaced_shows_the_contents_of_the_new_one() {
 /// of the old folder are still there.
 #[test]
 fn a_new_file_is_not_saved_into_a_folder_that_was_replaced_meanwhile() {
-    let (_dir, other, view) = vault(LONG);
-    let trip = CleartextPath::parse("/shared/trip");
-    other.create_dir(&trip).unwrap();
-    let old_contents = other.mapper().ciphertext_dir(&trip).unwrap().path;
-    let new = view
-        .create_file(&wide("/shared/trip/new.txt"), true)
-        .unwrap();
-    view.write(&new, b"new", 0, false, false).unwrap();
-    let node = node_of(&other, "/shared/trip");
-    std::fs::remove_dir_all(&node).unwrap();
-    let other = open_fs(view.vault_path(), CryptoFsOptions::default());
-    other.create_dir(&trip).unwrap();
-    assert!(view.cleanup(&new).is_err(), "nobody would find it");
-    view.close(&new);
-    let left: Vec<_> = std::fs::read_dir(old_contents)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name != "dirid.c9r")
-        .collect();
-    assert!(left.len() == 1 && left[0].ends_with(".vdtmp"), "{left:?}");
+    for trust_folders_for in [Duration::ZERO, LONG] {
+        let (_dir, other, view) = vault_with(
+            LONG,
+            CryptoFsOptions {
+                trust_folders_for,
+                ..CryptoFsOptions::default()
+            },
+        );
+        let trip = CleartextPath::parse("/shared/trip");
+        other.create_dir(&trip).unwrap();
+        let old_contents = other.mapper().ciphertext_dir(&trip).unwrap().path;
+        let new = view
+            .create_file(&wide("/shared/trip/new.txt"), true)
+            .unwrap();
+        view.write(&new, b"new", 0, false, false).unwrap();
+        let node = node_of(&other, "/shared/trip");
+        std::fs::remove_dir_all(&node).unwrap();
+        let other = open_fs(view.vault_path(), CryptoFsOptions::default());
+        other.create_dir(&trip).unwrap();
+        assert!(view.cleanup(&new).is_err(), "nobody would find it");
+        view.close(&new);
+        let left: Vec<_> = std::fs::read_dir(old_contents)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != "dirid.c9r")
+            .collect();
+        assert!(left.len() == 1 && left[0].ends_with(".vdtmp"), "{left:?}");
+    }
 }
 
 /// The target is gone when the link is opened, and another file has its name before anybody reads.

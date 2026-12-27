@@ -271,15 +271,15 @@ impl FileSystemContext for Drive {
         }
         let open = self.with(|view| {
             // Whoever reads or changes means the file that is there now.
-            let uses = granted_access & (MODIFIES | READS_DATA) != 0;
-            let open = view.open_node(node.clone(), uses)?;
+            let open = if granted_access & (READS_DATA | WRITES_DATA) != 0 {
+                view.open_node_and_contents(node.clone())?
+            } else {
+                view.open_node(node.clone(), granted_access & MODIFIES != 0)?
+            };
             if granted_access & WRITES_DATA != 0 {
-                view.assert_modifiable(&open)?;
-                view.hold(&open)?;
-            }
-            if granted_access & (READS_DATA | WRITES_DATA) != 0 {
-                view.open_contents(&open)
-                    .inspect_err(|_| view.release(&open))?;
+                view.assert_modifiable(&open)
+                    .and_then(|()| view.hold(&open))
+                    .inspect_err(|_| view.close(&open))?;
             }
             Ok(open)
         })?;

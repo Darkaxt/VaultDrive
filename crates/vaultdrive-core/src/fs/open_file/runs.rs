@@ -4,7 +4,7 @@
 use super::{ciphertext_position, Chunk, Fingerprint, OpenCryptoFile, ReadsAhead};
 use crate::fs::events::FilesystemEvent;
 use crate::fs::invalid_data;
-use crate::storage::{read_fully_at, StorageFile};
+use crate::storage::{read_to_end_at, StorageFile};
 use crate::CoreError;
 use std::io;
 use std::sync::mpsc::{sync_channel, Receiver};
@@ -57,9 +57,15 @@ struct Coming {
     ciphertext: Receiver<io::Result<Vec<u8>>>,
 }
 
-fn read_ciphertext(file: &dyn StorageFile, position: u64, len: usize) -> io::Result<Vec<u8>> {
+/// `end` is where the file is thought to end.
+fn read_ciphertext(
+    file: &dyn StorageFile,
+    position: u64,
+    len: usize,
+    end: u64,
+) -> io::Result<Vec<u8>> {
     let mut ciphertext = vec![0u8; len];
-    let read = read_fully_at(file, &mut ciphertext, position)?;
+    let read = read_to_end_at(file, &mut ciphertext, position, Some(end))?;
     ciphertext.truncate(read);
     Ok(ciphertext)
 }
@@ -117,8 +123,9 @@ impl OpenCryptoFile {
         let allowed = (position < self.expected_size).then(|| self.reads_ahead.begin());
         if let Some(running) = allowed.flatten() {
             let (file, (done, ciphertext)) = (self.file.clone(), sync_channel(1));
+            let end = self.expected_size;
             let started = std::thread::Builder::new().spawn(move || {
-                let ciphertext = read_ciphertext(&*file, position, ahead * chunk_size);
+                let ciphertext = read_ciphertext(&*file, position, ahead * chunk_size, end);
                 drop(file); // before it stops counting
                 let _ = done.send(ciphertext);
                 drop(running);
@@ -146,7 +153,12 @@ impl OpenCryptoFile {
         Ok(Run {
             first: index,
             count: count as u64,
-            ciphertext: read_ciphertext(&*self.file, position, count * chunk_size)?,
+            ciphertext: read_ciphertext(
+                &*self.file,
+                position,
+                count * chunk_size,
+                self.expected_size,
+            )?,
             chunk_size,
         })
     }

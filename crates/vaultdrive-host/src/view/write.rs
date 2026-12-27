@@ -8,7 +8,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
-use vaultdrive_core::fs::{DirEntry, FileHandle, FilesystemEvent, OpenOptions, Place};
+use vaultdrive_core::fs::{Asked, DirEntry, FileHandle, FilesystemEvent, OpenOptions, Place};
 use vaultdrive_core::storage::FileTimes;
 use vaultdrive_core::FileAttributes;
 
@@ -64,7 +64,7 @@ impl VaultView {
     /// Creates a new file (staged as `.vdtmp`) or opens an existing one (D1, D7, D9, D12, Point 8).
     pub fn create_file(&self, path: &[u16], create_new: bool) -> io::Result<OpenNode> {
         self.assert_writable()?;
-        let (parent, name, real_path) = self.split_new_path(path)?;
+        let (parent, name, real_path) = self.split_new_path(path, Asked::Lately)?;
         self.check_new_name(&name)?;
         let wide_name: Vec<u16> = name.encode_utf16().collect();
         if let Some(existing) = self.find_in(&parent, &wide_name)? {
@@ -129,7 +129,7 @@ impl VaultView {
     /// Creates a new directory (D7, D9, D12, Point 8).
     pub fn create_dir(&self, path: &[u16]) -> io::Result<OpenNode> {
         self.assert_writable()?;
-        let (parent, name, real_path) = self.split_new_path(path)?;
+        let (parent, name, real_path) = self.split_new_path(path, Asked::Now)?;
         self.check_new_name(&name)?;
         let wide_name: Vec<u16> = name.encode_utf16().collect();
         if self.find_in(&parent, &wide_name)?.is_some() {
@@ -384,7 +384,7 @@ impl VaultView {
         let Some(src_item) = &node.item else {
             return Err(denied("cannot rename root"));
         };
-        let (dst_parent, dst_name, dst_real_path) = self.split_new_path(new_path)?;
+        let (dst_parent, dst_name, dst_real_path) = self.split_new_path(new_path, Asked::Now)?;
         self.check_new_name(&dst_name)?;
 
         if src_item.is_directory() {
@@ -591,7 +591,7 @@ impl VaultView {
         (*lock(&open.file)).and_then(|id| lock(&self.open).files.get(&id).cloned())
     }
 
-    fn attach_handle(&self, open: &OpenNode, handle: FileHandle) -> io::Result<()> {
+    pub(super) fn attach_handle(&self, open: &OpenNode, handle: FileHandle) -> io::Result<()> {
         let mut id = lock(&open.file);
         let mut table = lock(&self.open);
         if table.closed {
@@ -630,11 +630,16 @@ impl VaultView {
     }
 
     /// Splits a Windows path into `(parent_dir, nfc_name, normalized_wide_path)` (Point 8). Something is
-    /// going to be put there, so the folders on the way must still be those that were listed.
-    fn split_new_path(&self, path: &[u16]) -> io::Result<(Arc<Directory>, String, Vec<u16>)> {
+    /// going to be put there, so the folders on the way must still be those that were listed. For a new
+    /// file an answer from a moment ago will do: it is asked again when the file gets its name.
+    fn split_new_path(
+        &self,
+        path: &[u16],
+        asked: Asked,
+    ) -> io::Result<(Arc<Directory>, String, Vec<u16>)> {
         for _ in 0..2 {
             let split = self.split_listed_path(path)?;
-            if self.is_reachable(&split.0)? {
+            if self.is_reachable(&split.0, asked)? {
                 return Ok(split);
             }
         }

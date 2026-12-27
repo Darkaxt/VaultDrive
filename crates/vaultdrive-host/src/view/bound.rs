@@ -24,6 +24,26 @@ impl VaultView {
         Ok(self.opened(node))
     }
 
+    /// Opens a node to use it, and the contents of a file with it. Whoever does that means both to be of
+    /// the file that has the name now.
+    pub fn open_node_and_contents(&self, node: Node) -> io::Result<OpenNode> {
+        let is_plain = |item: &&Arc<Item>| item.link.is_none() && !item.is_directory();
+        let Some(item) = node.item.as_ref().filter(is_plain) else {
+            let open = self.open_node(node, true)?;
+            self.open_contents(&open)?;
+            return Ok(open);
+        };
+        let mut item = Item::clone(item);
+        let handle = self.fs.open_bound(&mut item.entry)?;
+        item.attributes = item.entry.attributes.clone();
+        let open = self.opened(Node {
+            item: Some(Arc::new(item)),
+            ..node
+        });
+        self.attach_handle(&open, handle)?;
+        Ok(open)
+    }
+
     /// An open node that follows its file when another handle renames it.
     pub(super) fn opened(&self, node: Node) -> OpenNode {
         let open = OpenNode::from(node);

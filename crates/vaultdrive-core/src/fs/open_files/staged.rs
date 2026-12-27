@@ -1,6 +1,7 @@
 //! Staged (unpublished) file lifecycle, cleanup-time publish/sync and write-list integration
 //! for [`OpenCryptoFiles`] and [`FileHandle`] (D1–D5, D10).
 use super::{normalize, FileHandle, OpenCryptoFiles, SharedFile};
+use crate::fs::dir_id::Asked;
 use crate::fs::events::{EventSink, FilesystemEvent};
 use crate::fs::open_file::{OpenCryptoFile, OpenOptions};
 use crate::fs::path_mapper::CryptoPathMapper;
@@ -65,6 +66,7 @@ impl OpenCryptoFiles {
             },
         )?;
         open.count_reads_ahead_in(&self.reads_ahead);
+        open.trust_checks_for(self.trust);
         let file = Arc::new(std::sync::Mutex::new(open));
         {
             let mut files = crate::fs::lock(&self.registry.files);
@@ -385,13 +387,18 @@ impl FileHandle {
     }
 
     /// Refuses if the folder a new file was made in is not where it was: it would get its name where
-    /// nobody finds it.
+    /// nobody finds it. That folder itself is asked for now; who copies a tree would wait longest for
+    /// the ones above it, which seldom change.
     fn assert_way(ctx: &PublishContext, file: &OpenCryptoFile) -> io::Result<()> {
-        for (dir_file, id) in file.way() {
-            match ctx.mapper.dir_ids.read_now(dir_file) {
-                Ok(Some(now)) if now == *id => {}
-                Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(e),
-                _ => return Err(crate::fs::write_conflict("the folder of the new file")),
+        for (i, (dir_file, id)) in file.way().iter().enumerate() {
+            let is_its_own = i + 1 == file.way().len();
+            let asked = if is_its_own {
+                Asked::Now
+            } else {
+                Asked::Lately
+            };
+            if !ctx.mapper.dir_ids.is_still(dir_file, id, asked)? {
+                return Err(crate::fs::write_conflict("the folder of the new file"));
             }
         }
         Ok(())

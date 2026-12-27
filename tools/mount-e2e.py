@@ -1,14 +1,16 @@
 """Mounts a generated vault with vaultdrive-host, checks everything on the drive, and measures it.
 
     python -I mount-e2e.py --host vaultdrive-host.exe --testvault testvault.exe --work EMPTY_FOLDER
-                           [--place NEW_FOLDER] [--drive X:] [--spare Y:] [--strict] [--measure-only]
+                           [--place NEW_FOLDER] [--drive X:] [--spare Y:] [--strict]
+                           [--only locks,writes,live,devices,measure]
 
 `--place` puts the vault and the plain copy it is compared with somewhere else, for example on the
 streaming drive. `testvault` is an example of vaultdrive-host. Checks: contents by hash, names in
 any case and composition, aliases, refused changes, locking with an open file, a wrong password,
 storage that vanishes (a `subst` drive that is removed), changes of the ciphertext by others, and
 two devices with the same vault. Exit code 0 only if all of them passed; the
-measured thresholds of the specification only count with `--strict`.
+measured thresholds of the specification only count with `--strict`. Parts named with `--only` can
+run at the same time with folders and letters of their own; `measure` has to run alone.
 """
 import argparse, ctypes, hashlib, json, os, pathlib, random, shutil, statistics, string, subprocess, sys
 import threading, time
@@ -19,7 +21,7 @@ for name in ("host", "testvault", "work"):
 for name in ("place", "drive", "spare", "keep-vault"):
     ap.add_argument("--" + name)
 ap.add_argument("--strict", action="store_true")
-ap.add_argument("--measure-only", action="store_true")
+ap.add_argument("--only", default="locks,writes,live,devices,measure")
 args = ap.parse_args()
 
 PASSWORD = "test-password-123"
@@ -472,7 +474,10 @@ def check_live():
         other = new_node("other.bin", b"B" * (20 * MIB))
         reader = open(folder + "\\open.bin", "rb", buffering=0)
         begin = reader.read(4096)
-        os.replace(other, target)
+        # As a local program does it: Windows replaces no open file with a single rename.
+        os.rename(target, place / "replaced")
+        os.rename(other, target)
+        time.sleep(0.05)  # for 20 ms a read may rely on the last check
         seen, refused = b"", False
         try:
             while part := reader.read(MIB):
@@ -743,11 +748,9 @@ fill()
 place.mkdir(parents=True)
 shutil.copytree(source, plain)
 subprocess.run([args.testvault, str(vault), PASSWORD, str(source)], check=True)
-if not args.measure_only:
-    check_locks()
-    check_writes()
-    check_live()
-    check_devices()
-measure()
+parts = {"locks": check_locks, "writes": check_writes, "live": check_live,
+         "devices": check_devices, "measure": measure}
+for part in args.only.split(","):
+    parts[part]()
 print("FAILED: " + ", ".join(failed) if failed else "PASSED")
 sys.exit(bool(failed))

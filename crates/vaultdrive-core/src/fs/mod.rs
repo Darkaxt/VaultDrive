@@ -28,7 +28,7 @@ pub use crypto_fs::{
     is_node_name, new_beacon_id, Beacon, BeaconFile, Change, CryptoFs, CryptoFsOptions, LinkEnd,
     OwnChanges, DEFAULT_MAX_CLEARTEXT_NAME_LENGTH,
 };
-pub use dir_id::DirIdLoader;
+pub use dir_id::{Asked, DirIdLoader};
 pub use dir_stream::{DirContents, DirEntry};
 pub use events::{discard_events, EventCollector, EventSink, FilesystemEvent};
 pub use name_decryptor::decrypt_filename;
