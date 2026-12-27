@@ -15,8 +15,8 @@ use crate::fs::long_names::{
 use crate::fs::path::child_display;
 use crate::fs::unpublished::{normalize, UnpublishedEntry};
 use crate::fs::{
-    self, CiphertextDirectory, CiphertextFilePath, CiphertextFileType, CleartextPath, DirEntry,
-    FileHandle, OpenOptions,
+    self, CiphertextDirectory, CiphertextFilePath, CiphertextFileType, CleartextPath, DirContents,
+    DirEntry, FileHandle, OpenOptions,
 };
 use crate::storage::{staged_path, FileId, FileTimes};
 use std::io;
@@ -51,8 +51,35 @@ impl CryptoFs {
         dir: &CiphertextDirectory,
         shown_as: &CleartextPath,
     ) -> io::Result<Vec<DirEntry>> {
+        Ok(self.directory_contents(dir, shown_as)?.entries)
+    }
+
+    /// [`read_directory`](Self::read_directory), and whether something was left out for now.
+    pub fn directory_contents(
+        &self,
+        dir: &CiphertextDirectory,
+        shown_as: &CleartextPath,
+    ) -> io::Result<DirContents> {
         self.stats.increment_accesses();
         self.lister().list_ciphertext_dir(shown_as, dir)
+    }
+
+    /// Forgets what is known about a stored node, because somebody else may have changed it.
+    pub fn forget_node(&self, node: &Path) {
+        if self.dir_ids.forget_read(&node.join(DIR_FILE_NAME)) {
+            self.mapper.invalidate_path_mapping(&CleartextPath::root());
+        }
+    }
+
+    /// The same for the whole vault. Open files are not affected: they look for themselves.
+    pub fn forget_all_nodes(&self) {
+        self.dir_ids.forget_all_read();
+        self.mapper.invalidate_path_mapping(&CleartextPath::root());
+    }
+
+    /// Whether the file stored at this node is open here.
+    pub fn is_open(&self, node: &Path) -> bool {
+        self.open_files.get_cached(&entry_file_path(node)).is_some()
     }
 
     /// The content directory of a listed directory.

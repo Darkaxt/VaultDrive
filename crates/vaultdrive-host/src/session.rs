@@ -56,11 +56,16 @@ impl Session {
             return Err(locked()); // what was read must not get out any more
         }
         if result.is_err() {
-            if let Some(poke) = &*lock(&self.poke) {
-                poke.poke();
-            }
+            self.look_at_storage();
         }
         result
+    }
+
+    /// Something failed: makes somebody look whether the storage is still there.
+    pub fn look_at_storage(&self) {
+        if let Some(poke) = &*lock(&self.poke) {
+            poke.poke();
+        }
     }
 
     /// Closes every file and wipes the keys. Whatever is asked from now on fails.

@@ -1,11 +1,10 @@
 //! Write, create, rename, delete, times and cleanup operations on [`VaultView`]
 //! (D7, D9, D10, D12, Points 1, 4, 5, 8, 9, 12).
 use super::bound::renamed;
-use super::{Directory, Found, Item, LinkTarget, Listing, Node, OpenNode, VaultView, SEPARATOR};
+use super::{Directory, Found, Item, LinkTarget, Node, OpenNode, VaultView, SEPARATOR};
 use crate::lock;
-use crate::names::{fold, is_representable, NameIndex};
+use crate::names::{fold, is_representable};
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
@@ -35,89 +34,6 @@ impl VaultView {
             ciphertext_path: path,
             reason: err.to_string(),
         });
-    }
-
-    /// Drops cached listing for `dir_path` when an in-place update is not certain.
-    pub(super) fn invalidate_dir(&self, dir_path: &Path) {
-        let slot = lock(&self.listings).get(dir_path).cloned();
-        if let Some(slot) = slot {
-            *lock(&slot) = None;
-        }
-    }
-
-    /// Inserts a newly created, unaliased item into the cached listing without extending its TTL
-    /// (Point 12). Falls back to invalidation if aliases or a collision exist.
-    fn listing_insert(&self, dir_path: &Path, item: Arc<Item>) {
-        let Some(slot) = lock(&self.listings).get(dir_path).cloned() else {
-            return;
-        };
-        let mut slot = lock(&slot);
-        let Some((made, listing)) = slot.as_ref() else {
-            return;
-        };
-        if made.elapsed() >= self.listing_ttl || listing.items.iter().any(|i| i.aliased) {
-            *slot = None;
-            return;
-        }
-        let mut updated = (**listing).clone();
-        if updated
-            .index
-            .insert_unaliased(&item.entry.cleartext_name)
-            .is_none()
-        {
-            *slot = None;
-            return;
-        }
-        updated.items.push(item);
-        *slot = Some((*made, Arc::new(updated)));
-    }
-
-    /// Removes an item from the cached listing in place without extending its TTL (Point 12).
-    /// Falls back to invalidation if any aliased item exists in the folder.
-    fn listing_remove(&self, dir_path: &Path, name: &[u16]) {
-        let Some(slot) = lock(&self.listings).get(dir_path).cloned() else {
-            return;
-        };
-        let mut slot = lock(&slot);
-        let Some((made, listing)) = slot.as_ref() else {
-            return;
-        };
-        if made.elapsed() >= self.listing_ttl || listing.items.iter().any(|i| i.aliased) {
-            *slot = None;
-            return;
-        }
-        let Some(pos) = listing.position(name) else {
-            return;
-        };
-        let mut items = listing.items.clone();
-        items.remove(pos);
-        let index = NameIndex::new(items.iter().map(|i| i.entry.cleartext_name.as_str()));
-        *slot = Some((*made, Arc::new(Listing { items, index })));
-    }
-
-    /// Replaces one item's attributes in place without extending the listing's TTL (Point 12).
-    fn listing_replace_attrs(&self, dir_path: &Path, name: &[u16], attrs: FileAttributes) {
-        let Some(slot) = lock(&self.listings).get(dir_path).cloned() else {
-            return;
-        };
-        let mut slot = lock(&slot);
-        let Some((made, listing)) = slot.as_ref() else {
-            return;
-        };
-        if made.elapsed() >= self.listing_ttl {
-            *slot = None;
-            return;
-        }
-        let Some(pos) = listing.position(name) else {
-            return;
-        };
-        let old = &listing.items[pos];
-        let mut updated = (**listing).clone();
-        updated.items[pos] = Arc::new(Item {
-            attributes: attrs,
-            ..(**old).clone()
-        });
-        *slot = Some((*made, Arc::new(updated)));
     }
 
     /// The attributes of an open node: size and time of the open file, whoever changes it, and else

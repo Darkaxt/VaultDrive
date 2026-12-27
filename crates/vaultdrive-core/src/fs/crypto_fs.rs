@@ -4,7 +4,7 @@ use super::attrs::{attributes_of, FileAttributes};
 use super::ciphertext_path::{CiphertextDirectory, CiphertextFileType};
 use super::dir_id::{encrypt_dir_id, DirIdLoader};
 use super::dir_stream::{DirEntry, DirectoryLister};
-use super::events::{discard_events, EventSink};
+use super::events::{discard_events, without_repetitions, EventSink};
 use super::open_file::OpenOptions;
 use super::open_files::{FileHandle, OpenCryptoFiles, PublishContext, RngFactory};
 use super::path::CleartextPath;
@@ -108,10 +108,11 @@ impl CryptoFs {
     /// `vault` is dropped (zeroised) here; only the derived `Cryptor` lives on.
     pub fn with_rng(
         vault: OpenedVault,
-        options: CryptoFsOptions,
+        mut options: CryptoFsOptions,
         rng: Box<dyn Rng + Send>,
         rng_factory: RngFactory,
     ) -> Self {
+        options.events = without_repetitions(options.events);
         let OpenedVault {
             storage,
             path,

@@ -10,26 +10,30 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use vaultdrive_core::fs::{CryptoFs, DirEntry, FileHandle, LinkEnd};
 use vaultdrive_core::{CiphertextDirectory, CiphertextFileType, CleartextPath, FileAttributes};
 
 mod bound;
+mod listings;
 mod write;
+
+use listings::Slot;
+pub use listings::{ChangeKind, DriveChange, StoredChange, StoredKind};
 
 /// How long a listing is good for. What another device changed shows up after this at the latest.
 pub const LISTING_TTL: Duration = Duration::from_secs(10);
-/// Listings that are kept at most.
-const MAX_LISTINGS: usize = 2048;
 const SEPARATOR: u16 = b'\\' as u16;
 
 /// A directory that can be listed.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Directory {
     /// The content directories from the root to this one.
     trail: Vec<CiphertextDirectory>,
     /// Only names the directory in events: it is composed, so another one may have this path.
     path: CleartextPath,
+    /// Where it is on the drive, in its real spelling; empty for the root.
+    drive_path: Vec<u16>,
 }
 
 impl Directory {
@@ -95,6 +99,8 @@ impl Item {
 pub struct Listing {
     pub items: Vec<Arc<Item>>,
     index: NameIndex,
+    /// Something is not shown, because a part of it has not arrived yet.
+    incomplete: bool,
 }
 
 impl Listing {
@@ -168,8 +174,6 @@ struct OpenFiles {
     closed: bool,
 }
 
-type Slot = Arc<Mutex<Option<(Instant, Arc<Listing>)>>>;
-
 #[derive(Debug)]
 pub struct VaultView {
     fs: CryptoFs,
@@ -180,6 +184,10 @@ pub struct VaultView {
     open: Mutex<OpenFiles>,
     /// Everything that is open on the drive, whether or not its file is.
     nodes: Mutex<Vec<Weak<Mutex<Node>>>>,
+    /// What changed on the drive without a program having done it there, for the system to be told.
+    changes: Mutex<Vec<DriveChange>>,
+    /// There is a link in some listing.
+    has_links: AtomicBool,
 }
 
 impl VaultView {
@@ -187,6 +195,7 @@ impl VaultView {
         let root = Arc::new(Directory {
             trail: vec![fs.root_directory()],
             path: CleartextPath::root(),
+            drive_path: Vec::new(),
         });
         Self {
             fs,
@@ -195,6 +204,8 @@ impl VaultView {
             listings: Mutex::default(),
             open: Mutex::default(),
             nodes: Mutex::default(),
+            changes: Mutex::default(),
+            has_links: AtomicBool::new(false),
         }
     }
 
@@ -250,8 +261,12 @@ impl VaultView {
     fn enter(&self, parent: &Directory, item: &Item) -> io::Result<Directory> {
         let mut trail = parent.trail.clone();
         trail.push(self.fs.directory_of(&item.entry)?);
+        let mut drive_path = parent.drive_path.clone();
+        drive_path.push(SEPARATOR);
+        drive_path.extend_from_slice(&item.name);
         Ok(Directory {
             trail,
+            drive_path,
             path: parent
                 .path
                 .join(&item.entry.cleartext_name)
@@ -286,6 +301,7 @@ impl VaultView {
         Ok(Arc::new(Listing {
             items,
             index: listing.index.clone(),
+            incomplete: listing.incomplete,
         }))
     }
 
@@ -312,52 +328,6 @@ impl VaultView {
             attributes: attrs,
             ..(**item).clone()
         })
-    }
-
-    fn listing(&self, dir: &Directory) -> io::Result<Arc<Listing>> {
-        let slot = {
-            let mut listings = lock(&self.listings);
-            if listings.len() >= MAX_LISTINGS && !listings.contains_key(&dir.content().path) {
-                listings.retain(|_, slot| Arc::strong_count(slot) > 1); // being made right now
-            }
-            listings
-                .entry(dir.content().path.clone())
-                .or_default()
-                .clone()
-        };
-        let mut slot = lock(&slot);
-        if let Some((made, listing)) = &*slot {
-            if made.elapsed() < self.listing_ttl {
-                return Ok(listing.clone());
-            }
-        }
-        *slot = None;
-        let made = Instant::now();
-        let listing = Arc::new(self.read_listing(dir)?);
-        *slot = Some((made, listing.clone()));
-        Ok(listing)
-    }
-
-    fn read_listing(&self, dir: &Directory) -> io::Result<Listing> {
-        // sorted by the stored name, which decides who of two twins keeps it
-        let entries = self.fs.read_directory(dir.content(), &dir.path)?;
-        let index = NameIndex::new(entries.iter().map(|e| e.cleartext_name.as_str()));
-        let items = entries
-            .into_iter()
-            .zip(index.shown())
-            .map(|(entry, shown)| {
-                let (attributes, link, target) = self.resolve(dir, &entry);
-                Arc::new(Item {
-                    name: shown.name.encode_utf16().collect(),
-                    aliased: shown.aliased,
-                    attributes,
-                    link,
-                    entry,
-                    target,
-                })
-            })
-            .collect();
-        Ok(Listing { items, index })
     }
 
     /// What an entry looks like: a link like the file it leads to, or else like an empty file.

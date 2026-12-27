@@ -1,4 +1,5 @@
-//! The Windows calls that have no safe wrapper. All `unsafe` of this crate is in this file.
+//! The Windows calls that have no safe wrapper. All `unsafe` of this crate is in this file
+//! and in [`dir_watch`](crate::dir_watch).
 #![allow(unsafe_code)]
 use std::ffi::c_void;
 use std::io;

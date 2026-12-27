@@ -16,6 +16,7 @@ use crate::constants::{
 use crate::storage::{FileId, Metadata, Storage};
 use crate::Cryptor;
 use regex::Regex;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
@@ -51,6 +52,15 @@ pub struct DirEntry {
     pub identity: Option<FileId>,
 }
 
+/// What a directory holds at one moment.
+#[derive(Debug, Clone)]
+pub struct DirContents {
+    /// Sorted by name.
+    pub entries: Vec<DirEntry>,
+    /// Something in it is not shown, because a part of it is missing that may still arrive.
+    pub incomplete: bool,
+}
+
 /// `DirectoryStreamFactory.matchesEncryptedContentPattern`
 pub fn matches_encrypted_content_pattern(name: &str) -> bool {
     name.chars().count() >= MIN_CIPHER_NAME_LENGTH
@@ -83,14 +93,14 @@ impl std::fmt::Debug for DirectoryLister<'_> {
 impl DirectoryLister<'_> {
     pub fn list(&self, cleartext_dir: &CleartextPath) -> io::Result<Vec<DirEntry>> {
         let dir = self.mapper.ciphertext_dir(cleartext_dir)?;
-        self.list_ciphertext_dir(cleartext_dir, &dir)
+        Ok(self.list_ciphertext_dir(cleartext_dir, &dir)?.entries)
     }
 
     pub fn list_ciphertext_dir(
         &self,
         cleartext_dir: &CleartextPath,
         dir: &CiphertextDirectory,
-    ) -> io::Result<Vec<DirEntry>> {
+    ) -> io::Result<DirContents> {
         let mut nodes: Vec<(String, PathBuf, Metadata)> = self
             .mapper
             .storage
@@ -111,7 +121,10 @@ impl DirectoryLister<'_> {
         self.overlay_open_files(&mut out);
         self.append_unpublished(dir, &mut out);
         out.sort_by(|a, b| a.cleartext_name.cmp(&b.cleartext_name));
-        Ok(out)
+        Ok(DirContents {
+            entries: out,
+            incomplete: ctx.incomplete.get(),
+        })
     }
 
     /// Updates listed file entries with unsaved size and mtime from open handles (D12).
@@ -223,6 +236,7 @@ impl DirectoryLister<'_> {
             max_cleartext_file_name_length: super::capabilities::max_cleartext_file_name_length(
                 self.mapper.shortening_threshold(),
             ),
+            incomplete: Cell::new(false),
         }
     }
 }
@@ -241,6 +255,8 @@ struct NodeContext<'a> {
     cleartext_dir: &'a CleartextPath,
     /// math from `FileSystemCapabilityChecker.determineSupportedCleartextFileNameLength`
     max_cleartext_file_name_length: usize,
+    /// See [`DirContents::incomplete`].
+    incomplete: Cell<bool>,
 }
 
 impl NodeContext<'_> {
@@ -257,7 +273,7 @@ impl NodeContext<'_> {
         let node = if name.ends_with(CRYPTOMATOR_FILE_SUFFIX) {
             self.process_c9r(name, path)
         } else if name.ends_with(DEFLATED_FILE_SUFFIX) {
-            self.process_c9s(path)
+            self.process_c9s(name, path)
         } else {
             None // `.c9u`: in-use markers are skipped (Hub-only; never created by us)
         };
@@ -274,6 +290,13 @@ impl NodeContext<'_> {
             ciphertext_path: path,
             extracted_ciphertext: extracted,
         };
+        self.resolve_conflict(|resolver| resolver.process(node, name))
+    }
+
+    fn resolve_conflict(
+        &self,
+        process: impl FnOnce(&ConflictResolver<'_>) -> Resolution,
+    ) -> Option<NamedNode> {
         let encrypt_name = |name: &str| {
             self.cryptor()
                 .file_name_cryptor()
@@ -284,13 +307,15 @@ impl NodeContext<'_> {
             events: self.lister.events,
             cleartext_dir: self.cleartext_dir,
             max_cleartext_name_length: self.max_cleartext_file_name_length,
+            shortening_threshold: self.lister.mapper.shortening_threshold(),
             read_only: self.lister.read_only,
             encrypt_name: &encrypt_name,
         };
-        match resolver.process(node, name) {
+        match process(&resolver) {
             Resolution::Listed(node) => Some(node),
             // The canonical node is in the listing itself; its name must not appear twice.
-            Resolution::DuplicateOf(_) | Resolution::Hidden => None,
+            Resolution::DuplicateOf(_) => None,
+            Resolution::Hidden => self.not_yet(),
         }
     }
 
@@ -335,9 +360,18 @@ impl NodeContext<'_> {
         }
     }
 
-    /// `C9sInflator.process`: undecryptable or uninflatable `.c9s` nodes are skipped.
-    fn process_c9s(&self, path: PathBuf) -> Option<NamedNode> {
-        let c9r_name = inflate(self.storage(), &path).ok()?;
+    /// Leaves a node out of the listing that may be complete later.
+    fn not_yet<T>(&self) -> Option<T> {
+        self.incomplete.set(true);
+        None
+    }
+
+    /// `C9sInflator.process`: undecryptable or uninflatable `.c9s` nodes are skipped. Then the
+    /// conflicts are resolved, see [`ConflictResolver::process_shortened`].
+    fn process_c9s(&self, name: &str, path: PathBuf) -> Option<NamedNode> {
+        let Ok(c9r_name) = inflate(self.storage(), &path) else {
+            return self.not_yet();
+        };
         let extracted = c9r_name
             .strip_suffix(CRYPTOMATOR_FILE_SUFFIX)
             .unwrap_or(&c9r_name)
@@ -347,11 +381,12 @@ impl NodeContext<'_> {
             .file_name_cryptor()
             .decrypt_filename(&extracted, &[self.dir_id.as_bytes()])
             .ok()?;
-        Some(NamedNode {
+        let node = NamedNode {
             cleartext_name,
             ciphertext_path: path,
             extracted_ciphertext: extracted,
-        })
+        };
+        self.resolve_conflict(|resolver| resolver.process_shortened(node, name))
     }
 
     /// What a node is, asking the storage as little as possible: a plain file nothing, a directory
@@ -379,12 +414,12 @@ impl NodeContext<'_> {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => {
                         Some(self.entry(node, Directory, meta, Some(dir)))
                     }
-                    _ => None,
+                    _ => self.not_yet(),
                 }
             }
             Err(e) => match e.kind() {
                 io::ErrorKind::NotFound => {} // some other kind of node
-                io::ErrorKind::InvalidData => return None,
+                io::ErrorKind::InvalidData => return self.not_yet(), // empty so far, or broken
                 _ => return Some(self.entry(node, Directory, meta, None)),
             },
         }
@@ -405,7 +440,7 @@ impl NodeContext<'_> {
             cleartext_path: child_display(self.cleartext_dir, &node.cleartext_name),
             ciphertext_path: node.ciphertext_path,
         });
-        None
+        self.not_yet()
     }
 
     fn entry(
@@ -692,6 +727,127 @@ mod tests {
         std::fs::write(link_dup.join(SYMLINK_FILE_NAME), b"target").unwrap();
         assert_eq!(fx.names(false), vec!["d", "l"]);
         assert!(!dup.exists() && !link_dup.exists());
+    }
+
+    /// A copy of a shortened node as the sync client names it.
+    fn copy_node(node: &std::path::Path) -> PathBuf {
+        let name = node.file_name().unwrap().to_string_lossy().into_owned();
+        let copy = node.with_file_name(name.replace(".c9s", " (1).c9s"));
+        std::fs::create_dir(&copy).unwrap();
+        for file in std::fs::read_dir(node).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+        }
+        copy
+    }
+
+    fn long(suffix: &str) -> String {
+        format!("{}{suffix}.txt", "x".repeat(200))
+    }
+
+    #[test]
+    fn a_conflicting_copy_of_a_long_name_gets_a_long_name_of_its_own() {
+        let fx = fx(220);
+        let canonical = fx.write_file(&long(""), b"mine");
+        let copy = copy_node(&canonical);
+        assert_eq!(fx.names(false), vec![long(" (1)"), long("")]);
+        assert!(canonical.exists() && !copy.exists());
+        assert_eq!(fx.events.kinds(), vec!["CONFLICT_RESOLVED"]);
+        // stored the way everybody finds it
+        let own = CleartextPath::root().join(&long(" (1)")).unwrap();
+        let own = fx.mapper.ciphertext_file_path(&own).unwrap();
+        assert!(own.is_shortened() && own.file_path().exists());
+        copy_node(&canonical);
+        assert_eq!(fx.names(false), vec![long(" (1)"), long(" (2)"), long("")]);
+        assert_eq!(fx.names(false).len(), 3);
+    }
+
+    /// The new name was written, but the node not renamed any more.
+    #[test]
+    fn an_interrupted_rename_of_a_long_name_is_finished() {
+        let fx = fx(220);
+        let canonical = fx.write_file(&long(""), b"mine");
+        let copy = copy_node(&canonical);
+        let own = CleartextPath::root().join(&long(" (1)")).unwrap();
+        let own = fx.mapper.ciphertext_file_path(&own).unwrap();
+        let other = fx.write_file(&long(" (1)"), b"");
+        std::fs::copy(other.join("name.c9s"), copy.join("name.c9s")).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+        assert_eq!(fx.names(false), vec![long(" (1)"), long("")]);
+        assert!(own.file_path().exists() && !copy.exists());
+    }
+
+    #[test]
+    fn a_copied_long_directory_goes_and_a_different_one_stays() {
+        let fx = fx(220);
+        let name = "d".repeat(200);
+        let node = fx.make_dir(&name, "2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f");
+        let deflated = fx
+            .mapper
+            .ciphertext_file_path(&CleartextPath::root().join(&name).unwrap())
+            .unwrap();
+        deflated.persist_long_file_name(&Storage::local()).unwrap();
+        let copy = copy_node(&node);
+        assert_eq!(fx.names(false), vec![name.clone()]);
+        assert!(node.exists() && !copy.exists());
+        let copy = copy_node(&node);
+        let other = "aaaaaaaa-0b8a-4e6f-9c5d-1a2b3c4d5e6f";
+        std::fs::create_dir_all(fx.mapper.resolve_directory_id(other).path).unwrap();
+        std::fs::write(copy.join(DIR_FILE_NAME), other).unwrap();
+        assert_eq!(fx.names(false), vec![name.clone(), format!("{name} (1)")]);
+        // moved back if nothing else has the name
+        std::fs::rename(&node, &copy).unwrap();
+        assert_eq!(fx.names(false).len(), 2);
+        assert!(node.exists() && !copy.exists());
+    }
+
+    #[test]
+    fn a_read_only_vault_shows_a_long_name_once_and_changes_nothing() {
+        let fx = fx(220);
+        let canonical = fx.write_file(&long(""), b"mine");
+        let copy = copy_node(&canonical);
+        assert_eq!(fx.names(true), vec![long("")]);
+        assert!(copy.exists());
+        assert_eq!(fx.events.take().len(), 1);
+        std::fs::remove_dir_all(&canonical).unwrap();
+        assert_eq!(fx.names(true), vec![long("")]);
+        assert!(copy.exists() && fx.events.take().is_empty());
+    }
+
+    #[test]
+    fn a_listing_says_whether_something_is_still_missing() {
+        let fx = fx(220);
+        let events = fx.events.sink();
+        let lister = DirectoryLister {
+            mapper: &fx.mapper,
+            cryptor: &fx.cryptor,
+            events: &events,
+            read_only: false,
+            open_files: None,
+            unpublished: None,
+        };
+        let incomplete = || {
+            let root = fx.mapper.root();
+            let contents = lister.list_ciphertext_dir(&CleartextPath::root(), root);
+            contents.unwrap().incomplete
+        };
+        let node = fx.make_dir("d", "2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f");
+        fx.write_file(&long(""), b"");
+        assert!(!incomplete());
+        let content = fx
+            .mapper
+            .resolve_directory_id("2f3a8f2e-0b8a-4e6f-9c5d-1a2b3c4d5e6f")
+            .path;
+        std::fs::remove_dir(&content).unwrap();
+        assert!(incomplete(), "no content directory");
+        std::fs::create_dir(&content).unwrap();
+        assert!(!incomplete());
+        fx.mapper.dir_ids.forget_all_read();
+        std::fs::remove_file(node.join(DIR_FILE_NAME)).unwrap();
+        assert!(incomplete(), "no type file");
+        std::fs::remove_dir(&node).unwrap();
+        std::fs::create_dir(node.with_file_name(format!("{}.c9s", "A".repeat(28)))).unwrap();
+        assert!(incomplete(), "no long name");
     }
 
     #[test]

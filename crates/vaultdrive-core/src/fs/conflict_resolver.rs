@@ -3,25 +3,33 @@
 //!
 //! Deviations from cryptofs: a vault opened read-only is never changed; a duplicate directory that
 //! was removed is reported as such, because the canonical one is in the listing anyway; alternative
-//! names are limited by their UTF-8 length, which is what decides the length of the encrypted name.
+//! names are limited by their UTF-8 length, which is what decides the length of the encrypted name;
+//! copies of shortened nodes ("… (1).c9s") are resolved too, which cryptofs lists twice.
 use super::dir_stream::NamedNode;
 use super::events::{EventSink, FilesystemEvent};
+use super::long_names::deflate;
 use super::path::{child_display, CleartextPath};
-use crate::constants::{CRYPTOMATOR_FILE_SUFFIX, DIR_FILE_NAME, SYMLINK_FILE_NAME};
+use crate::constants::{
+    CONTENTS_FILE_NAME, CRYPTOMATOR_FILE_SUFFIX, DEFLATED_FILE_SUFFIX, DIR_FILE_NAME,
+    INFLATED_FILE_NAME, SYMLINK_FILE_NAME,
+};
 use crate::storage::Storage;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `Constants.MAX_DIR_ID_LENGTH`: a directory id is a UUID.
 const DIR_ID_LENGTH: usize = 36;
 /// `Constants.MAX_SYMLINK_LENGTH`
 const MAX_SYMLINK_LENGTH: usize = 32_767;
+/// What a file system usually allows; a name that is longer already may stay as long as it is.
+const MAX_LONG_NAME_LENGTH: usize = 255;
 
 pub(crate) struct ConflictResolver<'a> {
     pub storage: &'a Storage,
     pub events: &'a EventSink,
     pub cleartext_dir: &'a CleartextPath,
     pub max_cleartext_name_length: usize,
+    pub shortening_threshold: usize,
     pub read_only: bool,
     /// Encrypts a cleartext name for this directory, without the `.c9r` suffix.
     pub encrypt_name: &'a dyn Fn(&str) -> String,
@@ -73,8 +81,33 @@ impl ConflictResolver<'_> {
             Err(io::Error::other("vault is opened read-only"))
         } else {
             let canonical = node.ciphertext_path.with_file_name(canonical_name);
-            self.resolve(&node, full_name, &canonical)
+            self.resolve(&node, full_name, &canonical, Self::rename_conflicting)
         };
+        self.settle(&node, resolved)
+    }
+
+    /// The same for a `.c9s` directory. The name inside of it is `node.extracted_ciphertext`, and
+    /// `full_name` should be the hash of that.
+    pub fn process_shortened(&self, node: NamedNode, full_name: &str) -> Resolution {
+        let long_name = format!("{}{CRYPTOMATOR_FILE_SUFFIX}", node.extracted_ciphertext);
+        let canonical = deflate(&node.ciphertext_path.with_file_name(long_name)).c9s_path;
+        if canonical == node.ciphertext_path {
+            return Resolution::Listed(node);
+        }
+        if full_name.starts_with('.') {
+            return Resolution::Hidden;
+        }
+        let resolved = if !self.read_only {
+            self.resolve(&node, full_name, &canonical, Self::rename_shortened)
+        } else if self.storage.symlink_metadata(&canonical).is_ok() {
+            Err(io::Error::other("vault is opened read-only"))
+        } else {
+            return Resolution::Listed(node); // nothing else has the name
+        };
+        self.settle(&node, resolved)
+    }
+
+    fn settle(&self, node: &NamedNode, resolved: io::Result<Resolution>) -> Resolution {
         resolved.unwrap_or_else(|e| {
             (self.events)(FilesystemEvent::ConflictResolutionFailed {
                 canonical_cleartext_path: child_display(self.cleartext_dir, &node.cleartext_name),
@@ -90,6 +123,7 @@ impl ConflictResolver<'_> {
         conflicting: &NamedNode,
         full_name: &str,
         canonical: &Path,
+        rename: impl Fn(&Self, &NamedNode, &str) -> io::Result<Resolution>,
     ) -> io::Result<Resolution> {
         let canonical_node = || NamedNode {
             ciphertext_path: canonical.to_path_buf(),
@@ -99,7 +133,7 @@ impl ConflictResolver<'_> {
             match self.resolve_trivially(&conflicting.ciphertext_path, canonical)? {
                 Trivial::MovedToCanonical => Resolution::Listed(canonical_node()),
                 Trivial::RemovedDuplicate => Resolution::DuplicateOf(canonical_node()),
-                Trivial::Different => self.rename_conflicting(conflicting, full_name)?,
+                Trivial::Different => rename(self, conflicting, full_name)?,
                 Trivial::Postponed => Resolution::Hidden,
             },
         )
@@ -138,12 +172,22 @@ impl ConflictResolver<'_> {
             };
         }
         // Not two nodes of the same type. If each type is known they are different things.
-        let known = |of: fn(&Comparison) -> bool| of(&dirs) || links.as_ref().is_some_and(of);
-        if known(|c| c.conflicting_known) && known(|c| c.canonical_known) {
+        let known = |node: &Path, of: fn(&Comparison) -> bool| {
+            of(&dirs) || links.as_ref().is_some_and(of) || self.is_shortened_file(node)
+        };
+        if known(conflicting, |c| c.conflicting_known) && known(canonical, |c| c.canonical_known) {
             Ok(Trivial::Different)
         } else {
             Ok(Trivial::Postponed)
         }
+    }
+
+    fn is_shortened_file(&self, node: &Path) -> bool {
+        node.to_string_lossy().ends_with(DEFLATED_FILE_SUFFIX)
+            && self
+                .storage
+                .symlink_metadata(node.join(CONTENTS_FILE_NAME))
+                .is_ok()
     }
 
     /// `compareTypeFile`: a file that is missing or shorter than it must be says nothing.
@@ -170,27 +214,13 @@ impl ConflictResolver<'_> {
 
     /// `renameConflictingFile`: keeps the sync client's suffix if possible, else numbers the copy.
     fn rename_conflicting(&self, node: &NamedNode, full_name: &str) -> io::Result<Resolution> {
-        let cleartext = node.cleartext_name.as_str();
-        let (basename, ext) = match cleartext.rfind('.') {
-            Some(i) if i > 0 => cleartext.split_at(i),
-            _ => (cleartext, ""),
-        };
         // assume the conflict suffix was put between the ciphertext and .c9r
         let conflict_suffix = full_name
             .split_once(&node.extracted_ciphertext)
             .and_then(|(_, rest)| rest.strip_suffix(CRYPTOMATOR_FILE_SUFFIX))
             .unwrap_or("");
-        let available = self.max_cleartext_name_length.saturating_sub(ext.len());
-        let conflict_suffix = prefix(conflict_suffix, available / 2);
-        // room for a numerical " (9)" at least
-        let basename = prefix(
-            basename,
-            available.saturating_sub(conflict_suffix.len().max(4)),
-        );
-        let suffixes =
-            std::iter::once(conflict_suffix.to_string()).chain((1..10).map(|i| format!(" ({i})")));
-        for suffix in suffixes {
-            let new_cleartext = format!("{basename}{suffix}{ext}");
+        let max = self.max_cleartext_name_length;
+        for new_cleartext in alternatives(&node.cleartext_name, conflict_suffix, max) {
             let new_ciphertext = (self.encrypt_name)(&new_cleartext);
             let new_path = node
                 .ciphertext_path
@@ -203,20 +233,95 @@ impl ConflictResolver<'_> {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
-            (self.events)(FilesystemEvent::ConflictResolved {
-                canonical_cleartext_path: child_display(self.cleartext_dir, cleartext),
-                conflicting_ciphertext_path: node.ciphertext_path.clone(),
-                resolved_cleartext_path: child_display(self.cleartext_dir, &new_cleartext),
-                resolved_ciphertext_path: new_path.clone(),
-            });
-            return Ok(Resolution::Listed(NamedNode {
-                cleartext_name: new_cleartext,
-                ciphertext_path: new_path,
-                extracted_ciphertext: new_ciphertext,
-            }));
+            return Ok(self.renamed(node, new_cleartext, new_path, new_ciphertext));
         }
         Ok(Resolution::Hidden) // no free name: keep the original
     }
+
+    /// Gives a shortened node another name that is long as well. The name inside goes first: if it
+    /// ends there, the next listing finds the node under a wrong hash and only has to move it.
+    fn rename_shortened(&self, node: &NamedNode, full_name: &str) -> io::Result<Resolution> {
+        let hash = deflate(Path::new(&format!(
+            "{}{CRYPTOMATOR_FILE_SUFFIX}",
+            node.extracted_ciphertext
+        )))
+        .c9s_path;
+        let hash = hash.to_string_lossy();
+        let conflict_suffix = full_name
+            .strip_prefix(hash.trim_end_matches(DEFLATED_FILE_SUFFIX))
+            .and_then(|rest| rest.strip_suffix(DEFLATED_FILE_SUFFIX))
+            .unwrap_or("");
+        let max = node.cleartext_name.len().max(MAX_LONG_NAME_LENGTH);
+        for new_cleartext in alternatives(&node.cleartext_name, conflict_suffix, max) {
+            let new_ciphertext = (self.encrypt_name)(&new_cleartext);
+            let long_name = format!("{new_ciphertext}{CRYPTOMATOR_FILE_SUFFIX}");
+            let new_path = deflate(&node.ciphertext_path.with_file_name(&long_name)).c9s_path;
+            if long_name.len() <= self.shortening_threshold
+                || self.storage.symlink_metadata(&new_path).is_ok()
+            {
+                continue;
+            }
+            self.storage.write_atomic(
+                node.ciphertext_path.join(INFLATED_FILE_NAME),
+                long_name.as_bytes(),
+            )?;
+            match self
+                .storage
+                .rename_noreplace(&node.ciphertext_path, &new_path)
+            {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+            return Ok(self.renamed(node, new_cleartext, new_path, new_ciphertext));
+        }
+        Ok(Resolution::Hidden)
+    }
+
+    fn renamed(
+        &self,
+        node: &NamedNode,
+        cleartext_name: String,
+        ciphertext_path: PathBuf,
+        extracted_ciphertext: String,
+    ) -> Resolution {
+        (self.events)(FilesystemEvent::ConflictResolved {
+            canonical_cleartext_path: child_display(self.cleartext_dir, &node.cleartext_name),
+            conflicting_ciphertext_path: node.ciphertext_path.clone(),
+            resolved_cleartext_path: child_display(self.cleartext_dir, &cleartext_name),
+            resolved_ciphertext_path: ciphertext_path.clone(),
+        });
+        Resolution::Listed(NamedNode {
+            cleartext_name,
+            ciphertext_path,
+            extracted_ciphertext,
+        })
+    }
+}
+
+/// Names for a copy of `cleartext` of at most `max` bytes: with the suffix of the sync client, then
+/// with numbers.
+fn alternatives(
+    cleartext: &str,
+    conflict_suffix: &str,
+    max: usize,
+) -> impl Iterator<Item = String> {
+    let (basename, ext) = match cleartext.rfind('.') {
+        Some(i) if i > 0 => cleartext.split_at(i),
+        _ => (cleartext, ""),
+    };
+    let available = max.saturating_sub(ext.len());
+    let conflict_suffix = prefix(conflict_suffix, available / 2);
+    // room for a numerical " (9)" at least
+    let basename = prefix(
+        basename,
+        available.saturating_sub(conflict_suffix.len().max(4)),
+    )
+    .to_string();
+    let ext = ext.to_string();
+    std::iter::once(conflict_suffix.to_string())
+        .chain((1..10).map(|i| format!(" ({i})")))
+        .map(move |suffix| format!("{basename}{suffix}{ext}"))
 }
 
 /// The longest prefix of at most `max` bytes.
@@ -235,7 +340,6 @@ mod tests {
     use crate::fs::EventCollector;
     use crate::storage::testing::{virtual_root, Faults, TestStorage};
     use std::cell::Cell;
-    use std::path::PathBuf;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
@@ -295,6 +399,7 @@ mod tests {
                 cleartext_dir: &CleartextPath::root(),
                 // threshold 84
                 max_cleartext_name_length: 44,
+                shortening_threshold: 84,
                 read_only: false,
                 encrypt_name: &encrypt,
             }

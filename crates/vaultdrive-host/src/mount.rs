@@ -3,11 +3,12 @@ use crate::lock;
 use crate::names::same_but_for_case;
 use crate::session::Session;
 use crate::sys;
-use crate::view::{Found, Item, Listing, Node, OpenNode};
+use crate::view::{ChangeKind, DriveChange, Found, Item, Listing, Node, OpenNode};
 use sha2::{Digest, Sha256};
 use std::ffi::c_void;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vaultdrive_core::FileAttributes;
@@ -19,18 +20,28 @@ use windows::Win32::Foundation::{
     STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
     STATUS_SHARING_VIOLATION,
 };
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED, FILE_ATTRIBUTE_ARCHIVE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+};
 use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::{
     DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, ModificationDescriptor,
     OpenFileInfo, VolumeInfo, WideNameInfo,
 };
-use winfsp::host::{FileSystemHost, VolumeParams};
+use winfsp::host::{FileSystemHost, FileSystemParams, VolumeParams};
+use winfsp::notify::{Notifier, NotifyInfo, NotifyingFileSystemContext};
 use winfsp::{FspError, U16CStr};
 
 /// How long the kernel may answer from memory, in milliseconds. Finite, so that it lets go of what
 /// changed on another device.
 const KERNEL_CACHE_MS: u32 = 5_000;
+/// How often the system is told what other devices changed, in milliseconds. Also how long that waits
+/// for a rename that is going on.
+const TELL_MS: u32 = 250;
+/// The longest path the system is told about.
+const MAX_TOLD_PATH: usize = 4096;
 const SECTOR: u16 = 4096;
 /// `FILE_DIRECTORY_FILE` and `FILE_NON_DIRECTORY_FILE` of the create options.
 const WANTS_DIRECTORY: u32 = 0x1;
@@ -87,8 +98,12 @@ impl Mount {
                 .unwrap_or_default(),
             read_only,
             session,
+            telling: Arc::default(),
         };
-        let mut host = FileSystemHost::<Drive>::new(params, context)?;
+        let mut host = FileSystemHost::<Drive>::new_with_timer::<Batch, TELL_MS>(
+            FileSystemParams::default_params(params),
+            context,
+        )?;
         // Requests are answered from here on, before anybody can see the drive.
         host.start()?;
         host.mount(drive)?;
@@ -107,6 +122,70 @@ struct Drive {
     security: Vec<u8>,
     label: String,
     read_only: bool,
+    /// The system is being told about changes.
+    telling: Arc<AtomicBool>,
+}
+
+/// Changes the system is told about now. What is left in it when it is dropped waits for the next
+/// time. One at a time: WinFsp counts who is telling, and its binding also ends what never began.
+struct Batch {
+    session: Arc<Session>,
+    telling: Arc<AtomicBool>,
+    changes: Vec<DriveChange>,
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        if !self.changes.is_empty() {
+            let changes = std::mem::take(&mut self.changes);
+            let _ = self.session.with(|view| {
+                view.put_back_changes(changes);
+                Ok(())
+            });
+        }
+        self.telling.store(false, Ordering::Release);
+    }
+}
+
+impl NotifyingFileSystemContext<Batch> for Drive {
+    fn should_notify(&self) -> Option<Batch> {
+        if self.telling.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        let batch = Batch {
+            changes: self
+                .session
+                .with(|view| Ok(view.take_changes()))
+                .unwrap_or_default(),
+            session: self.session.clone(),
+            telling: self.telling.clone(),
+        };
+        (!batch.changes.is_empty()).then_some(batch)
+    }
+
+    /// Also makes the kernel forget what it remembers of these paths.
+    fn notify(&self, mut batch: Batch, notifier: &Notifier) {
+        let mut info = NotifyInfo::<MAX_TOLD_PATH>::new();
+        for change in batch.changes.drain(..) {
+            info.reset();
+            let name = if change.is_directory {
+                FILE_NOTIFY_CHANGE_DIR_NAME
+            } else {
+                FILE_NOTIFY_CHANGE_FILE_NAME
+            };
+            (info.action, info.filter) = match change.kind {
+                ChangeKind::Added => (FILE_ACTION_ADDED.0, name.0),
+                ChangeKind::Removed => (FILE_ACTION_REMOVED.0, name.0),
+                ChangeKind::Modified => (
+                    FILE_ACTION_MODIFIED.0,
+                    (FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE).0,
+                ),
+            };
+            if info.set_name_raw(change.path.as_slice()).is_ok() {
+                notifier.notify(&info);
+            }
+        }
+    }
 }
 
 /// What the kernel holds on to. No key and no open file is in here, see [`Session::lock`].

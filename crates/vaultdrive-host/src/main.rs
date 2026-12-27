@@ -15,11 +15,13 @@ mod app {
     use std::sync::mpsc::{channel, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use vaultdrive_core::constants::VAULTCONFIG_FILENAME;
+    use vaultdrive_core::constants::{DATA_DIR_NAME, VAULTCONFIG_FILENAME};
     use vaultdrive_core::fs::{
         noop_write_list, CryptoFs, CryptoFsOptions, EventSink, FilesystemEvent, WriteList,
     };
     use vaultdrive_core::{open_vault, MasterkeyFileAccess, Storage};
+    use vaultdrive_host::changes::Refresher;
+    use vaultdrive_host::dir_watch::{DirWatch, Report};
     use vaultdrive_host::mount::Mount;
     use vaultdrive_host::session::{unsaved_message, Session, LOCK_PATIENCE};
     use vaultdrive_host::sys;
@@ -162,6 +164,9 @@ mod app {
             },
         );
         session.report_failures_to(watch.poke());
+        // Before anybody can see the drive, so that nothing changes unnoticed.
+        let refresher = Refresher::start(session.clone());
+        let changes = watch_changes(vault, &session, &refresher);
 
         let mount = Mount::new(session.clone(), drive)
             .map_err(|e| Failure(MOUNT_FAILED, format!("cannot mount {drive}: {e}")))?;
@@ -196,6 +201,7 @@ mod app {
             end()
         });
         // The keys go first; whoever still reads gets an error instead of holding things up.
+        drop((changes, refresher));
         let locked = session.lock(LOCK_PATIENCE);
         if let Err(e) = &locked.saved {
             complain(&unsaved_message(e));
@@ -212,6 +218,28 @@ mod app {
         mount.unmount();
         say(line); // only now: until the drive is gone the system may still show what it knows
         Ok(code)
+    }
+
+    /// Without a watch the drive still shows every change, only later.
+    fn watch_changes(
+        vault: &Path,
+        session: &Arc<Session>,
+        refresher: &Refresher,
+    ) -> Option<DirWatch> {
+        let (reports, session) = (refresher.reports(), session.clone());
+        let watch = DirWatch::start(&vault.join(DATA_DIR_NAME), move |report| match report {
+            Report::Changed(changes) => reports.changed(changes),
+            Report::Missed => reports.missed(),
+            Report::Failed => session.look_at_storage(),
+        });
+        watch
+            .inspect_err(|e| {
+                complain(&format!(
+                    "warning: changes from other devices show up with a delay ({})",
+                    e.kind()
+                ));
+            })
+            .ok()
     }
 
     fn wait_for_lock(mut input: Input, stop: &Sender<Stop>) {

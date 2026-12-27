@@ -5,11 +5,11 @@
 
 `--place` puts the vault and the plain copy it is compared with somewhere else, for example on the
 streaming drive. `testvault` is an example of vaultdrive-host. Checks: contents by hash, names in
-any case and composition, aliases, refused changes, locking with an open file, a wrong password, and
-storage that vanishes (a `subst` drive that is removed). Exit code 0 only if all of them passed; the
+any case and composition, aliases, refused changes, locking with an open file, a wrong password,
+storage that vanishes (a `subst` drive that is removed), and changes of the ciphertext by others. Exit code 0 only if all of them passed; the
 measured thresholds of the specification only count with `--strict`.
 """
-import argparse, hashlib, json, os, pathlib, random, shutil, statistics, string, subprocess, sys
+import argparse, ctypes, hashlib, json, os, pathlib, random, shutil, statistics, string, subprocess, sys
 import threading, time
 
 ap = argparse.ArgumentParser()
@@ -385,6 +385,128 @@ def check_writes():
         check("locked after kill recovery", host.end() == 0)
 
 
+class Listener:
+    """What a program is told that watches a folder of the drive, as Explorer does."""
+
+    def __init__(self, folder):
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.CreateFileW.restype = ctypes.c_void_p
+        self.handle = self.kernel.CreateFileW(folder, 1, 7, None, 3, 0x02000000, None)
+        self.told, self.news = [], threading.Condition()
+        threading.Thread(target=self.listen, daemon=True).start()
+        time.sleep(0.5)  # until the first request is on its way
+
+    def listen(self):
+        buffer, length = ctypes.create_string_buffer(65536), ctypes.c_uint32()
+        while self.kernel.ReadDirectoryChangesW(ctypes.c_void_p(self.handle), buffer, 65536, True,
+                                                0x1B, ctypes.byref(length), None, None):
+            at = 0
+            while length.value:
+                step, action, size = (int.from_bytes(buffer.raw[at + i:at + i + 4], "little")
+                                      for i in (0, 4, 8))
+                name = buffer.raw[at + 12:at + 12 + size].decode("utf-16-le", "replace")
+                with self.news:
+                    self.told.append((action, name))
+                    self.news.notify_all()
+                if not step:
+                    break
+                at += step
+
+    def hears(self, action, name, seconds=15):
+        with self.news:
+            return self.news.wait_for(lambda: (action, name) in self.told, seconds)
+
+
+ADDED, REMOVED = 1, 2
+
+
+def nodes():
+    return {p for p in (vault / "d").glob("*/*/*") if p.suffix in (".c9r", ".c9s")
+            and p.name != "dirid.c9r"}
+
+
+def check_live():
+    """Somebody else changes the ciphertext while the drive is there."""
+    with Host(vault) as host:
+        folder = root + "live"
+        os.mkdir(folder)
+
+        def new_node(name, data):
+            before = nodes()
+            (pathlib.Path(folder) / name).write_bytes(data)
+            time.sleep(0.5)
+            [node] = nodes() - before
+            return node
+
+        first, long_name = new_node("first.txt", b"first"), "l" * 200 + ".txt"
+        long_node = new_node(long_name, b"long")
+        os.listdir(folder)
+        listener, aside = Listener(folder), place / "aside"
+        # As fast as it happens here; no listing was asked for meanwhile.
+        started = time.perf_counter()
+        os.rename(first, aside)
+        check("a file somebody deletes: programs are told", listener.hears(REMOVED, "first.txt"),
+              f"after {time.perf_counter() - started:.1f} s")
+        check("it is gone", os.listdir(folder) == [long_name]
+              and not os.path.exists(folder + "\\first.txt"))
+        started = time.perf_counter()
+        os.rename(aside, first)
+        check("a file somebody adds: programs are told", listener.hears(ADDED, "first.txt"),
+              f"after {time.perf_counter() - started:.1f} s")
+        check("it is there", read(folder + "\\first.txt") == b"first")
+
+        shutil.copy2(first, first.with_name(first.stem + " (1).c9r"))
+        shutil.copytree(long_node, long_node.with_name(long_node.stem + " (1).c9s"))
+        told = [listener.hears(ADDED, name.replace(".txt", " (1).txt"))
+                for name in ("first.txt", long_name)]
+        check("copies of the sync client get names of their own", all(told) and sorted(
+            os.listdir(folder)) == ["first (1).txt", "first.txt",
+                                    long_name.replace(".txt", " (1).txt"), long_name])
+
+        # Another file takes the place of an open one.
+        target = new_node("open.bin", b"A" * (20 * MIB))
+        other = new_node("other.bin", b"B" * (20 * MIB))
+        reader = open(folder + "\\open.bin", "rb", buffering=0)
+        begin = reader.read(4096)
+        os.replace(other, target)
+        seen = b""
+        try:
+            while part := reader.read(MIB):
+                seen += part
+        except OSError as e:
+            seen += b"" if e.errno else b"?"
+        check("a replaced file is never mixed with the new one",
+              begin == b"A" * 4096 and set(seen) <= set(b"A"), f"{len(seen)} bytes more")
+        reader.close()
+        check("opened again it is the new one", read(folder + "\\open.bin") == b"B" * (20 * MIB))
+
+        # A folder arrives: node, id, and at last its contents.
+        contents = set((vault / "d").glob("*/*"))
+        os.mkdir(folder + "\\trip")
+        (pathlib.Path(folder) / "trip" / "ticket.txt").write_bytes(b"ticket")
+        [content] = set((vault / "d").glob("*/*")) - contents
+        os.rename(content, aside)
+        check("a folder without its contents is hidden", listener.hears(REMOVED, "trip")
+              and "trip" not in os.listdir(folder))
+        listener.told.clear()
+        os.rename(aside, content)
+        check("and appears when they arrive", listener.hears(ADDED, "trip")
+              and os.listdir(folder + "\\trip") == ["ticket.txt"])
+
+        # More at once than the system reports one by one.
+        crowd = [first.with_name("Z" * 24 + f"{i:04}.c9r") for i in range(3000)]
+        for path in crowd:
+            path.write_bytes(b"")
+        listener.told.clear()
+        os.rename(first, aside)
+        check("a change in a crowd is not lost", listener.hears(REMOVED, "first.txt", 30))
+        for path in crowd:
+            path.unlink()
+        os.rename(aside, first)
+        host.tell("lock")
+        check("locked while somebody watches", host.end() == 0)
+
+
 def save_interop_vault(keep_dir):
     """Creates a clean vault, runs write_workload through the drive, and saves it + expected.json
     in the layout that `Gen accept` in tools/fixture-gen reads."""
@@ -538,6 +660,7 @@ subprocess.run([args.testvault, str(vault), PASSWORD, str(source)], check=True)
 if not args.measure_only:
     check_locks()
     check_writes()
+    check_live()
 measure()
 print("FAILED: " + ", ".join(failed) if failed else "PASSED")
 sys.exit(bool(failed))

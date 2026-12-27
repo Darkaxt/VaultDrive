@@ -151,6 +151,20 @@ impl DirIdLoader {
         super::lock(&self.cache).remove(dir_file);
     }
 
+    /// Forgets an id that was read, because somebody else changed the node it came from; says whether
+    /// there was one. An id made up for a missing file stays: only this process knows it.
+    pub fn forget_read(&self, dir_file: &Path) -> bool {
+        let _claim = self.claims.claim(&[dir_file]);
+        let mut cache = super::lock(&self.cache);
+        let read = cache.get(dir_file).is_some_and(|c| c.read);
+        read && cache.remove(dir_file).is_some()
+    }
+
+    /// Like [`forget_read`](Self::forget_read) for all of them.
+    pub fn forget_all_read(&self) {
+        super::lock(&self.cache).retain(|_, id| !id.read);
+    }
+
     /// `DirectoryIdProvider.move`: transfers a cached id to the new dir file path (with its load
     /// time, so a rename does not extend its life).
     pub fn move_id(&self, src: &Path, dst: &Path) {
@@ -290,6 +304,23 @@ mod tests {
         assert_eq!(id.len(), 36);
         assert!(uuid::Uuid::parse_str(&id).is_ok());
         assert_eq!(loader.load(&missing).unwrap(), id);
+    }
+
+    #[test]
+    fn only_ids_that_were_read_are_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = DirIdLoader::new(Storage::local(), crate::fs::discard_events());
+        let (stored, missing) = (dir.path().join("dir.c9r"), dir.path().join("missing"));
+        std::fs::write(&stored, "one").unwrap();
+        loader.load(&stored).unwrap();
+        let invented = loader.load(&missing).unwrap();
+        std::fs::write(&stored, "two").unwrap();
+        assert!(loader.forget_read(&stored) && !loader.forget_read(&missing));
+        assert_eq!(loader.load(&stored).unwrap(), "two");
+        std::fs::write(&stored, "three").unwrap();
+        loader.forget_all_read();
+        assert_eq!(loader.load(&stored).unwrap(), "three");
+        assert_eq!(loader.load(&missing).unwrap(), invented);
     }
 
     /// A directory that arrives after somebody asked for it must not keep the id made up for it.

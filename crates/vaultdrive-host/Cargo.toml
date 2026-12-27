@@ -17,11 +17,12 @@ zeroize = "1.9"
 [target.'cfg(windows)'.dependencies]
 # https://github.com/SnowflakePowered/winfsp-rs. Without `system`, which would need an installed
 # WinFsp to build; `sys::load_winfsp` finds the installed library at run time.
-winfsp = { version = "0.13.3", default-features = false, features = ["delayload"] }
+winfsp = { version = "0.13.3", default-features = false, features = ["delayload", "notify"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",

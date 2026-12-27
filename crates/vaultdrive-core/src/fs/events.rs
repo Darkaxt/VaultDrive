@@ -1,6 +1,7 @@
 //! `org.cryptomator.cryptofs.event.*` (without `FileIsInUseEvent`: `.c9u` markers exist only with Hub).
+use std::collections::HashSet;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +69,26 @@ impl FilesystemEvent {
             FilesystemEvent::LeftoverTempFile { .. } => "LEFTOVER_TEMP_FILE",
             FilesystemEvent::SaveFailed { .. } => "SAVE_FAILED",
             FilesystemEvent::DeleteFailed { .. } => "DELETE_FAILED",
+        }
+    }
+}
+
+impl FilesystemEvent {
+    /// The node an event is about that every listing finds again, as long as nobody repairs it.
+    fn found_by_listing(&self) -> Option<&Path> {
+        match self {
+            FilesystemEvent::ConflictResolutionFailed {
+                conflicting_ciphertext_path: path,
+                ..
+            }
+            | FilesystemEvent::BrokenDirFile {
+                ciphertext_path: path,
+            }
+            | FilesystemEvent::BrokenFileNode {
+                ciphertext_path: path,
+                ..
+            } => Some(path),
+            _ => None,
         }
     }
 }
@@ -170,8 +191,51 @@ impl fmt::Display for FilesystemEvent {
 /// deadlocks.
 pub type EventSink = Arc<dyn Fn(FilesystemEvent) + Send + Sync>;
 
+/// Events that are remembered at most to keep them from being repeated.
+const MAX_REMEMBERED: usize = 10_000;
+
+/// Passes on what listings find wrong with a node only once.
+pub(crate) fn without_repetitions(events: EventSink) -> EventSink {
+    let seen: Mutex<HashSet<(&'static str, PathBuf)>> = Mutex::default();
+    Arc::new(move |event| {
+        if let Some(path) = event.found_by_listing() {
+            let mut seen = super::lock(&seen);
+            if seen.len() >= MAX_REMEMBERED {
+                seen.clear();
+            }
+            if !seen.insert((event.kind(), path.to_path_buf())) {
+                return;
+            }
+        }
+        events(event);
+    })
+}
+
 pub fn discard_events() -> EventSink {
     Arc::new(|_| {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_every_listing_finds_again_is_passed_on_once() {
+        let collected = EventCollector::new();
+        let events = without_repetitions(collected.sink());
+        for path in ["a", "a", "b"] {
+            events(FilesystemEvent::BrokenDirFile {
+                ciphertext_path: path.into(),
+            });
+            events(FilesystemEvent::SaveFailed {
+                ciphertext_path: path.into(),
+                reason: String::new(),
+            });
+        }
+        let kinds = collected.kinds();
+        let count = |kind| kinds.iter().filter(|k| **k == kind).count();
+        assert_eq!((count("BROKEN_DIR_FILE"), count("SAVE_FAILED")), (2, 3));
+    }
 }
 
 /// Collects events for assertions.

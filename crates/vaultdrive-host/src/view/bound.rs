@@ -102,14 +102,21 @@ impl VaultView {
         Ok(())
     }
 
-    /// Forgets every listing with a link in it: a link or directory went somewhere else, and any link
-    /// may have led through it. One that is being made right now is not waited for, but not kept.
+    /// Has every listing with a link in it read again: a link or directory went somewhere else, and
+    /// any link may have led through it. One that is being made right now is not waited for, but not
+    /// kept.
     pub(super) fn forget_links(&self) {
+        if !self.has_links.load(Ordering::Relaxed) {
+            return;
+        }
         lock(&self.listings).retain(|_, slot| {
-            slot.try_lock().is_ok_and(|slot| {
-                slot.as_ref()
-                    .is_none_or(|(_, listing)| listing.items.iter().all(|i| i.link.is_none()))
-            })
+            let Ok(mut slot) = slot.try_lock() else {
+                return false;
+            };
+            if let Some(cached) = slot.as_mut() {
+                cached.stale |= cached.listing.items.iter().any(|i| i.link.is_some());
+            }
+            true
         });
     }
 }
