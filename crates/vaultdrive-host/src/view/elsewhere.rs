@@ -1,6 +1,6 @@
 //! What somebody else does to the vault, and telling it from what is done here: which listings are to
 //! be read again, now or when their time has come, and what follows from the differences.
-use super::listings::Slot;
+use super::listings::{Cached, Slot};
 use super::{ChangeKind, Directory, Item, VaultView, SEPARATOR};
 use crate::lock;
 use std::collections::{HashMap, HashSet};
@@ -204,11 +204,20 @@ impl VaultView {
         let Some(slot) = lock(&self.listings).get(content).cloned() else {
             return Ok(());
         };
+        let (dir, is_doubtful) = {
+            let mut slot = lock(&slot);
+            self.settle(content, &mut slot);
+            match slot.as_ref() {
+                Some(cached) => (cached.dir.clone(), cached.doubtful),
+                None => return Ok(()),
+            }
+        };
+        if is_doubtful && !self.is_reachable(&dir)? {
+            lock(&self.listings).remove(content); // it would be told under a path it does not have
+            return Ok(());
+        }
         let different = {
             let mut slot = lock(&slot);
-            let Some(dir) = slot.as_ref().map(|cached| cached.dir.clone()) else {
-                return Ok(());
-            };
             match self.renew(&mut slot, &dir) {
                 Ok((_, different)) => different,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -224,9 +233,10 @@ impl VaultView {
     pub fn expired(&self, skip: impl Fn(&Path) -> bool) -> Option<PathBuf> {
         let mut oldest: Option<(Duration, PathBuf)> = None;
         for (path, slot) in self.slots() {
-            let Ok(slot) = slot.try_lock() else {
+            let Ok(mut slot) = slot.try_lock() else {
                 continue; // being read
             };
+            self.settle(&path, &mut slot);
             let Some(cached) = slot.as_ref() else {
                 continue;
             };
@@ -255,7 +265,7 @@ impl VaultView {
             .collect()
     }
 
-    fn slots(&self) -> Vec<(PathBuf, Slot)> {
+    pub(super) fn slots(&self) -> Vec<(PathBuf, Slot)> {
         lock(&self.listings)
             .iter()
             .map(|(path, slot)| (path.clone(), slot.clone()))
@@ -263,30 +273,41 @@ impl VaultView {
     }
 
     /// Lets go of what is remembered of folders that went away or somewhere else, and has links looked
-    /// at again. A listing that is being made right now is not waited for, but not kept.
+    /// at again. A listing that is being made right now is not waited for, but doubted afterwards.
     pub(super) fn follow(&self, different: Different) {
         if !different.any {
             return;
         }
         if !different.gone.is_empty() || !different.arrived.is_empty() {
-            lock(&self.listings).retain(|_, slot| match slot.try_lock() {
+            lock(&self.listings).retain(|path, slot| match slot.try_lock() {
                 Ok(slot) => !slot.as_ref().is_some_and(|c| different.moves(&c.dir)),
-                Err(_) => false,
+                Err(_) => {
+                    lock(&self.doubted).insert(path.clone());
+                    true
+                }
             });
             let nodes: Vec<_> = lock(&self.nodes).iter().filter_map(Weak::upgrade).collect();
             for node in nodes {
                 let mut node = lock(&node);
-                if !node.is_directory() || !different.gone.iter().any(|g| is_in(&node.path, g)) {
-                    continue;
-                }
-                // Who has the folder itself open sees the one that took its place.
-                match different.arrived.iter().find(|(p, _)| *p == node.path) {
-                    Some((_, item)) => node.item = Some(item.clone()),
-                    None => node.is_gone = true,
+                // Also if another one took its place: who opened the old one does not mean that.
+                let is_in_one = || different.gone.iter().any(|g| is_in(&node.path, g));
+                if node.is_directory() && is_in_one() {
+                    node.is_gone = true;
                 }
             }
         }
         self.forget_links();
+    }
+
+    /// Applies to a listing what [`follow`](Self::follow) and [`forget_links`](Self::forget_links) could
+    /// not while it was being made.
+    pub(super) fn settle(&self, path: &Path, slot: &mut Option<Cached>) {
+        if let Some(cached) = slot {
+            if lock(&self.doubted).remove(path) {
+                cached.stale = true;
+                cached.doubtful = true;
+            }
+        }
     }
 
     /// Makes sure that `dir` still is where its path leads, before something is put into it. If not,
@@ -301,3 +322,6 @@ impl VaultView {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests;

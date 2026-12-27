@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 use zeroize::Zeroizing;
 
 pub const MAX_CACHED_CLEARTEXT_CHUNKS: usize = 5;
@@ -189,6 +189,11 @@ impl ChunkCache {
         self.chunks.clear();
         self.lru.clear();
     }
+    /// Keeps only what is unsaved.
+    fn drop_clean(&mut self) {
+        self.chunks.retain(|_, c| c.dirty);
+        self.lru.retain(|i| self.chunks.contains_key(i));
+    }
 }
 
 /// The open file, plus the write guard of cryptofs 2.13 (`fh/CiphertextWriteGuard`): before a byte
@@ -231,8 +236,13 @@ pub struct OpenCryptoFile {
     conflicted: bool,
     /// Another file took this one's name.
     replaced: bool,
-    /// When a read last made sure that this is still the file under its name.
-    looked: Option<Instant>,
+    /// Somebody else changed the size, and no listing has said so yet.
+    changed_elsewhere: bool,
+    /// The last size on disk that was found to be somebody else's.
+    noticed_size: Option<u64>,
+    /// The directory files on the way to a new file, with their ids: it gets its real name only if they
+    /// still lead there.
+    way: Vec<(PathBuf, String)>,
     /// Another writer made the file shorter and that size was adopted.
     adopted_shrink: bool,
     /// The time of the last edit made here.
@@ -348,7 +358,9 @@ impl OpenCryptoFile {
             expected_size: ciphertext_size,
             conflicted: false,
             replaced: false,
-            looked: None,
+            changed_elsewhere: false,
+            noticed_size: None,
+            way: Vec::new(),
             adopted_shrink: false,
             last_modified: None,
             time_baseline: None,
@@ -392,7 +404,6 @@ impl OpenCryptoFile {
     /// refused, and so is the next read once there is another file.
     pub fn detach_replaced(&mut self) {
         self.path = None;
-        self.looked = None;
         self.replaced = true;
     }
     /// The name to use in conflict events.
@@ -447,25 +458,7 @@ impl OpenCryptoFile {
         let (false, false, Some(path)) = (self.conflicted, self.replaced, self.disk_path()) else {
             return Ok(true);
         };
-        let gone = |e: io::Error| match e.kind() {
-            io::ErrorKind::NotFound => Ok(true),
-            _ => Err(e),
-        };
-        let current_id = match self.storage.file_id(path) {
-            Ok(id) => id,
-            Err(e) => return gone(e),
-        };
-        if ids_differ(self.file_id, current_id) {
-            return Ok(true);
-        }
-        if !self.handle_closed && self.file_id.is_some() && current_id.is_some() {
-            // The same file, but its contents may have been rewritten in place.
-            return Ok(!self.header_matches(&*self.file)?);
-        }
-        match self.storage.open(path, OpenFlags::READ) {
-            Ok(current) => Ok(!self.header_matches(&*current)?),
-            Err(e) => gone(e),
-        }
+        Ok(self.who_has(path)? != Owner::This)
     }
 
     /// `CleartextFileChannel.readLocked`: returns 0 at or beyond EOF.
@@ -551,6 +544,12 @@ impl OpenCryptoFile {
             self.note_failed(self.size.min(position)..position + src.len() as u64);
             return Err(e);
         }
+        self.write_admitted(src, position)
+    }
+
+    /// The rest of [`write_at`](Self::write_at), after the change was admitted. What somebody else does
+    /// from then on is a conflict.
+    fn write_admitted(&mut self, src: &[u8], position: u64) -> io::Result<usize> {
         let old_size = self.size;
         let written = if position > old_size {
             if self.adopted_shrink {
@@ -571,6 +570,10 @@ impl OpenCryptoFile {
     pub fn truncate(&mut self, new_size: u64) -> io::Result<()> {
         self.assert_writable()?;
         self.admit_change()?;
+        self.truncate_admitted(new_size)
+    }
+
+    fn truncate_admitted(&mut self, new_size: u64) -> io::Result<()> {
         // A file of an invalid size counts as empty and still has something to cut off.
         let only_garbage = new_size == 0 && self.expected_size > self.header_size();
         if new_size >= self.size && !only_garbage {
@@ -928,6 +931,7 @@ mod tests;
 mod times;
 mod write_safety;
 
+use elsewhere::Owner;
 pub use elsewhere::Place;
 pub use reads_ahead::ReadsAhead;
 

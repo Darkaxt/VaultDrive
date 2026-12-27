@@ -189,7 +189,8 @@ impl OpenCryptoFiles {
     }
 
     /// Looks what others did to the open file at a path. `true` if it is another one now, which is not
-    /// open, or if it has another size, which then counts here as well.
+    /// open, or if it got another size, which then counts here as well. That is said until it was
+    /// [`told`](Self::told).
     pub fn look_again(&self, ciphertext_path: &Path) -> io::Result<bool> {
         if self.get_cached(ciphertext_path).is_none() {
             return Ok(false);
@@ -197,6 +198,23 @@ impl OpenCryptoFiles {
         match self.registry.current(&normalize(ciphertext_path))? {
             Some(file) => super::lock(&file).look_at_size(),
             None => Ok(true),
+        }
+    }
+
+    pub fn told(&self, ciphertext_path: &Path) {
+        if let Some(open) = self.get_cached(ciphertext_path) {
+            super::lock(&open).told();
+        }
+    }
+
+    /// Has the contents of every open file read again.
+    pub fn forget_read(&self) {
+        let files: Vec<_> = super::lock(&self.registry.files)
+            .values()
+            .cloned()
+            .collect();
+        for file in files {
+            super::lock(&file).forget_read();
         }
     }
 

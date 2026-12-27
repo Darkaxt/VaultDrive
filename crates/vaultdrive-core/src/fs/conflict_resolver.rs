@@ -6,7 +6,8 @@
 //! names are limited by their UTF-8 length, which is what decides the length of the encrypted name;
 //! copies of shortened nodes ("… (1).c9s") are resolved too, which cryptofs lists twice. A node is
 //! moved only when it is complete, because its other parts still arrive under its old name. A
-//! duplicate is removed member by member and only if there is nothing else in it. Whatever changes
+//! duplicate has exactly the same id or target, and is removed member by member, only if there is
+//! nothing else in it. Whatever changes
 //! while it is being looked at is left for the next listing.
 use super::claims::Claims;
 use super::dir_id::MAX_DIR_FILE_LENGTH;
@@ -28,6 +29,8 @@ use std::path::{Path, PathBuf};
 const DIR_ID_LENGTHS: RangeInclusive<usize> = 36..=MAX_DIR_FILE_LENGTH as usize;
 /// `Constants.MAX_SYMLINK_LENGTH`
 const SYMLINK_LENGTHS: RangeInclusive<usize> = 1..=32_767;
+/// How much is read of a type file or long name at most: enough to see that it is too long.
+const MAX_TEXT: usize = *SYMLINK_LENGTHS.end() + 1;
 /// What a file system usually allows; a name that is longer already may stay as long as it is.
 const MAX_LONG_NAME_LENGTH: usize = 255;
 
@@ -70,48 +73,54 @@ enum Trivial {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Observed {
     id: Option<FileId>,
-    /// `None` for a file. By name, with the length.
-    members: Option<Vec<(OsString, Option<FileId>, u64)>>,
+    /// `None` for a file. By name.
+    members: Option<Vec<Member>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Member {
+    name: OsString,
+    id: Option<FileId>,
+    length: u64,
+    /// What is in it, unless it is the contents of a file or something unknown.
+    text: Vec<u8>,
 }
 
 impl Observed {
-    fn has(&self, name: &str, lengths: &RangeInclusive<usize>) -> bool {
-        self.members.iter().flatten().any(|(member, _, length)| {
-            member == name && usize::try_from(*length).is_ok_and(|l| lengths.contains(&l))
-        })
+    fn member(&self, name: &str) -> Option<&Member> {
+        self.members.iter().flatten().find(|m| m.name == name)
     }
 
-    /// Whether it is clear what the node is.
+    /// The id or target in a type file that has a possible length.
+    fn known(&self, type_file: &str, lengths: &RangeInclusive<usize>) -> Option<&[u8]> {
+        let text = &self.member(type_file)?.text;
+        lengths.contains(&text.len()).then_some(text)
+    }
+
+    /// Whether it is clear what the node is: it has one type file, and that is not cut off.
     fn is_complete(&self) -> bool {
-        let types = [
-            self.has(DIR_FILE_NAME, &DIR_ID_LENGTHS),
-            self.has(SYMLINK_FILE_NAME, &SYMLINK_LENGTHS),
-            self.has(CONTENTS_FILE_NAME, &(0..=usize::MAX)),
-        ];
-        self.members.is_none() || types.into_iter().filter(|t| *t).count() == 1
+        let types = [DIR_FILE_NAME, SYMLINK_FILE_NAME, CONTENTS_FILE_NAME];
+        self.members.is_none()
+            || types.iter().filter(|t| self.member(t).is_some()).count() == 1
+                && (self.known(DIR_FILE_NAME, &DIR_ID_LENGTHS).is_some()
+                    || self.known(SYMLINK_FILE_NAME, &SYMLINK_LENGTHS).is_some()
+                    || self.member(CONTENTS_FILE_NAME).is_some())
+    }
+
+    /// Whether a shortened node still says that it has this long name.
+    fn is_named(&self, long_name: &str) -> bool {
+        let name = self.member(INFLATED_FILE_NAME);
+        name.is_some_and(|m| m.text == long_name.as_bytes())
     }
 
     /// Whether only the file with the long name is another one.
     fn is_renamed(&self, other: &Self) -> bool {
         let rest = |o: &Self| {
             let members = o.members.clone().unwrap_or_default();
-            let rest = members.into_iter().filter(|m| m.0 != INFLATED_FILE_NAME);
+            let rest = members.into_iter().filter(|m| m.name != INFLATED_FILE_NAME);
             rest.collect::<Vec<_>>()
         };
         self.id == other.id && rest(self) == rest(other)
-    }
-}
-
-/// `TypeFileComparison`
-struct Comparison {
-    conflicting_known: bool,
-    canonical_known: bool,
-    same: bool,
-}
-
-impl Comparison {
-    fn both_known(&self) -> bool {
-        self.conflicting_known && self.canonical_known
     }
 }
 
@@ -129,7 +138,7 @@ impl ConflictResolver<'_> {
         if self.read_only {
             return self.stand_in(node, canonical);
         }
-        let resolved = self.resolve(&node, full_name, &canonical, Self::rename_conflicting);
+        let resolved = self.resolve(&node, full_name, &canonical, None);
         self.settle(&node, resolved)
     }
 
@@ -137,7 +146,7 @@ impl ConflictResolver<'_> {
     /// `full_name` should be the hash of that.
     pub fn process_shortened(&self, node: NamedNode, full_name: &str) -> Resolution {
         let long_name = format!("{}{CRYPTOMATOR_FILE_SUFFIX}", node.extracted_ciphertext);
-        let canonical = deflate(&node.ciphertext_path.with_file_name(long_name)).c9s_path;
+        let canonical = deflate(&node.ciphertext_path.with_file_name(&long_name)).c9s_path;
         if canonical == node.ciphertext_path {
             return Resolution::Listed(node);
         }
@@ -147,7 +156,7 @@ impl ConflictResolver<'_> {
         if self.read_only {
             return self.stand_in(node, canonical);
         }
-        let resolved = self.resolve(&node, full_name, &canonical, Self::rename_shortened);
+        let resolved = self.resolve(&node, full_name, &canonical, Some(&long_name));
         self.settle(&node, resolved)
     }
 
@@ -184,10 +193,23 @@ impl ConflictResolver<'_> {
             let mut members = Vec::new();
             if is_dir {
                 for entry in self.storage.read_dir(node)? {
-                    let id = self.storage.file_id(entry.path())?;
-                    members.push((entry.file_name(), id, entry.metadata().len));
+                    let name = entry.file_name();
+                    let is_short = [DIR_FILE_NAME, SYMLINK_FILE_NAME, INFLATED_FILE_NAME]
+                        .iter()
+                        .any(|short| name == *short);
+                    let text = if is_short {
+                        self.storage.read_up_to(entry.path(), MAX_TEXT)?
+                    } else {
+                        Vec::new()
+                    };
+                    members.push(Member {
+                        id: self.storage.file_id(entry.path())?,
+                        length: entry.metadata().len,
+                        name,
+                        text,
+                    });
                 }
-                members.sort_by(|a, b| a.0.cmp(&b.0));
+                members.sort_by(|a, b| a.name.cmp(&b.name));
             }
             Ok(Observed {
                 id,
@@ -206,7 +228,7 @@ impl ConflictResolver<'_> {
         conflicting: &NamedNode,
         full_name: &str,
         canonical: &Path,
-        rename: impl Fn(&Self, &NamedNode, &str, Observed) -> io::Result<Resolution>,
+        long_name: Option<&str>,
     ) -> io::Result<Resolution> {
         // Two listings at once would each find a name for the same copy.
         let dir = canonical.parent().unwrap_or(canonical);
@@ -215,6 +237,10 @@ impl ConflictResolver<'_> {
         let Some(source) = source.filter(Observed::is_complete) else {
             return Ok(Resolution::Hidden);
         };
+        // A long name was read before this directory was claimed; another copy may be there by now.
+        if long_name.is_some_and(|name| !source.is_named(name)) {
+            return Ok(Resolution::Hidden);
+        }
         let canonical_node = || NamedNode {
             ciphertext_path: canonical.to_path_buf(),
             ..conflicting.clone()
@@ -223,7 +249,10 @@ impl ConflictResolver<'_> {
             match self.resolve_trivially(&conflicting.ciphertext_path, &source, canonical)? {
                 Trivial::MovedToCanonical => Resolution::Listed(canonical_node()),
                 Trivial::RemovedDuplicate => Resolution::DuplicateOf(canonical_node()),
-                Trivial::Different => rename(self, conflicting, full_name, source)?,
+                Trivial::Different if long_name.is_some() => {
+                    self.rename_shortened(conflicting, full_name, source)?
+                }
+                Trivial::Different => self.rename_conflicting(conflicting, full_name)?,
                 Trivial::Postponed => Resolution::Hidden,
             },
         )
@@ -247,30 +276,23 @@ impl ConflictResolver<'_> {
         if source.members.is_none() || kept.members.is_none() {
             return Ok(Trivial::Different);
         }
-        let dirs = self.compare(conflicting, canonical, DIR_FILE_NAME, DIR_ID_LENGTHS)?;
-        let links = if dirs.both_known() {
-            None
-        } else {
-            Some(self.compare(conflicting, canonical, SYMLINK_FILE_NAME, SYMLINK_LENGTHS)?)
+        let ids = |o: &Observed| o.known(DIR_FILE_NAME, &DIR_ID_LENGTHS).map(<[u8]>::to_vec);
+        let targets = |o: &Observed| {
+            o.known(SYMLINK_FILE_NAME, &SYMLINK_LENGTHS)
+                .map(<[u8]>::to_vec)
         };
-        let decisive = links.as_ref().filter(|l| l.both_known()).unwrap_or(&dirs);
-        if decisive.both_known() {
-            if !decisive.same {
-                return Ok(Trivial::Different);
-            }
-            if self.observe(canonical)? != Some(kept) {
-                return Ok(Trivial::Postponed); // the one that would be left
-            }
-            return self.remove_duplicate(conflicting, source);
-        }
-        // Not two nodes of the same type. If each type is known they are different things.
-        let known = |node: &Path, of: fn(&Comparison) -> bool| {
-            of(&dirs) || links.as_ref().is_some_and(of) || self.is_shortened_file(node)
+        let is_same = match (ids(source), ids(&kept), targets(source), targets(&kept)) {
+            (Some(copy), Some(kept), ..) | (_, _, Some(copy), Some(kept)) => copy == kept,
+            _ => false,
         };
-        if known(conflicting, |c| c.conflicting_known) && known(canonical, |c| c.canonical_known) {
-            Ok(Trivial::Different)
-        } else {
+        if !kept.is_complete() {
             Ok(Trivial::Postponed)
+        } else if !is_same {
+            Ok(Trivial::Different)
+        } else if self.observe(canonical)?.as_ref() != Some(&kept) {
+            Ok(Trivial::Postponed) // the one that would be left
+        } else {
+            self.remove_duplicate(conflicting, source)
         }
     }
 
@@ -278,14 +300,14 @@ impl ConflictResolver<'_> {
     /// as well, or that arrives meanwhile.
     fn remove_duplicate(&self, node: &Path, seen: &Observed) -> io::Result<Trivial> {
         let members = seen.members.iter().flatten();
-        let mut names = members.clone().map(|(name, ..)| name);
+        let mut names = members.clone().map(|m| &m.name);
         if names.any(|n| n != DIR_FILE_NAME && n != SYMLINK_FILE_NAME && n != INFLATED_FILE_NAME) {
             return Err(io::Error::other("the copy also holds something else"));
         }
         if self.observe(node)?.as_ref() != Some(seen) {
             return Ok(Trivial::Postponed);
         }
-        for (name, id, _) in members {
+        for Member { name, id, .. } in members {
             let member = node.join(name);
             if self.storage.file_id(&member)? != *id {
                 return Ok(Trivial::Postponed);
@@ -296,43 +318,8 @@ impl ConflictResolver<'_> {
         Ok(Trivial::RemovedDuplicate)
     }
 
-    fn is_shortened_file(&self, node: &Path) -> bool {
-        node.to_string_lossy().ends_with(DEFLATED_FILE_SUFFIX)
-            && self
-                .storage
-                .symlink_metadata(node.join(CONTENTS_FILE_NAME))
-                .is_ok()
-    }
-
-    /// `compareTypeFile`: a file that is missing or shorter than it must be says nothing. Unlike in
-    /// cryptofs all of it is compared, but for white space at the end, which an editor may have added.
-    fn compare(
-        &self,
-        conflicting: &Path,
-        canonical: &Path,
-        file_name: &str,
-        lengths: RangeInclusive<usize>,
-    ) -> io::Result<Comparison> {
-        let most = lengths.end() + 1;
-        let read = |dir: &Path| match self.storage.read_up_to(dir.join(file_name), most) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            other => other,
-        };
-        let (a, b) = (read(conflicting)?, read(canonical)?);
-        Ok(Comparison {
-            conflicting_known: lengths.contains(&a.len()),
-            canonical_known: lengths.contains(&b.len()),
-            same: a.trim_ascii_end() == b.trim_ascii_end(),
-        })
-    }
-
     /// `renameConflictingFile`: keeps the sync client's suffix if possible, else numbers the copy.
-    fn rename_conflicting(
-        &self,
-        node: &NamedNode,
-        full_name: &str,
-        _source: Observed,
-    ) -> io::Result<Resolution> {
+    fn rename_conflicting(&self, node: &NamedNode, full_name: &str) -> io::Result<Resolution> {
         // assume the conflict suffix was put between the ciphertext and .c9r
         let conflict_suffix = full_name
             .split_once(&node.extracted_ciphertext)
@@ -394,7 +381,7 @@ impl ConflictResolver<'_> {
                 long_name.as_bytes(),
             )?;
             match self.observe(&node.ciphertext_path)? {
-                Some(now) if now.is_renamed(&source) => source = now,
+                Some(now) if now.is_renamed(&source) && now.is_named(&long_name) => source = now,
                 _ => return Ok(Resolution::Hidden),
             }
             match self
@@ -659,17 +646,48 @@ mod tests {
         assert!(x.exists("foo.c9r") && !x.exists("foo (1).c9r"));
     }
 
+    /// `resolveConflictingDirTriviallyDespiteTrailingBytes`, but the other way round: an id with a line
+    /// end is another id and has contents of its own.
     #[test]
-    fn resolve_conflicting_dir_trivially_despite_trailing_bytes() {
-        let x = Fixture::new(&[]);
+    fn a_dir_whose_id_has_trailing_bytes_is_a_different_one() {
+        let x = Fixture::new(&["baz"]);
         x.node("foo (1).c9r", DIR_FILE_NAME, &format!("{DIR_ID}\n"));
         x.node("foo.c9r", DIR_FILE_NAME, DIR_ID);
         assert_eq!(
             x.process("foo (1).c9r", "bar"),
-            Resolution::DuplicateOf(node("foo.c9r", "bar", "foo"))
+            Resolution::Listed(node("baz.c9r", "bar (1)", "baz"))
         );
-        assert!(!x.exists("foo (1).c9r"));
-        assert_eq!(x.encryptions.get(), 0);
+        assert_eq!(x.content("baz.c9r/dir.c9r"), format!("{DIR_ID}\n"));
+    }
+
+    #[test]
+    fn a_copy_with_a_second_type_file_is_left_alone() {
+        let x = Fixture::new(&[]);
+        x.node("foo (1).c9r", DIR_FILE_NAME, DIR_ID);
+        x.node("foo (1).c9r", SYMLINK_FILE_NAME, "");
+        x.node("foo.c9r", DIR_FILE_NAME, DIR_ID);
+        assert_eq!(x.process("foo (1).c9r", "bar"), Resolution::Hidden);
+        assert!(x.exists("foo (1).c9r/dir.c9r") && x.exists("foo (1).c9r/symlink.c9r"));
+    }
+
+    /// Its name was read, and then another copy took its place.
+    #[test]
+    fn a_long_copy_that_says_another_name_by_now_keeps_it() {
+        let x = Fixture::new(&[]);
+        let hash = deflate(Path::new("long.c9r")).c9s_path;
+        let copy = hash.to_str().unwrap().replace(".c9s", " (1).c9s");
+        x.node(&copy, INFLATED_FILE_NAME, "other.c9r");
+        x.node(&copy, CONTENTS_FILE_NAME, "one");
+        for is_taken in [false, true] {
+            if is_taken {
+                x.node(hash.to_str().unwrap(), INFLATED_FILE_NAME, "long.c9r");
+                x.node(hash.to_str().unwrap(), CONTENTS_FILE_NAME, "two");
+            }
+            let read_before = node(&copy, "bar", "long");
+            let result = x.with_resolver(|r| r.process_shortened(read_before, &copy));
+            assert_eq!(result, Resolution::Hidden);
+            assert_eq!(x.content(&format!("{copy}/name.c9s")), "other.c9r");
+        }
     }
 
     #[test]

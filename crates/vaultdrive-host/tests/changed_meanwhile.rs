@@ -95,7 +95,6 @@ fn nothing_is_done_to_a_file_that_was_not_opened() {
             let file = open(&view, "/f.txt");
             if read_first {
                 assert_eq!(read(&view, &file), "first");
-                std::thread::sleep(Duration::from_millis(150)); // until a read looks again
             }
             replace(&dir, &file, "theirs");
             let stored = file.node().item.unwrap().ciphertext_path().to_path_buf();

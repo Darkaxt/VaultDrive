@@ -126,6 +126,11 @@ impl DirectoryLister<'_> {
             outstanding.end(&dir.path, pass);
         }
         let changed_elsewhere = self.overlay_open_files(&mut out);
+        if let Some(open_files) = self.open_files {
+            for node in &changed_elsewhere {
+                open_files.told(&ciphertext_file_path_of(node));
+            }
+        }
         self.append_unpublished(dir, &mut out);
         out.sort_by(|a, b| a.cleartext_name.cmp(&b.cleartext_name));
         Ok(DirContents {
@@ -152,7 +157,8 @@ impl DirectoryLister<'_> {
                 changed.push(entry.ciphertext_path.clone());
             }
             if let Some(open) = open_files.get_cached(&file_path) {
-                let open = super::lock(&open);
+                let mut open = super::lock(&open);
+                open.forget_read(); // nobody says when contents change in place
                 if open.is_writable() {
                     entry.attributes.size = open.size();
                     entry.attributes.modified = open.reported_modified(entry.attributes.modified);

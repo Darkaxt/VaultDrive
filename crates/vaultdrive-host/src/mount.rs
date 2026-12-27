@@ -273,6 +273,13 @@ impl FileSystemContext for Drive {
             // Whoever reads or changes means the file that is there now.
             let uses = granted_access & (MODIFIES | READS_DATA) != 0;
             let open = view.open_node(node.clone(), uses)?;
+            if granted_access & (READS_DATA | WRITES_DATA) != 0 {
+                let item = open.node().item;
+                // Through a link: what it leads to may be gone since it was listed.
+                if let Some(item) = item.filter(|i| !i.is_directory()) {
+                    item.file()?;
+                }
+            }
             if granted_access & WRITES_DATA != 0 {
                 view.assert_modifiable(&open)?;
             }

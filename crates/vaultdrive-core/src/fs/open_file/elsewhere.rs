@@ -2,12 +2,17 @@
 //! name.
 use super::{ids_differ, runs, OpenCryptoFile};
 use crate::fs::attrs::cleartext_size_of;
+use crate::storage::OpenFlags;
 use std::io;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
 
-/// How long a read relies on an earlier look at who has the name of the file. Looking costs about as
-/// much as a small read.
-const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// Which file a name leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Owner {
+    This,
+    Another,
+    Nobody,
+}
 
 /// Where to write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,9 +46,12 @@ impl OpenCryptoFile {
                 if room == 0 {
                     return Ok(0);
                 }
-                self.write_at(&src[..room], position)
+                self.write_admitted(&src[..room], position)
             }
-            _ => self.write_at(src, self.size),
+            _ if self.size.checked_add(src.len() as u64).is_none() => {
+                Err(crate::fs::invalid_input("file offset out of range"))
+            }
+            _ => self.write_admitted(src, self.size),
         }
     }
 
@@ -52,13 +60,14 @@ impl OpenCryptoFile {
         self.assert_writable()?;
         self.admit_change()?;
         if new_size > self.size {
-            self.write_at(&[], new_size).map(|_| ())
+            self.write_admitted(&[], new_size).map(|_| ())
         } else {
-            self.truncate(new_size)
+            self.truncate_admitted(new_size)
         }
     }
 
     pub(super) fn adopt_size(&mut self, actual: u64) -> bool {
+        self.notice(actual);
         match cleartext_size_of(&self.cryptor, actual) {
             Some(size) if !self.is_dirty() => {
                 self.adopted_shrink |= size < self.size;
@@ -66,52 +75,89 @@ impl OpenCryptoFile {
                 self.expected_size = actual;
                 self.chunks.clear();
                 self.ahead = runs::ReadAhead::default();
+                self.noticed_size = None;
                 true
             }
             _ => false,
         }
     }
 
+    fn notice(&mut self, size: u64) {
+        if self.noticed_size.replace(size) != Some(size) {
+            self.changed_elsewhere = true;
+        }
+    }
+
     /// Adopts a size another writer left behind, if nothing unsaved was based on the old one. Says
-    /// whether there was one.
+    /// whether somebody else changed the size since that was last [told](Self::told).
     pub fn look_at_size(&mut self) -> io::Result<bool> {
-        if self.handle_closed || self.conflicted {
-            return Ok(false);
+        if !self.handle_closed && !self.conflicted {
+            let actual = self.file.metadata()?.len;
+            if actual != self.expected_size {
+                self.adopt_size(actual);
+            }
         }
-        let actual = self.file.metadata()?.len;
-        Ok(actual != self.expected_size && self.adopt_size(actual))
+        Ok(self.changed_elsewhere)
     }
 
-    /// Forgets contents that were read, because somebody else may have changed them in place.
+    /// Everybody knows now what somebody else did to the size.
+    pub fn told(&mut self) {
+        self.changed_elsewhere = false;
+    }
+
+    /// Forgets contents that were read, because somebody else may have changed them in place. What is
+    /// unsaved stays, and is compared with the file before it is saved.
     pub fn forget_read(&mut self) {
-        if !self.is_dirty() {
-            self.chunks.clear();
-            self.ahead = runs::ReadAhead::default();
-        }
+        self.chunks.drop_clean();
+        self.ahead = runs::ReadAhead::default();
     }
 
-    /// Nobody may take what is read here for the contents of the file that has the name now. One that
-    /// was only deleted can still be read.
-    pub(super) fn refuse_to_read_if_replaced(&mut self) -> io::Result<()> {
-        if self.looked.is_some_and(|t| t.elapsed() < LOOK_AGAIN) {
-            return Ok(());
+    /// See the field `way`.
+    pub fn set_way(&mut self, way: Vec<(PathBuf, String)>) {
+        self.way = way;
+    }
+
+    pub(in crate::fs) fn way(&self) -> &[(PathBuf, String)] {
+        &self.way
+    }
+
+    /// Whether `path` leads to this file: by its id, and by its header, as it may have been rewritten in
+    /// place or have no id.
+    pub(super) fn who_has(&self, path: &Path) -> io::Result<Owner> {
+        let nobody = |e: io::Error| match e.kind() {
+            io::ErrorKind::NotFound => Ok(Owner::Nobody),
+            _ => Err(e),
+        };
+        let id = match self.storage.file_id(path) {
+            Ok(id) => id,
+            Err(e) => return nobody(e),
+        };
+        if ids_differ(self.file_id, id) {
+            return Ok(Owner::Another);
         }
+        let is_this = if !self.handle_closed && self.file_id.is_some() && id.is_some() {
+            self.header_matches(&*self.file)?
+        } else {
+            match self.storage.open(path, OpenFlags::READ) {
+                Ok(current) => self.header_matches(&*current)?,
+                Err(e) => return nobody(e),
+            }
+        };
+        Ok(if is_this { Owner::This } else { Owner::Another })
+    }
+
+    /// Asked before every read, also of what is in memory: nobody may take that for the contents of the
+    /// file that has the name now. One that was only deleted can still be read.
+    pub(super) fn refuse_to_read_if_replaced(&mut self) -> io::Result<()> {
         let path = match self.disk_path() {
             Some(path) => path,
             None if self.replaced => &self.last_path,
             None => return Ok(()), // deleted or overwritten by us
         };
-        let another = match self.storage.file_id(path) {
-            Ok(id) => ids_differ(self.file_id, id) || !self.header_matches(&*self.file)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e),
-        };
-        if another {
+        if self.who_has(path)? == Owner::Another {
             self.replaced = true;
-            self.looked = None;
             return Err(self.refusal());
         }
-        self.looked = Some(Instant::now());
         Ok(())
     }
 }

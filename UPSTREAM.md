@@ -40,7 +40,7 @@ Reference: `org.cryptomator.cryptofs.dir.C9rConflictResolver` of
 | a node whose name is the encrypted name and nothing else is listed as it is | the same |
 | a name that starts with a dot is left alone and not listed | the same |
 | a copy whose real name is free is renamed to that | only when it is complete, that is when it holds exactly one known type file of a possible length; its other parts still arrive under the old name |
-| a directory or link with the same id or target as the node under the real name is deleted with everything in it | the type files are compared as a whole but for white space at the end, not only their first bytes; the copy is removed file by file, only if there are type files and the long name and nothing else in it, and only if neither node changed since they were compared |
+| a directory or link with the same id or target as the node under the real name is deleted with everything in it | ids and targets must be equal to the last byte, where cryptofs ignores what follows an id: here a folder with such an id has contents of its own; the copy is removed file by file, only if there is one type file and the long name and nothing else in it, and only if neither node changed since they were compared |
 | a directory and a link, or directories with different ids, are different things: the copy gets a name of its own | the same |
 | an incomplete type file on either side: nothing is done yet | the same |
 | the new name is the old one with the suffix of the sync client, limited to what the vault allows; the extension stays | the same; also limited by the encoded length, which is what counts |
@@ -52,8 +52,8 @@ Reference: `org.cryptomator.cryptofs.dir.C9rConflictResolver` of
 Beyond cryptofs:
 
 - copies of shortened nodes (`.c9s`) are resolved in the same way. The long name inside is written
-  first and the node renamed after that; a node that changed since it was looked at is left for the
-  next listing.
+  first and the node renamed after that; a node that changed since it was looked at, or whose long name
+  is another one by then, is left for the next listing.
 - a vault that is opened read-only is not changed. A copy is listed under the real name if there is
   nothing else with it, and the first one if there are several.
 - a removed duplicate is not listed a second time.

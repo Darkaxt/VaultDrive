@@ -5,7 +5,7 @@
 //! path, so every name another client stored works, whatever its case or composition.
 use crate::lock;
 use crate::names::{fold_wide, NameIndex};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -128,6 +128,13 @@ pub struct Node {
 }
 
 impl Node {
+    fn assert_there(&self) -> io::Result<()> {
+        if self.is_gone {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(())
+    }
+
     pub fn is_directory(&self) -> bool {
         self.item.as_ref().is_none_or(|i| i.is_directory())
     }
@@ -194,6 +201,8 @@ pub struct VaultView {
     /// What changed on the drive without a program having done it there, for the system to be told.
     changes: Mutex<Vec<DriveChange>>,
     own_changes: Mutex<OwnChanges>,
+    /// Content directories whose listing was being made while a folder moved or a link changed.
+    doubted: Mutex<HashSet<PathBuf>>,
     /// There is a link in some listing.
     has_links: AtomicBool,
 }
@@ -215,6 +224,7 @@ impl VaultView {
             nodes: Mutex::default(),
             changes: Mutex::default(),
             own_changes: Mutex::default(),
+            doubted: Mutex::default(),
             has_links: AtomicBool::new(false),
         }
     }
@@ -291,9 +301,7 @@ impl VaultView {
 
     /// The entries of a directory, overlaid with live size and mtime of open files (D12, Point 12).
     pub fn list(&self, node: &Node) -> io::Result<Arc<Listing>> {
-        if node.is_gone {
-            return Err(io::ErrorKind::NotFound.into());
-        }
+        node.assert_there()?;
         let listing = match &node.item {
             None => self.listing(&self.root)?,
             Some(item) => self.listing(&self.enter(&node.parent, item)?)?,

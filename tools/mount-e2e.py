@@ -469,7 +469,6 @@ def check_live():
         reader = open(folder + "\\open.bin", "rb", buffering=0)
         begin = reader.read(4096)
         os.replace(other, target)
-        time.sleep(0.2)
         seen, refused = b"", False
         try:
             while part := reader.read(MIB):

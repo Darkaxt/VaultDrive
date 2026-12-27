@@ -106,6 +106,7 @@ impl VaultView {
             entry,
             target: None,
         });
+        self.set_way(&item.entry, &parent);
         let mut listed = (*item).clone();
         listed.entry.identity = None;
         self.listing_insert(&parent.content().path, Arc::new(listed));
@@ -263,6 +264,7 @@ impl VaultView {
         self.assert_writable()?;
         self.refuse_aliased(open)?;
         let node = open.node();
+        node.assert_there()?;
         let Some(item) = &node.item else {
             return Err(denied("cannot delete root"));
         };
@@ -307,6 +309,7 @@ impl VaultView {
         self.assert_writable()?;
         self.refuse_aliased(open)?;
         let node = open.node();
+        node.assert_there()?;
         let Some(item) = &node.item else {
             return Err(denied("cannot delete root"));
         };
@@ -361,6 +364,7 @@ impl VaultView {
         self.assert_writable()?;
         self.refuse_aliased(open)?;
         let node = open.node();
+        node.assert_there()?;
         let Some(src_item) = &node.item else {
             return Err(denied("cannot rename root"));
         };
@@ -439,6 +443,7 @@ impl VaultView {
         }
 
         self.note_own(&stored);
+        self.set_way(&stored, &dst_parent);
         if simple_move {
             self.listing_remove(&node.parent.content().path, &src_item.name);
             let mut moved_item = (**src_item).clone();
@@ -470,6 +475,12 @@ impl VaultView {
         }
         self.follow_rename(&src_item.entry.ciphertext_path, open);
         Ok(())
+    }
+
+    /// A new file gets its real name only if the folders on the way to it are still there then.
+    fn set_way(&self, entry: &DirEntry, parent: &Directory) {
+        let way: Vec<_> = parent.nodes.iter().zip(&parent.trail[1..]).collect();
+        self.fs.set_way(&entry.ciphertext_path, &way);
     }
 
     /// Puts the file or link `src` in the place of `existing`, which is spelled `new_name` or differs

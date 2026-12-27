@@ -206,9 +206,124 @@ fn a_folder_that_was_replaced_shows_the_contents_of_the_new_one() {
     ];
     assert_eq!(told(&view), replaced);
     assert_eq!(names(&view, "/shared/trip"), ["second.txt"]);
-    // also for who had the first one open
-    let listing = view.list(&open.node()).unwrap();
-    assert_eq!(listing.items[0].name, wide("second.txt"));
+    // Who had the first one open can do nothing to the second one.
+    assert!(view.list(&open.node()).is_err());
+    assert!(view.can_delete(&open).is_err() && view.delete(&open).is_err());
+    assert!(view.rename(&open, &wide("/moved"), false).is_err());
+    assert_eq!(names(&view, "/shared/trip"), ["second.txt"]);
+}
+
+/// The folder is replaced between the creation of a file in it and its first close, and the contents
+/// of the old folder are still there.
+#[test]
+fn a_new_file_is_not_saved_into_a_folder_that_was_replaced_meanwhile() {
+    let (_dir, other, view) = vault(LONG);
+    let trip = CleartextPath::parse("/shared/trip");
+    other.create_dir(&trip).unwrap();
+    let old_contents = other.mapper().ciphertext_dir(&trip).unwrap().path;
+    let new = view
+        .create_file(&wide("/shared/trip/new.txt"), true)
+        .unwrap();
+    view.write(&new, b"new", 0, false, false).unwrap();
+    let node = node_of(&other, "/shared/trip");
+    std::fs::remove_dir_all(&node).unwrap();
+    let other = open_fs(view.vault_path(), CryptoFsOptions::default());
+    other.create_dir(&trip).unwrap();
+    assert!(view.cleanup(&new).is_err(), "nobody would find it");
+    view.close(&new);
+    let left: Vec<_> = std::fs::read_dir(old_contents)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "dirid.c9r")
+        .collect();
+    assert!(left.len() == 1 && left[0].ends_with(".vdtmp"), "{left:?}");
+}
+
+/// The target is gone when the link is opened, and another file has its name before anybody reads.
+#[test]
+fn a_link_that_was_opened_in_vain_does_not_lead_to_what_comes_later() {
+    let (_dir, other, view) = vault(LONG);
+    let link = CleartextPath::parse("/link");
+    other.create_symlink(&link, "shared/old.txt").unwrap();
+    names(&view, "/");
+    std::fs::remove_file(node_of(&other, "/shared/old.txt")).unwrap();
+    let open = open(&view, "/link");
+    put(&other, "/shared/old.txt", "another");
+    assert!(view.read(&open, &mut [0; 9], 0).is_err());
+    assert!(view.write(&open, b"X", 0, false, false).is_err());
+    view.delete(&open).unwrap();
+    assert!(!names(&view, "/").contains(&"link".to_string()));
+    let kept = CleartextPath::parse("/shared/old.txt");
+    assert_eq!(other.read_file(&kept).unwrap(), b"another");
+}
+
+/// The sizes and ids say nothing, and with a file that is written here nor does the time.
+#[test]
+fn contents_that_change_in_place_are_read_again() {
+    for is_written_here in [false, true] {
+        for is_reported in [false, true] {
+            let (_dir, other, view) = vault(LONG);
+            let path = CleartextPath::parse("/shared/old.txt");
+            let file = open(&view, "/shared/old.txt");
+            if is_written_here {
+                view.write(&file, b"o", 0, false, false).unwrap();
+                view.flush(&file).unwrap();
+            }
+            let read = || {
+                let mut buf = [0; 9];
+                let n = view.read(&file, &mut buf, 0).unwrap();
+                buf[..n].to_vec()
+            };
+            assert_eq!(read(), b"old");
+            let theirs = other.open_file(&path, OpenOptions::read_write()).unwrap();
+            theirs.write_all_at(b"OLD", 0).unwrap();
+            theirs.close().unwrap();
+            if is_reported {
+                report(
+                    &view,
+                    &node_of(&other, "/shared/old.txt"),
+                    StoredKind::Modified,
+                );
+            } else {
+                view.forget_all();
+            }
+            assert_eq!(read(), b"OLD", "{is_written_here} {is_reported}");
+            view.close(&file);
+        }
+    }
+}
+
+/// Several look at the new size before anybody could be told.
+#[test]
+fn a_file_that_grows_elsewhere_while_it_is_written_here_is_told() {
+    let (_dir, other, view) = vault(LONG);
+    names(&view, "/shared");
+    let file = open(&view, "/shared/old.txt");
+    view.write(&file, b"O", 0, false, false).unwrap();
+    view.flush(&file).unwrap();
+    names(&view, "/shared");
+    told(&view);
+    let path = CleartextPath::parse("/shared/old.txt");
+    let theirs = other.open_file(&path, OpenOptions::read_write()).unwrap();
+    theirs.write_all_at(b"+theirs", 3).unwrap();
+    theirs.close().unwrap();
+    view.write(&file, b"L", 1, false, false).unwrap(); // finds the new size
+    report(
+        &view,
+        &node_of(&other, "/shared/old.txt"),
+        StoredKind::Modified,
+    );
+    let changed = ("\\shared\\old.txt".to_string(), ChangeKind::Modified);
+    assert_eq!(told(&view), [changed]);
+    report(
+        &view,
+        &node_of(&other, "/shared/old.txt"),
+        StoredKind::Modified,
+    );
+    assert_eq!(told(&view), [], "only once");
+    view.cleanup(&file).unwrap();
+    view.close(&file);
+    assert_eq!(text(&view, "/shared/old.txt"), "OLd+theirs");
 }
 
 /// Puts another file under the name, like a sync client.
@@ -282,7 +397,6 @@ fn a_file_that_was_replaced_is_told_even_if_it_looks_the_same() {
     report(&view, &node, StoredKind::Appeared);
     let changed = ("\\shared\\old.txt".to_string(), ChangeKind::Modified);
     assert_eq!(told(&view)[0], changed);
-    std::thread::sleep(Duration::from_millis(150)); // until a read looks again
     assert!(view.read(&reader, &mut [0; 9], 0).is_err());
     view.close(&reader);
     assert_eq!(text(&view, "/shared/old.txt"), "new");

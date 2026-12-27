@@ -41,9 +41,12 @@ impl VaultView {
         if item.link.is_none() {
             item.attributes = item.entry.attributes.clone();
         } else if let Some((target, _)) = &mut item.target {
-            // One that cannot be reached is refused when it is used, not when the link goes.
+            // A link to what cannot be reached can still be renamed and deleted, but nothing is read or
+            // written through it, also not what may be there later.
             if self.fs.bind(target).is_ok() {
                 item.attributes = target.attributes.clone();
+            } else {
+                item.target = None;
             }
         }
         Ok(item)
@@ -107,21 +110,21 @@ impl VaultView {
     }
 
     /// Has every listing with a link in it read again: a link or directory went somewhere else, and
-    /// any link may have led through it. One that is being made right now is not waited for, but not
-    /// kept.
+    /// any link may have led through it. One that is being made right now is not waited for, but doubted
+    /// afterwards.
     pub(super) fn forget_links(&self) {
-        if !self.has_links.load(Ordering::Relaxed) {
-            return;
-        }
-        lock(&self.listings).retain(|_, slot| {
+        for (path, slot) in self.slots() {
             let Ok(mut slot) = slot.try_lock() else {
-                return false;
+                lock(&self.doubted).insert(path); // perhaps with the first link
+                continue;
             };
+            if !self.has_links.load(Ordering::Relaxed) {
+                continue;
+            }
             if let Some(cached) = slot.as_mut() {
                 cached.stale |= cached.listing.items.iter().any(|i| i.link.is_some());
             }
-            true
-        });
+        }
     }
 }
 

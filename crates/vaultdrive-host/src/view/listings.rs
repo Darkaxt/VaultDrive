@@ -24,6 +24,8 @@ pub(super) struct Cached {
     pub(super) made: Instant,
     /// Not to be shown any more, only to be compared with.
     pub(super) stale: bool,
+    /// Folders moved while it was made. Before it is compared with, its way has to be looked at.
+    pub(super) doubtful: bool,
     pub(super) listing: Arc<Listing>,
     /// As it was last reached.
     pub(super) dir: Directory,
@@ -62,6 +64,7 @@ impl VaultView {
         };
         let (listing, different) = {
             let mut slot = lock(&slot);
+            self.settle(&dir.content().path, &mut slot);
             if let Some(cached) = slot.as_ref() {
                 // Links in it lead somewhere else after it or a folder above it was moved.
                 let is_there =
@@ -98,6 +101,7 @@ impl VaultView {
         let old = slot.replace(Cached {
             made,
             stale: false,
+            doubtful: false,
             listing: listing.clone(),
             dir: dir.clone(),
             reported: HashSet::new(),
@@ -192,19 +196,22 @@ impl VaultView {
     }
 
     /// The time of a folder does not count: it changes with everything in it, which is noted there.
-    /// Nor does a file that is being written here, whose size and time are the live ones.
+    /// Nor do size and time of a file that is being written here, which are the live ones; but what
+    /// somebody else is known to have done to it does.
     fn is_changed(&self, old: &Item, new: &Item, reported: &HashSet<PathBuf>) -> bool {
         // a streaming drive keeps whole milliseconds, and says so only later
         let millis = |time: Option<SystemTime>| {
             time.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis())
         };
-        !new.is_directory()
-            && (reported.contains(&new.entry.ciphertext_path)
-                || old.attributes.size != new.attributes.size
+        if new.is_directory() {
+            return false;
+        }
+        reported.contains(&new.entry.ciphertext_path)
+            || (old.attributes.size != new.attributes.size
                 || millis(old.attributes.modified) != millis(new.attributes.modified)
                 || old.entry.ciphertext_path != new.entry.ciphertext_path)
-            && self.fs.open_file_attrs(&new.entry).is_none()
+                && self.fs.open_file_attrs(&new.entry).is_none()
     }
 
     /// Whoever has this very file open gets its new size and time. Others hold on to the file they

@@ -347,7 +347,8 @@ impl FileHandle {
                 && !crate::fs::lock(&self.registry.files).contains_key(&key);
             free.then_some(claim)
         };
-        let published = OpenCryptoFiles::release_name(file)
+        let published = Self::assert_way(ctx, file)
+            .and_then(|()| OpenCryptoFiles::release_name(file))
             .and_then(|()| publish_staged(&ctx.storage, &ctx.mapper, &ctx.events, &entry, reserve));
         let (published_path, _conflict_claim) = match published {
             Ok(p) => p,
@@ -377,6 +378,19 @@ impl FileHandle {
                         files.insert(normalized_pub, self.file.clone());
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses if the folder a new file was made in is not where it was: it would get its name where
+    /// nobody finds it.
+    fn assert_way(ctx: &PublishContext, file: &OpenCryptoFile) -> io::Result<()> {
+        for (dir_file, id) in file.way() {
+            match ctx.mapper.dir_ids.read_now(dir_file) {
+                Ok(Some(now)) if now == *id => {}
+                Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(e),
+                _ => return Err(crate::fs::write_conflict("the folder of the new file")),
             }
         }
         Ok(())

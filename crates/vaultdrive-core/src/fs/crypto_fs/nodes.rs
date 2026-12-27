@@ -82,9 +82,20 @@ impl CryptoFs {
         Ok(false)
     }
 
-    /// The same for the whole vault. Open files are not affected: they look for themselves.
+    /// Ties the open file of a node to the folders on its way, as `(node, directory)`. If it is new and
+    /// one of them is replaced before it has its real name, it does not get that.
+    pub fn set_way(&self, node: &Path, way: &[(&PathBuf, &CiphertextDirectory)]) {
+        if let Some(open) = self.open_files.get_cached(&entry_file_path(node)) {
+            let way = way.iter();
+            let way = way.map(|(node, dir)| (node.join(DIR_FILE_NAME), dir.dir_id.clone()));
+            fs::lock(&open).set_way(way.collect());
+        }
+    }
+
+    /// The same for the whole vault, with what was read from open files.
     pub fn forget_all_nodes(&self) {
         self.dir_ids.forget_all_read();
+        self.open_files.forget_read();
         self.mapper.invalidate_path_mapping(&CleartextPath::root());
     }
 
@@ -100,10 +111,7 @@ impl CryptoFs {
         let file = entry_file_path(node);
         let changed = self.open_files.look_again(&file)?;
         if let Some(open) = self.open_files.get_cached(&file) {
-            let mut open = fs::lock(&open);
-            if !open.is_writable() {
-                open.forget_read();
-            }
+            fs::lock(&open).forget_read();
         }
         Ok(changed)
     }
