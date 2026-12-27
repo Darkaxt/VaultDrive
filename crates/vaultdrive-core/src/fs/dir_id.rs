@@ -110,14 +110,22 @@ impl DirIdLoader {
         self
     }
 
-    fn unconfirm(&self, dir_files: &[&Path]) {
-        let mut confirmed = super::lock(&self.confirmed);
-        for dir_file in dir_files {
-            confirmed.ids.remove(*dir_file);
+    /// The only way to forget: what is known of these ids (`None` for all) does not count any more, not in
+    /// the cache, not as confirmed, and not for who is asking right now.
+    fn forget<R>(
+        &self,
+        dir_files: Option<&[&Path]>,
+        from_cache: impl FnOnce(&mut ExpiringMap<PathBuf, CachedId>) -> R,
+    ) -> R {
+        {
+            let mut confirmed = super::lock(&self.confirmed);
+            let is_meant = |path: &Path| dir_files.is_none_or(|meant| meant.contains(&path));
+            confirmed.ids.retain(|path, _| !is_meant(path));
             for question in &mut confirmed.asking {
-                question.is_outdated |= question.dir_files.iter().any(|d| d == dir_file);
+                question.is_outdated |= question.dir_files.iter().any(|path| is_meant(path));
             }
         }
+        from_cache(&mut super::lock(&self.cache))
     }
 
     /// Ages every cached id by `d`.
@@ -301,43 +309,36 @@ impl DirIdLoader {
 
     pub fn delete(&self, dir_file: &Path) {
         let _claim = self.claims.claim(&[dir_file]);
-        self.unconfirm(&[dir_file]);
-        super::lock(&self.cache).remove(dir_file);
+        self.forget(Some(&[dir_file]), |cache| cache.remove(dir_file));
     }
 
     /// Forgets an id that was read, because somebody else changed the node it came from; says whether
     /// there was one. An id made up for a missing file stays: only this process knows it.
     pub fn forget_read(&self, dir_file: &Path) -> bool {
         let _claim = self.claims.claim(&[dir_file]);
-        self.unconfirm(&[dir_file]);
-        let mut cache = super::lock(&self.cache);
-        let read = cache.get(dir_file).is_some_and(|c| c.read);
-        read && cache.remove(dir_file).is_some()
+        self.forget(Some(&[dir_file]), |cache| {
+            let read = cache.get(dir_file).is_some_and(|c| c.read);
+            read && cache.remove(dir_file).is_some()
+        })
     }
 
     /// Like [`forget_read`](Self::forget_read) for all of them.
     pub fn forget_all_read(&self) {
-        {
-            let mut confirmed = super::lock(&self.confirmed);
-            confirmed.ids.clear();
-            for question in &mut confirmed.asking {
-                question.is_outdated = true;
-            }
-        }
-        let mut cache = super::lock(&self.cache);
-        self.purges.fetch_add(1, Ordering::SeqCst);
-        cache.retain(|_, id| !id.read);
+        self.forget(None, |cache| {
+            self.purges.fetch_add(1, Ordering::SeqCst);
+            cache.retain(|_, id| !id.read);
+        });
     }
 
     /// `DirectoryIdProvider.move`: transfers a cached id to the new dir file path (with its load
     /// time, so a rename does not extend its life).
     pub fn move_id(&self, src: &Path, dst: &Path) {
         let _claim = self.claims.claim(&[src, dst]);
-        self.unconfirm(&[src, dst]);
-        let mut cache = super::lock(&self.cache);
-        if let Some((loaded, id)) = cache.remove(src) {
-            cache.insert(dst.to_path_buf(), id, loaded);
-        }
+        self.forget(Some(&[src, dst]), |cache| {
+            if let Some((loaded, id)) = cache.remove(src) {
+                cache.insert(dst.to_path_buf(), id, loaded);
+            }
+        });
     }
 }
 

@@ -238,6 +238,11 @@ impl OpenCryptoFile {
         Ok(!self.is_replaced()?) // it also knows what a denial means
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.handle_closed
+    }
+
     /// Closes the handle again if whoever wanted to use the file does not get it.
     pub(crate) fn close_unused_handle(&mut self) {
         if self.active_handles == 0 {

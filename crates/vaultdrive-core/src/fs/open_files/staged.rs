@@ -437,6 +437,10 @@ impl FileHandle {
                 file.mark_cleaned_up();
             }
             if file.release() > 0 {
+                // Opened again for this one, which was refused or gave up before anybody cleaned up.
+                if !was_cleaned && file.path().is_some() {
+                    file.close_unused_handle();
+                }
                 return result;
             }
             if file.has_unsynced_changes() || file.is_unpublished() {

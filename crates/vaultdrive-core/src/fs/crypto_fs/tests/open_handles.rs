@@ -229,6 +229,10 @@ fn a_file_everybody_is_done_with_is_opened_again_with_one_look() {
     assert_eq!(&buf, b"new");
 }
 
+fn is_closed(handle: &FileHandle) -> bool {
+    crate::fs::lock(&handle.file).is_closed()
+}
+
 /// Or a sync client could not put another file there.
 #[test]
 fn who_does_not_get_a_file_leaves_it_closed() {
@@ -242,6 +246,15 @@ fn who_does_not_get_a_file_leaves_it_closed() {
     let refused = fs.open_files.open(&node, OpenOptions::write_new());
     let refused = refused.map(|_| ()).unwrap_err();
     assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(is_closed(&done));
+
+    // Or gets it, and the program is refused for another reason: nobody cleans up after that one.
+    done.read_exact_at(&mut [0; 3], 0).unwrap();
+    assert!(!is_closed(&done));
+    let given_up = fs.open_files.open(&node, OpenOptions::read_only()).unwrap();
+    assert!(given_up.shares_file_with(&done));
+    drop(given_up);
+    assert!(is_closed(&done));
     faults.lookups.store(0, Ordering::SeqCst);
     done.read_exact_at(&mut [0; 3], 0).unwrap();
     assert!(faults.lookups.load(Ordering::SeqCst) > 0, "opened again");

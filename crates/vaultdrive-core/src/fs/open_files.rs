@@ -279,6 +279,7 @@ impl OpenCryptoFiles {
                 false => Ok(true),
             };
             if !is_ready.inspect_err(|_| open.close_unused_handle())? {
+                open.close_unused_handle();
                 open.detach_replaced(); // replaced since `current` looked
                 self.registry.forget(&key, &existing);
                 continue;
@@ -286,7 +287,10 @@ impl OpenCryptoFiles {
             if options.truncate {
                 match open.truncate(0) {
                     // The old handles lost their file; this one wants an empty one anyway.
-                    Err(_) if open.is_conflicted() => continue,
+                    Err(_) if open.is_conflicted() => {
+                        open.close_unused_handle();
+                        continue;
+                    }
                     result => result.inspect_err(|_| open.close_unused_handle())?,
                 }
             }
