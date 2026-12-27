@@ -6,7 +6,8 @@
 `--place` puts the vault and the plain copy it is compared with somewhere else, for example on the
 streaming drive. `testvault` is an example of vaultdrive-host. Checks: contents by hash, names in
 any case and composition, aliases, refused changes, locking with an open file, a wrong password,
-storage that vanishes (a `subst` drive that is removed), and changes of the ciphertext by others. Exit code 0 only if all of them passed; the
+storage that vanishes (a `subst` drive that is removed), changes of the ciphertext by others, and
+two devices with the same vault. Exit code 0 only if all of them passed; the
 measured thresholds of the specification only count with `--strict`.
 """
 import argparse, ctypes, hashlib, json, os, pathlib, random, shutil, statistics, string, subprocess, sys
@@ -48,13 +49,15 @@ def check(what, ok, detail=""):
 class Host:
     """A running vaultdrive-host. Its output is read by threads, so that waiting has an end."""
 
-    def __init__(self, vault, password=PASSWORD, read_only=False):
-        self.started = time.perf_counter()
-        cmd = [args.host, "mount", "--vault", str(vault), "--drive", drive]
+    def __init__(self, vault, password=PASSWORD, read_only=False, letter=drive, profile=None):
+        self.started, self.letter = time.perf_counter(), letter
+        cmd = [args.host, "mount", "--vault", str(vault), "--drive", letter]
+        # Another profile makes it another device: a vault is mounted for writing once on each.
+        env = {**os.environ, "LOCALAPPDATA": str(profile)} if profile else None
         if read_only:
             cmd.append("--read-only")
         self.process = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE,
+            cmd, env=env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
         self.lines, self.errors, self.news = [], [], threading.Condition()
         self.threads = [threading.Thread(target=self.follow, args=pair, daemon=True) for pair in (
@@ -84,10 +87,10 @@ class Host:
         return code
 
     def __enter__(self):
-        if not self.wait("MOUNTED " + drive):
+        if not self.wait("MOUNTED " + self.letter):
             self.process.kill()
             sys.exit(f"not mounted: {self.errors}")
-        os.listdir(root)
+        os.listdir(self.letter + "\\")
         self.ready = time.perf_counter() - self.started
         return self
 
@@ -417,7 +420,7 @@ class Listener:
             return self.news.wait_for(lambda: (action, name) in self.told, seconds)
 
 
-ADDED, REMOVED = 1, 2
+ADDED, REMOVED, MODIFIED = 1, 2, 3
 
 
 def nodes():
@@ -505,6 +508,83 @@ def check_live():
         os.rename(aside, first)
         host.tell("lock")
         check("locked while somebody watches", host.end() == 0)
+
+
+def check_devices():
+    """Two devices have the vault open and tell each other what they do."""
+    profile, there = work / "other device", spare + "\\"
+
+    def until(condition, seconds=30):
+        started = time.perf_counter()
+        while not condition():
+            if time.perf_counter() - started > seconds:
+                return None
+            time.sleep(0.1)
+        return time.perf_counter() - started
+
+    def is_locked(path):
+        try:
+            open(path, "r+b").close()
+            return False
+        except PermissionError as e:
+            return e.winerror == 32  # in use by another process
+
+    def is_free(path):
+        try:
+            open(path, "r+b").close()
+            return True
+        except OSError:
+            return False
+
+    with Host(vault) as host:
+        with Host(vault, letter=spare, profile=profile) as other:
+            os.mkdir(root + "both")
+            until(lambda: os.path.exists(there + "both"))
+            mine, theirs = root + "both\\letter.txt", there + "both\\letter.txt"
+            pathlib.Path(mine).write_bytes(b"one")
+            check("the other device sees a new file",
+                  until(lambda: os.path.exists(theirs) and read(theirs) == b"one") is not None)
+            listener, before = Listener(root + "both"), os.stat(mine)
+            with open(theirs, "r+b") as file:
+                file.write(b"two")
+            os.utime(theirs, ns=(before.st_atime_ns, before.st_mtime_ns))
+            started = time.perf_counter()
+            check("a change that shows in neither size nor time is told",
+                  listener.hears(MODIFIED, "letter.txt"),
+                  f"after {time.perf_counter() - started:.1f} s")
+            check("and read", read(mine) == b"two" and os.stat(mine).st_size == 3)
+
+            file = open(theirs, "r+b")
+            took = until(lambda: is_locked(mine))
+            check("a file open for writing on one device is in use on the other",
+                  took is not None, f"after {took or 0:.1f} s")
+            check("it can still be read", read(mine) == b"two")
+            refused("deleting it", lambda: os.remove(mine))
+            refused("replacing it", lambda: (pathlib.Path(root + "both\\new.txt").write_bytes(b"x"),
+                                             os.replace(root + "both\\new.txt", mine)))
+            file.close()
+            took = until(lambda: is_free(mine))
+            check("and free when it is closed there", took is not None, f"after {took or 0:.1f} s")
+
+            file = open(theirs, "r+b")
+            until(lambda: is_locked(mine))
+            other.process.kill()  # like a crash: nobody says goodbye
+            other.process.wait()
+            check("after a crash it is in use for the moment", is_locked(mine))
+            try:
+                file.close()
+            except OSError:
+                pass
+        with Host(vault, letter=spare, profile=profile) as other:
+            took = until(lambda: is_free(mine))
+            check("and free when the vault is opened there again", took is not None,
+                  f"after {took or 0:.1f} s")
+            other.tell("lock")
+            check("the other device locks", other.end() == 0)
+        host.tell("lock")
+        check("and this one", host.end() == 0)
+    check("each device left one beacon for each time",
+          len(list((vault / "beacons").glob("*.lock"))) >= 2)
 
 
 def save_interop_vault(keep_dir):
@@ -661,6 +741,7 @@ if not args.measure_only:
     check_locks()
     check_writes()
     check_live()
+    check_devices()
 measure()
 print("FAILED: " + ", ".join(failed) if failed else "PASSED")
 sys.exit(bool(failed))

@@ -282,6 +282,7 @@ impl FileSystemContext for Drive {
             }
             if granted_access & WRITES_DATA != 0 {
                 view.assert_modifiable(&open)?;
+                view.hold(&open)?;
             }
             Ok(open)
         })?;
@@ -322,7 +323,9 @@ impl FileSystemContext for Drive {
             if is_dir {
                 view.create_dir(path.as_slice())
             } else {
-                view.create_file(path.as_slice(), true)
+                let open = view.create_file(path.as_slice(), true)?;
+                view.hold_new(&open);
+                Ok(open)
             }
         })?;
         let node = open.node();
@@ -349,7 +352,10 @@ impl FileSystemContext for Drive {
         info: &mut FileInfo,
     ) -> winfsp::Result<()> {
         self.assert_writable()?;
-        self.with(|view| view.set_file_size(&context.open, 0, false))?;
+        self.with(|view| {
+            view.assert_free(&context.open)?;
+            view.set_file_size(&context.open, 0, false)
+        })?;
         self.describe(&context.open, info)
     }
 

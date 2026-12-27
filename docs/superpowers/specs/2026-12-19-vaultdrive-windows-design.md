@@ -82,6 +82,17 @@ Danger case: the sync client replaces a file that is open on the PC.
 - Caches also expire on their own (backstop), and WinFsp kernel info timeouts are finite.
 - A directory that arrives in pieces (missing `dir.c9r` or contents) is hidden and retried, never shown as empty or errored permanently.
 
+### Beacons (owner request, 2026-12-27)
+
+"you are the one implementing the whole infra [...] you could perfectly implement a locking beacon file (.lock) to handle all the actions". Devices that run VaultDrive do not have to guess from sizes, times and file ids what another one did: it tells them.
+
+- Each unlocked vault has a beacon of its own, `beacons/<random id>.lock` beside `d`, encrypted like a file of the vault. Only its owner writes it, always over the same file, so a sync client has no conflicts to resolve. A read-only drive writes none.
+- **Changes.** It lists what was created, written, resized, renamed, deleted or given another time, numbered, for 15 minutes. Whoever reads it takes these nodes for changed, whatever they look like, has them read again and tells programs. Many changes are summed up by folder, and a reader that missed some takes everything it remembers for changed: too much may be told, never too little.
+- **Lock.** It lists the files that are open for writing for longer than 5 seconds. On other devices these cannot be opened for writing, replaced, renamed or deleted; programs get the usual "in use by another process" and can open them for reading. If two devices opened the same file before they heard of each other, one of them, always the same, may go on.
+- **It is never in the way.** The lock ends when the file is closed, the vault is locked, or the same device opens the vault again after a crash; at the latest 10 minutes after the last word of its device, which repeats it every 5 minutes. A beacon that is damaged, half there or missing locks nothing. Beacons nobody wrote to for 30 days are removed.
+- **It replaces nothing.** A beacon travels through the cloud and takes seconds, and the Cryptomator apps neither write nor read one. The guard of open files, the comparison before each save and the conflict copies keep working without it.
+- The in-use markers of Cryptomator (`.c9u`) need its paid Hub and say only that a file is open. Times and limits are taken from there; the files themselves are ignored, as before.
+
 ## Locking (#12)
 
 - Only open **write** handles or unflushed data block a lock. Read handles and Explorer windows do not.

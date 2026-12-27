@@ -2,11 +2,12 @@
 //!
 //! [`names`] decides what an entry is called on Windows, [`view`] finds and reads entries,
 //! [`session`] is the unlocked state and takes it away again, [`watch`] notices that the storage is
-//! gone, [`changes`] keeps up with what other devices change, and [`mount`] connects all of it to
+//! gone, [`changes`] keeps up with what other devices change, [`announcer`] tells them what changes here, and [`mount`] connects all of it to
 //! WinFsp. Everything but `mount` works without a drive.
 #![deny(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
+pub mod announcer;
 pub mod changes;
 #[cfg(windows)]
 pub mod dir_watch;

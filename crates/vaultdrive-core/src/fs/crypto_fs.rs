@@ -25,11 +25,13 @@ use std::time::SystemTime;
 
 use replace::Destination;
 
+mod beacon;
 mod delete;
 mod links;
 mod nodes;
 mod replace;
 
+pub use beacon::{new_beacon_id, Beacon, BeaconFile};
 pub use links::LinkEnd;
 
 /// `CryptoFileSystemProperties.DEFAULT_MAX_CLEARTEXT_NAME_LENGTH`

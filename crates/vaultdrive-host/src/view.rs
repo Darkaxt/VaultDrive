@@ -14,11 +14,13 @@ use std::time::Duration;
 use vaultdrive_core::fs::{CryptoFs, DirEntry, FileHandle, LinkEnd};
 use vaultdrive_core::{CiphertextDirectory, CiphertextFileType, CleartextPath, FileAttributes};
 
+mod beacons;
 mod bound;
 mod elsewhere;
 mod listings;
 mod write;
 
+use beacons::Beacons;
 use elsewhere::OwnChanges;
 pub use elsewhere::{StoredChange, StoredKind};
 use listings::Slot;
@@ -201,6 +203,7 @@ pub struct VaultView {
     /// What changed on the drive without a program having done it there, for the system to be told.
     changes: Mutex<Vec<DriveChange>>,
     own_changes: Mutex<OwnChanges>,
+    beacons: Beacons,
     /// Content directories whose listing was being made while a folder moved or a link changed.
     doubted: Mutex<HashSet<PathBuf>>,
     /// There is a link in some listing.
@@ -224,6 +227,7 @@ impl VaultView {
             nodes: Mutex::default(),
             changes: Mutex::default(),
             own_changes: Mutex::default(),
+            beacons: Beacons::new(),
             doubted: Mutex::default(),
             has_links: AtomicBool::new(false),
         }
@@ -416,6 +420,7 @@ impl VaultView {
     }
 
     pub fn close(&self, open: &OpenNode) {
+        self.release(open);
         let file = lock(&open.file)
             .take()
             .and_then(|id| lock(&self.open).files.remove(&id));
@@ -436,6 +441,9 @@ impl VaultView {
             std::mem::take(&mut table.files)
         };
         let saved = self.fs.revoke_all();
+        for file in files.values() {
+            self.announce_written(file);
+        }
         drop(files);
         self.fs.end_reads_ahead();
         saved

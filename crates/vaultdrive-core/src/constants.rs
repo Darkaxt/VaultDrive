@@ -2,6 +2,9 @@
 pub const VAULT_VERSION: u32 = 8;
 pub const BACKUP_SUFFIX: &str = ".bkup";
 pub const DATA_DIR_NAME: &str = "d";
+/// Not of Cryptomator, which looks only at what it knows beside `d`.
+pub const BEACON_DIR_NAME: &str = "beacons";
+pub const BEACON_FILE_SUFFIX: &str = ".lock";
 pub const ROOT_DIR_ID: &str = "";
 pub const RECOVERY_DIR_ID: &str = "recovery";
 pub const CRYPTOMATOR_FILE_SUFFIX: &str = ".c9r";

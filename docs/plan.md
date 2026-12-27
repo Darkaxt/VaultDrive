@@ -22,6 +22,7 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 - 0 → 1..8: the spec's "Drive for Desktop" section (sync mode, vault location rule, shortening threshold, placeholder guard).
 - 1 → 3/4/5: `vaultdrive-core` crate API (vault open/create, path ↔ ciphertext mapping, chunked file I/O, conflict resolver, storage trait).
 - 1 → 2: none (the helper works through any mounted drive letter).
+- 5 → 6: the event `IN_USE_ELSEWHERE` and what the beacons say; the tray shows where a file is in use and can let the owner edit it anyway.
 - 3/4/5 → 6: host named-pipe protocol (defined in Stage 6, host side stubbed earlier).
 
 ## Review Focus

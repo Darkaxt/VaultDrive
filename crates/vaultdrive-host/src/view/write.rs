@@ -88,6 +88,12 @@ impl VaultView {
             };
             return self.open_node(node, true);
         }
+        let content = parent.content();
+        let node = self
+            .fs
+            .mapper()
+            .ciphertext_file_path_in(&content.path, &content.dir_id, &name);
+        self.refuse_if_in_use(node.raw_path())?; // it is only not here yet
         let options = OpenOptions {
             read: true,
             write: true,
@@ -136,6 +142,7 @@ impl VaultView {
             .fs
             .create_dir_in(parent.content(), &parent.path, &name)?;
         self.note_own(&entry);
+        self.announce(&entry.ciphertext_path);
         let item = Arc::new(Item {
             name: wide_name,
             aliased: false,
@@ -244,6 +251,7 @@ impl VaultView {
             Some(file) => file.set_times(FileTimes { modified, accessed })?,
             None => self.fs.set_entry_times(target, modified, accessed)?,
         }
+        self.announce(&target.ciphertext_path);
         let mut attributes = self.file_info(open)?;
         attributes.modified = modified.or(attributes.modified);
         attributes.accessed = accessed.or(attributes.accessed);
@@ -268,6 +276,9 @@ impl VaultView {
         let Some(item) = &node.item else {
             return Err(denied("cannot delete root"));
         };
+        if !item.is_directory() {
+            self.refuse_if_in_use(&item.entry.ciphertext_path)?;
+        }
         let shown = node
             .parent
             .path
@@ -278,6 +289,7 @@ impl VaultView {
 
     /// Publishes and syncs `open` on WinFsp `cleanup` (D2, D5, D10).
     pub fn cleanup(&self, open: &OpenNode) -> io::Result<()> {
+        self.release(open);
         if let Some(handle) = self.open_handle(open) {
             let before = handle.current_path();
             if let Some(Ok(entry)) = open.node().item.as_ref().map(|i| i.file().cloned()) {
@@ -288,7 +300,9 @@ impl VaultView {
                     });
                 }
             }
-            handle.cleanup().inspect_err(|_| {
+            let saved = handle.cleanup();
+            self.announce_written(&handle);
+            saved.inspect_err(|_| {
                 self.invalidate_dir(&open.node().parent.content().path);
             })?;
             let after = handle.current_path();
@@ -335,6 +349,7 @@ impl VaultView {
         drop(handle);
         self.close(open);
         deleted?;
+        self.announce(&item.entry.ciphertext_path);
         let parent = node.parent.content();
         match self
             .fs
@@ -378,6 +393,9 @@ impl VaultView {
             }
         }
 
+        if !src_item.is_directory() {
+            self.refuse_if_in_use(&src_item.entry.ciphertext_path)?;
+        }
         let same_parent = node.parent.content().path == dst_parent.content().path;
         let same_folded = same_parent && fold(&src_item.entry.cleartext_name) == fold(&dst_name);
         let wide_dst: Vec<u16> = dst_name.encode_utf16().collect();
@@ -428,7 +446,9 @@ impl VaultView {
                 return Err(denied("directories neither replace nor are replaced"));
                 // as on NTFS
             }
+            self.refuse_if_in_use(&existing.entry.ciphertext_path)?;
             self.replace_file(&node, src_item, &dst_parent, &existing, &dst_name)?;
+            self.announce(&existing.entry.ciphertext_path);
         } else {
             self.fs.rename_entry(
                 node.parent.content(),
@@ -443,6 +463,8 @@ impl VaultView {
         }
 
         self.note_own(&stored);
+        self.announce(&src_item.entry.ciphertext_path);
+        self.announce(&stored.ciphertext_path);
         self.set_way(&stored, &dst_parent);
         if simple_move {
             self.listing_remove(&node.parent.content().path, &src_item.name);

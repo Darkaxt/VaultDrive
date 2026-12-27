@@ -18,6 +18,7 @@ struct State {
     #[allow(dead_code)]
     open_path: PathBuf,
     check_path: PathBuf,
+    beacon_path: PathBuf,
     file: File,
     /// Active vault-relative ciphertext paths and their reference counts.
     active: HashMap<String, usize>,
@@ -47,6 +48,7 @@ impl HostWriteList {
         let vault_path = std::path::absolute(vault_path)?;
         let open_path = dir.join(format!("{id}.open"));
         let check_path = dir.join(format!("{id}.check"));
+        let beacon_path = dir.join(format!("{id}.beacon"));
 
         let mut file = open_exclusive_writer(&open_path)?;
         let leftover = replay_open_handle(&mut file)?;
@@ -66,11 +68,25 @@ impl HostWriteList {
             state: Mutex::new(State {
                 open_path,
                 check_path,
+                beacon_path,
                 file,
                 active: HashMap::new(),
             }),
         };
         Ok((list, check_count))
+    }
+
+    /// Remembers the id of the beacon this program writes, and returns the one before it: if that ended
+    /// without locking the vault, its beacon still says what it had open.
+    pub fn replace_beacon(&self, id: &str) -> io::Result<Option<String>> {
+        let path = lock(&self.state).beacon_path.clone();
+        let before = match std::fs::read_to_string(&path) {
+            Ok(before) => Some(before),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        std::fs::write(&path, id)?;
+        Ok(before)
     }
 
     /// Number of ciphertext files still on the active write list (e.g. after a forced lock, D14).

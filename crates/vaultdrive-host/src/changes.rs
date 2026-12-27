@@ -9,6 +9,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use vaultdrive_core::constants::{BEACON_DIR_NAME, DATA_DIR_NAME};
 
 /// Changes come in groups: one is waited for this long before anything is read.
 const GATHER: Duration = Duration::from_millis(200);
@@ -20,12 +21,18 @@ const LONGEST_REST: Duration = Duration::from_secs(10);
 const BREATH: Duration = Duration::from_millis(50);
 /// How often to look whether a listing has expired, if none has.
 const LOOK: Duration = Duration::from_secs(1);
+/// How often to look for beacons of other devices without a report.
+const LOOK_FOR_BEACONS: Duration = Duration::from_secs(60);
+/// The same after that failed.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// More changes than this are not looked at one by one.
 const MAX_WAITING: usize = 50_000;
 
 #[derive(Debug, Default)]
 struct Waiting {
     changes: HashSet<StoredChange>,
+    /// Another device may have written its beacon.
+    beacons: bool,
     /// Some were missed.
     everything: bool,
     ending: bool,
@@ -42,6 +49,25 @@ struct Shared {
 pub struct Reports(Arc<Shared>);
 
 impl Reports {
+    /// Changes by paths relative to the folder of the vault.
+    pub fn changed_in_vault(&self, changes: Vec<StoredChange>) {
+        let mut stored = Vec::new();
+        for change in changes {
+            if change.path.starts_with(BEACON_DIR_NAME) {
+                lock(&self.0.waiting).beacons = true;
+                self.0.news.notify_all();
+            } else if let Ok(path) = change.path.strip_prefix(DATA_DIR_NAME) {
+                stored.push(StoredChange {
+                    path: path.to_path_buf(),
+                    ..change
+                });
+            }
+        }
+        if !stored.is_empty() {
+            self.changed(stored);
+        }
+    }
+
     pub fn changed(&self, changes: Vec<StoredChange>) {
         let mut waiting = lock(&self.0.waiting);
         if waiting.changes.len() + changes.len() > MAX_WAITING {
@@ -97,12 +123,17 @@ fn run(shared: &Shared, session: &Session) {
     let mut due: HashSet<PathBuf> = HashSet::new();
     let mut resting: HashMap<PathBuf, Instant> = HashMap::new();
     let mut look = Instant::now() + LOOK;
+    let mut look_for_beacons = Instant::now();
     loop {
-        let until_look = look.saturating_duration_since(Instant::now());
+        let until_look = look
+            .min(look_for_beacons)
+            .saturating_duration_since(Instant::now());
         let limit = wait_time(&due, &resting).map_or(until_look, |t| t.min(until_look));
-        let Some((changes, everything)) = next(shared, limit) else {
+        let Some(news) = next(shared, limit) else {
             return;
         };
+        let changes: Vec<_> = news.changes.into_iter().collect();
+        let everything = news.everything;
         // In small steps, so that locking the vault never has to wait for all of it.
         if everything || !changes.is_empty() {
             let affected = session.with(|view| {
@@ -112,6 +143,16 @@ fn run(shared: &Shared, session: &Session) {
                     view.affected(&changes)
                 })
             });
+            due.extend(affected.unwrap_or_default());
+        }
+        if news.beacons || everything || Instant::now() >= look_for_beacons {
+            let affected = session.with(|view| view.look_at_beacons());
+            let next = if affected.is_ok() {
+                LOOK_FOR_BEACONS
+            } else {
+                LOOK_AGAIN
+            };
+            look_for_beacons = Instant::now() + next;
             due.extend(affected.unwrap_or_default());
         }
         let now = Instant::now();
@@ -167,8 +208,8 @@ fn wait_time(due: &HashSet<PathBuf>, resting: &HashMap<PathBuf, Instant>) -> Opt
 }
 
 /// Waits for changes, at most `limit`, and gathers what comes right after them. `None` at the end.
-fn next(shared: &Shared, limit: Duration) -> Option<(Vec<StoredChange>, bool)> {
-    let idle = |w: &mut Waiting| !w.ending && !w.everything && w.changes.is_empty();
+fn next(shared: &Shared, limit: Duration) -> Option<Waiting> {
+    let idle = |w: &mut Waiting| !w.ending && !w.everything && !w.beacons && w.changes.is_empty();
     let (mut waiting, timeout) = shared
         .news
         .wait_timeout_while(lock(&shared.waiting), limit, idle)
@@ -183,6 +224,5 @@ fn next(shared: &Shared, limit: Duration) -> Option<(Vec<StoredChange>, bool)> {
     if waiting.ending {
         return None;
     }
-    let everything = std::mem::take(&mut waiting.everything);
-    Some((waiting.changes.drain().collect(), everything))
+    Some(std::mem::take(&mut waiting))
 }

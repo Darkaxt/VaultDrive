@@ -15,11 +15,12 @@ mod app {
     use std::sync::mpsc::{channel, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use vaultdrive_core::constants::{DATA_DIR_NAME, VAULTCONFIG_FILENAME};
+    use vaultdrive_core::constants::VAULTCONFIG_FILENAME;
     use vaultdrive_core::fs::{
         noop_write_list, CryptoFs, CryptoFsOptions, EventSink, FilesystemEvent, WriteList,
     };
     use vaultdrive_core::{open_vault, MasterkeyFileAccess, Storage};
+    use vaultdrive_host::announcer::Announcer;
     use vaultdrive_host::changes::Refresher;
     use vaultdrive_host::dir_watch::{DirWatch, Report};
     use vaultdrive_host::mount::Mount;
@@ -167,6 +168,7 @@ mod app {
         // Before anybody can see the drive, so that nothing changes unnoticed.
         let refresher = Refresher::start(session.clone());
         let changes = watch_changes(vault, &session, &refresher);
+        let announcer = Announcer::start(session.clone());
 
         let mount = Mount::new(session.clone(), drive)
             .map_err(|e| Failure(MOUNT_FAILED, format!("cannot mount {drive}: {e}")))?;
@@ -177,8 +179,15 @@ mod app {
         if !read_only {
             // D4: scan for leftover `.vdtmp` files on a background thread after unlocking.
             let scan_session = session.clone();
+            let before = host_write_list.clone();
             std::thread::spawn(move || {
-                let _ = scan_session.with(|view| view.scan_leftovers());
+                let _ = scan_session.with(|view| {
+                    let before = before.map(|list| list.replace_beacon(view.beacon_id()));
+                    if let Some(Ok(Some(before))) = before {
+                        let _ = view.end_beacon_of(&before); // there may be none
+                    }
+                    view.scan_leftovers()
+                });
             });
         }
         std::thread::spawn(move || wait_for_lock(input, &stop));
@@ -201,7 +210,7 @@ mod app {
             end()
         });
         // The keys go first; whoever still reads gets an error instead of holding things up.
-        drop((changes, refresher));
+        drop((changes, refresher, announcer));
         let locked = session.lock(LOCK_PATIENCE);
         if let Err(e) = &locked.saved {
             complain(&unsaved_message(e));
@@ -229,8 +238,8 @@ mod app {
         refresher: &Refresher,
     ) -> Option<DirWatch> {
         let (reports, session) = (refresher.reports(), session.clone());
-        let watch = DirWatch::start(&vault.join(DATA_DIR_NAME), move |report| match report {
-            Report::Changed(changes) => reports.changed(changes),
+        let watch = DirWatch::start(vault, move |report| match report {
+            Report::Changed(changes) => reports.changed_in_vault(changes),
             Report::Missed => reports.missed(),
             Report::Failed => {
                 complain(DELAYED);

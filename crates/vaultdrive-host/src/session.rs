@@ -82,8 +82,11 @@ impl Session {
         let other = view.clone();
         std::thread::spawn(move || {
             let saved = other.revoke();
-            drop(other);
             let _ = done.send(saved);
+            // Whatever becomes of this, everything is saved. If it is missing, the other devices take
+            // it for still open here for a while.
+            let _ = other.end_beacon();
+            drop(other);
         });
         let saved = revoked
             .recv_timeout(patience)

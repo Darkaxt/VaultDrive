@@ -251,6 +251,8 @@ pub struct OpenCryptoFile {
     time_baseline: Option<SystemTime>,
     /// Ciphertext was written since the times were last persisted.
     own_changes: bool,
+    /// The same since somebody last [asked](Self::take_written).
+    written: bool,
     /// Somebody else changed the modification time before one of those writes.
     foreign_time: bool,
     /// Whether any write or truncate happened since the last sync.
@@ -365,6 +367,7 @@ impl OpenCryptoFile {
             last_modified: None,
             time_baseline: None,
             own_changes: false,
+            written: false,
             foreign_time: false,
             changed: false,
             failed: Vec::new(),

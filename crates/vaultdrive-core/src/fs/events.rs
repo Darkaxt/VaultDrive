@@ -1,4 +1,5 @@
-//! `org.cryptomator.cryptofs.event.*` (without `FileIsInUseEvent`: `.c9u` markers exist only with Hub).
+//! `org.cryptomator.cryptofs.event.*` (`InUseElsewhere` stands for `FileIsInUseEvent`,
+//! whose `.c9u` markers exist only with Hub).
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,10 @@ pub enum FilesystemEvent {
         ciphertext_path: PathBuf,
         reason: String,
     },
+    /// Something was refused because another device has the file open for writing.
+    InUseElsewhere {
+        ciphertext_path: PathBuf,
+    },
 }
 
 impl FilesystemEvent {
@@ -69,6 +74,7 @@ impl FilesystemEvent {
             FilesystemEvent::LeftoverTempFile { .. } => "LEFTOVER_TEMP_FILE",
             FilesystemEvent::SaveFailed { .. } => "SAVE_FAILED",
             FilesystemEvent::DeleteFailed { .. } => "DELETE_FAILED",
+            FilesystemEvent::InUseElsewhere { .. } => "IN_USE_ELSEWHERE",
         }
     }
 }
@@ -182,6 +188,13 @@ impl fmt::Display for FilesystemEvent {
                 write!(
                     f,
                     "{} could not be deleted: {reason}",
+                    ciphertext_path.display()
+                )
+            }
+            FilesystemEvent::InUseElsewhere { ciphertext_path } => {
+                write!(
+                    f,
+                    "{} is open for writing on another device",
                     ciphertext_path.display()
                 )
             }

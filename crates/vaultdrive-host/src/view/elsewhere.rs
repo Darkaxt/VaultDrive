@@ -71,6 +71,12 @@ fn is_in(path: &[u16], folder: &[u16]) -> bool {
         .is_some_and(|rest| rest.first().is_none_or(|unit| *unit == SEPARATOR))
 }
 
+/// Whether an entry of a content directory is one of the vault, and not a temporary file or a backup.
+pub(super) fn is_node_name(name: &str) -> bool {
+    matches_encrypted_content_pattern(name)
+        && (name.ends_with(CRYPTOMATOR_FILE_SUFFIX) || name.ends_with(DEFLATED_FILE_SUFFIX))
+}
+
 /// What was changed here lately, by node: the file that is stored there now and its id, or nothing.
 #[derive(Debug, Default)]
 pub(super) struct OwnChanges {
@@ -106,6 +112,9 @@ impl VaultView {
 
     /// Whether what is stored at `node` is what was put there from here.
     fn is_own(&self, node: &Path) -> bool {
+        if self.beacons.is_expected(node) {
+            return false; // it may be what another device said it did
+        }
         let own = lock(&self.own_changes).nodes.get(node).cloned();
         match own {
             Some((when, _)) if when.elapsed() >= OWN_LIFE => false,
@@ -145,10 +154,7 @@ impl VaultView {
                 continue;
             };
             let Some(name) = node.to_str() else { continue };
-            let is_node = matches_encrypted_content_pattern(name)
-                && (name.ends_with(CRYPTOMATOR_FILE_SUFFIX)
-                    || name.ends_with(DEFLATED_FILE_SUFFIX));
-            if !is_node {
+            if !is_node_name(name) {
                 continue; // a temporary file, or the backup of a directory id
             }
             let node = data.join(first).join(second).join(node);
@@ -156,7 +162,7 @@ impl VaultView {
         }
         let mut affected = HashSet::new();
         for (node, only_written) in nodes {
-            self.affected_by(&node, only_written, &mut affected);
+            self.affected_by(&node, only_written, false, &mut affected);
         }
         if content_appeared || !content_gone.is_empty() {
             let is_gone = |path: &Path| path.ancestors().any(|p| content_gone.contains(p));
@@ -177,15 +183,23 @@ impl VaultView {
         affected
     }
 
-    fn affected_by(&self, node: &Path, only_written: bool, affected: &mut HashSet<PathBuf>) {
+    /// `is_certain` if another device said that it did it; else that is found out.
+    pub(super) fn affected_by(
+        &self,
+        node: &Path,
+        only_written: bool,
+        is_certain: bool,
+        affected: &mut HashSet<PathBuf>,
+    ) {
         let Some(content) = node.parent() else { return };
         let is_written_here = self.fs.is_open_to_write(node);
         let changed_while_open = self.fs.look_again(node).unwrap_or(true);
-        if is_written_here && !changed_while_open {
+        let is_changed = is_certain || changed_while_open;
+        if is_written_here && !is_changed {
             if only_written {
                 return;
             }
-        } else if changed_while_open || !self.is_own(node) {
+        } else if is_changed || !self.is_own(node) {
             self.fs.forget_node(node);
             let slot = lock(&self.listings).get(content).cloned();
             if let Some(slot) = slot {
