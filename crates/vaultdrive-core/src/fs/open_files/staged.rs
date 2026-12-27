@@ -282,6 +282,7 @@ impl FileHandle {
         if self.cleaned_up.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.saving.store(false, Ordering::SeqCst);
         let mut result = { crate::fs::lock(&self.file).flush() };
         loop {
             let path = { crate::fs::lock(&self.file).path().map(Path::to_path_buf) };

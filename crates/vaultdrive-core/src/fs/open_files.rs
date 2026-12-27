@@ -280,6 +280,7 @@ impl OpenCryptoFiles {
             readable: options.read,
             writable: options.write,
             cleaned_up: AtomicBool::new(false),
+            saving: AtomicBool::new(false),
             released: false,
         }
     }
@@ -425,7 +426,7 @@ impl OpenCryptoFiles {
             .collect();
         let mut first_error = None;
         for file in files {
-            if let Err(e) = super::lock(&file).finish_saving() {
+            if let Err(e) = super::lock(&file).flush() {
                 first_error.get_or_insert(e);
             }
         }
@@ -460,6 +461,8 @@ pub struct FileHandle {
     readable: bool,
     writable: bool,
     cleaned_up: AtomicBool,
+    /// See [`is_saving`](Self::is_saving).
+    saving: AtomicBool,
     released: bool,
 }
 
@@ -518,28 +521,30 @@ impl FileHandle {
         }
         Ok(())
     }
-    pub fn write_at(&self, data: &[u8], position: u64) -> io::Result<usize> {
+    /// Changes the contents and notes that this handle is saving, both under the lock of the file.
+    fn change<T>(&self, make: impl FnOnce(&mut OpenCryptoFile) -> io::Result<T>) -> io::Result<T> {
         self.registry.refuse_if_revoked()?;
         if !self.writable {
             return Err(not_writable());
         }
-        super::lock(&self.file).write_at(data, position)
+        let mut file = super::lock(&self.file);
+        let before = file.changes();
+        let result = make(&mut file);
+        if file.changes() != before {
+            self.saving.store(true, Ordering::SeqCst);
+        }
+        result
+    }
+    pub fn write_at(&self, data: &[u8], position: u64) -> io::Result<usize> {
+        self.change(|file| file.write_at(data, position))
     }
     /// See [`OpenCryptoFile::write_to`].
     pub fn write_to(&self, data: &[u8], place: Place) -> io::Result<usize> {
-        self.registry.refuse_if_revoked()?;
-        if !self.writable {
-            return Err(not_writable());
-        }
-        super::lock(&self.file).write_to(data, place)
+        self.change(|file| file.write_to(data, place))
     }
     /// See [`OpenCryptoFile::set_size`].
     pub fn set_size(&self, size: u64) -> io::Result<()> {
-        self.registry.refuse_if_revoked()?;
-        if !self.writable {
-            return Err(not_writable());
-        }
-        super::lock(&self.file).set_size(size)
+        self.change(|file| file.set_size(size))
     }
     pub fn write_all_at(&self, data: &[u8], position: u64) -> io::Result<()> {
         let mut done = 0;
@@ -549,21 +554,25 @@ impl FileHandle {
         Ok(())
     }
     pub fn truncate(&self, size: u64) -> io::Result<()> {
-        self.registry.refuse_if_revoked()?;
-        if !self.writable {
-            return Err(not_writable());
-        }
-        super::lock(&self.file).truncate(size)
+        self.change(|file| file.truncate(size))
     }
     pub fn flush(&self) -> io::Result<()> {
-        super::lock(&self.file).finish_saving()
+        let mut file = super::lock(&self.file);
+        file.flush()?;
+        self.saving.store(false, Ordering::SeqCst);
+        Ok(())
     }
-    /// See [`OpenCryptoFile::is_saving`].
+    /// Whether this handle is in the middle of changing the contents: it did, and did not have them all
+    /// written out since. Another handle of the same file neither shares its save nor ends it. A new
+    /// file that has no name yet counts as well.
     pub fn is_saving(&self) -> bool {
-        super::lock(&self.file).is_saving()
+        self.saving.load(Ordering::SeqCst) || self.is_unpublished()
     }
     pub fn sync(&self, metadata: bool) -> io::Result<()> {
-        super::lock(&self.file).sync(metadata)
+        let mut file = super::lock(&self.file);
+        file.sync(metadata)?;
+        self.saving.store(false, Ordering::SeqCst);
+        Ok(())
     }
     pub fn set_last_modified(&self, time: SystemTime) -> io::Result<()> {
         super::lock(&self.file).set_times(FileTimes {

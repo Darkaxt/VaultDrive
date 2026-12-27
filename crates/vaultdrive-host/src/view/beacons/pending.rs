@@ -15,8 +15,6 @@ const SOON: Duration = Duration::from_secs(5);
 const SELDOM: Duration = Duration::from_secs(300);
 /// Whose upload takes longer than this shows up only when a listing or a report says so.
 const GIVE_UP: Duration = Duration::from_secs(24 * 3600);
-/// If it was changed here since, it may never come.
-const GIVE_UP_OWN: Duration = Duration::from_secs(600);
 /// Without a mark nobody can see it arrive: it is told again after 1 and 10 minutes, 1, 4 and 24 hours.
 /// Each time from the one before.
 const UNSEEN: &[Duration] = &[
@@ -26,8 +24,8 @@ const UNSEEN: &[Duration] = &[
     Duration::from_secs(3 * 3600),
     Duration::from_secs(20 * 3600),
 ];
-/// For how long it is taken for what is reported meanwhile. It may be there for long, and what is
-/// changed here is not to count as somebody else's all day.
+/// For how long it is taken for what is reported meanwhile. What is changed here is not to count as
+/// somebody else's all day; when the other change arrives it is told anyway.
 const LIKELY: Duration = Duration::from_secs(600);
 /// Reports of the change itself come within this time after it arrived.
 const AFTERWARDS: Duration = Duration::from_secs(60);
@@ -94,13 +92,6 @@ impl Pending {
         lock(&self.0).insert(place, over);
     }
 
-    /// `node` was changed here.
-    pub fn changed_here(&self, node: &Path, now: Instant) {
-        if let Some(awaited) = lock(&self.0).get_mut(&Place::Node(node.to_path_buf())) {
-            awaited.limit = awaited.limit.min(now + GIVE_UP_OWN);
-        }
-    }
-
     /// Whether what is stored at `node` may be what another device put there, now or soon.
     pub fn is_expected(&self, node: &Path) -> bool {
         let content = node.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -112,10 +103,9 @@ impl Pending {
         ]
         .iter()
         .filter_map(|place| awaited.get(place))
-        .any(|a| match (a.state, a.way) {
-            (State::Due(_), Way::Mark(..)) => true,
-            (State::Due(_), Way::Unseen(_)) => a.heard.elapsed() < LIKELY,
-            (State::Over(at), _) => at.elapsed() < AFTERWARDS,
+        .any(|a| match a.state {
+            State::Due(_) => a.heard.elapsed() < LIKELY,
+            State::Over(at) => at.elapsed() < AFTERWARDS,
         })
     }
 
@@ -198,20 +188,29 @@ mod tests {
 
     #[test]
     fn what_never_comes_is_told_in_the_end() {
-        for (changed_here, limit) in [(false, GIVE_UP), (true, GIVE_UP_OWN)] {
-            let pending = Pending::default();
-            let start = Instant::now();
-            pending.expect(Place::Node(node()), mark(), start);
-            if changed_here {
-                pending.changed_here(&node(), start);
-            }
-            let mut now = start;
-            while pending.take_due(now, |_, _| false).is_empty() {
-                now += SOON;
-                assert!(now < start + limit + SELDOM * 2);
-            }
-            assert!(now >= start + limit);
+        let pending = Pending::default();
+        let start = Instant::now();
+        pending.expect(Place::Node(node()), mark(), start);
+        let mut now = start;
+        while pending.take_due(now, |_, _| false).is_empty() {
+            now += SOON;
+            assert!(now < start + GIVE_UP + SELDOM * 2);
         }
+        assert!(now >= start + GIVE_UP);
+    }
+
+    /// Changes made here must not count as the other device's all day.
+    #[test]
+    fn what_takes_long_is_looked_for_but_not_taken_for_what_is_reported() {
+        let pending = Pending::default();
+        let Some(heard) = Instant::now().checked_sub(LIKELY) else {
+            return; // the machine was just started
+        };
+        pending.expect(Place::Node(node()), mark(), heard);
+        assert!(!pending.is_expected(&node()));
+        let later = heard + GIVE_UP / 2;
+        assert_eq!(pending.take_due(later, |_, _| true), [Place::Node(node())]);
+        assert!(pending.is_expected(&node()));
     }
 
     #[test]

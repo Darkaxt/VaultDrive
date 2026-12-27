@@ -247,7 +247,6 @@ impl OpenCryptoFile {
         self.file.sync_all()?;
         self.refuse_if_incomplete()?;
         self.changed = false;
-        self.saving = false;
         if remove_from_list {
             self.clear_write_list();
         }

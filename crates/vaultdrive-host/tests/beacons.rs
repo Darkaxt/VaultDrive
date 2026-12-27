@@ -523,6 +523,46 @@ fn a_change_that_arrives_later_and_does_not_show_is_told_when_it_is_there() {
     assert_eq!(told(&here), []);
 }
 
+/// Setting a time here says nothing about contents that are still on their way.
+#[test]
+fn what_is_done_here_does_not_shorten_the_search_for_a_change() {
+    let (_dir, here, there) = devices();
+    let stored = node(&here, OLD);
+    let time = std::fs::metadata(&stored).unwrap().modified().unwrap();
+    let arrive = |bytes: &[u8]| {
+        let file = std::fs::OpenOptions::new().write(true).open(&stored);
+        let mut file = file.unwrap();
+        std::io::Write::write_all(&mut file, bytes).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    let before = std::fs::read(&stored).unwrap();
+    write(&there, OLD, "new");
+    let after = std::fs::read(&stored).unwrap();
+    arrive(&before);
+    tell(&there, &here);
+    told(&here);
+
+    let toucher = open(&here, OLD);
+    let accessed = Some(SystemTime::now());
+    here.set_times(&toucher, None, accessed).unwrap();
+    finish(&here, &toucher);
+    here.send_beacon(Instant::now()).unwrap();
+    told(&here);
+    let start = Instant::now();
+    for minute in 1..=15 {
+        let now = start + Duration::from_secs(60 * minute);
+        refresh(&here, here.look_at_pending(now));
+        assert_eq!(told(&here), [], "nothing arrived by minute {minute}");
+    }
+    arrive(&after);
+    refresh(
+        &here,
+        here.look_at_pending(start + Duration::from_secs(20 * 60)),
+    );
+    assert_eq!(told(&here), [change(OLD, ChangeKind::Modified)]);
+    assert_eq!(text(&here, OLD), "new");
+}
+
 /// It becomes known only after the system was told that the file may be deleted.
 #[test]
 fn a_file_that_is_in_use_by_now_is_neither_deleted_nor_replaced() {
@@ -727,6 +767,45 @@ fn a_save_is_not_stopped_halfway_but_nothing_else_counts_as_one() {
     second.flush(&loser).unwrap();
     assert!(is_busy(second.set_file_size(&loser, 0, false)));
     assert_eq!(text(&second, OLD), "all of it");
+}
+
+/// A handle that is closed without a flush leaves nothing behind for the next one to go on with.
+#[test]
+fn a_save_belongs_to_who_makes_it() {
+    let (_dir, [(first, winner), (second, loser)]) = rivals();
+    let other = open(&second, OLD);
+    second.hold(&other).unwrap();
+    second.open_contents(&other).unwrap();
+    second.write(&loser, b"bbb", 0, false, false).unwrap();
+    finish(&second, &loser);
+    first.write(&winner, b"AAA", 0, false, false).unwrap();
+    first.flush(&winner).unwrap();
+    tell(&first, &second);
+    assert!(is_busy(second.set_file_size(&other, 0, false)));
+    assert!(is_busy(
+        second.write(&other, b"b", 0, false, false).map(|_| ())
+    ));
+    second.close(&other);
+    assert_eq!(text(&second, OLD), "AAA");
+}
+
+/// Nor does somebody else's flush stop it halfway.
+#[test]
+fn a_save_is_neither_shared_nor_ended_by_another_handle() {
+    let (_dir, [(first, _winner), (second, loser)]) = rivals();
+    let other = open(&second, OLD);
+    second.hold(&other).unwrap();
+    second.open_contents(&other).unwrap();
+    second.set_file_size(&loser, 0, false).unwrap();
+    tell(&first, &second);
+    assert!(is_busy(
+        second.write(&other, b"b", 0, false, false).map(|_| ())
+    ));
+    second.flush(&other).unwrap();
+    second.write(&loser, b"all", 0, false, false).unwrap();
+    second.flush(&loser).unwrap();
+    assert!(is_busy(second.set_file_size(&loser, 0, false)));
+    assert_eq!(text(&second, OLD), "all");
 }
 
 /// Somebody is still at it when the vault is locked, and gets it done just before the time is up.

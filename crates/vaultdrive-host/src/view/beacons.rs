@@ -391,9 +391,7 @@ impl VaultView {
         if changes.everything {
             self.beacons.note(String::new(), Contents::Unmarked);
         }
-        let now = Instant::now();
         for (node, contents) in changes.nodes {
-            self.beacons.pending.changed_here(&node, now);
             if let Some(place) = self.place_of(&node) {
                 self.beacons.note(place, contents);
             }
@@ -598,7 +596,8 @@ impl VaultView {
 
     /// Asks before each save of the contents whether another device opened the file for writing as well,
     /// before both knew. Not in the middle of one: stopped halfway it would leave neither the old nor
-    /// the new contents. A save ends when all of it is written out.
+    /// the new contents. A save belongs to the handle that makes it, and ends when that handle has all
+    /// of it written out.
     pub(super) fn admit(&self, open: &OpenNode, file: &FileHandle) -> io::Result<()> {
         if file.is_saving() {
             return Ok(());

@@ -255,8 +255,8 @@ pub struct OpenCryptoFile {
     foreign_time: bool,
     /// Whether any write or truncate happened since the last sync.
     changed: bool,
-    /// See [`is_saving`](Self::is_saving).
-    saving: bool,
+    /// How often the contents were changed through a handle.
+    changes: u64,
     /// What somebody was told could not be written and has not written since. Until then the file is
     /// not what it is meant to be: it does not count as saved, and a new one gets no real name.
     failed: Vec<std::ops::Range<u64>>,
@@ -369,7 +369,7 @@ impl OpenCryptoFile {
             own_changes: false,
             foreign_time: false,
             changed: false,
-            saving: false,
+            changes: 0,
             failed: Vec::new(),
             moving_to: None,
             handles: 1,
@@ -617,22 +617,14 @@ impl OpenCryptoFile {
         self.give_up_failed_beyond(new_size);
         self.adopted_shrink = false;
         self.changed = true;
-        self.saving = true;
+        self.changes += 1;
         self.last_modified = Some(SystemTime::now());
         Ok(())
     }
 
-    /// Whether somebody is in the middle of changing the contents: he did, and did not have them all
-    /// written out since. A new file that has no name yet counts as well.
-    pub fn is_saving(&self) -> bool {
-        self.saving || self.is_unpublished()
-    }
-
-    /// The same as [`flush`](Self::flush), for somebody who wants to have it all written now.
-    pub fn finish_saving(&mut self) -> io::Result<()> {
-        self.flush()?;
-        self.saving = false;
-        Ok(())
+    /// Goes up with every change of the contents.
+    pub(super) fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// Whether [`flush`](Self::flush) would write anything -- an unwritten header or a dirty
@@ -675,9 +667,7 @@ impl OpenCryptoFile {
         } else {
             self.file.sync_data()?;
         }
-        self.refuse_if_incomplete()?;
-        self.saving = false;
-        Ok(())
+        self.refuse_if_incomplete()
     }
 
     // ---- write guard -------------------------------------------------------------------------
