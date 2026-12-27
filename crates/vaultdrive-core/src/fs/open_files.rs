@@ -425,7 +425,7 @@ impl OpenCryptoFiles {
             .collect();
         let mut first_error = None;
         for file in files {
-            if let Err(e) = super::lock(&file).flush() {
+            if let Err(e) = super::lock(&file).finish_saving() {
                 first_error.get_or_insert(e);
             }
         }
@@ -556,7 +556,11 @@ impl FileHandle {
         super::lock(&self.file).truncate(size)
     }
     pub fn flush(&self) -> io::Result<()> {
-        super::lock(&self.file).flush()
+        super::lock(&self.file).finish_saving()
+    }
+    /// See [`OpenCryptoFile::is_saving`].
+    pub fn is_saving(&self) -> bool {
+        super::lock(&self.file).is_saving()
     }
     pub fn sync(&self, metadata: bool) -> io::Result<()> {
         super::lock(&self.file).sync(metadata)

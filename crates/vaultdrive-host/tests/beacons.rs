@@ -630,7 +630,13 @@ fn a_beacon_is_read_again_although_it_looks_the_same() {
         file.metadata().unwrap().len()
     };
     let place = place(&here, &stored);
-    let length = say(1, &"x".repeat(place.len()));
+    let (folder, name) = place.rsplit_once('/').unwrap();
+    let other = format!(
+        "{folder}/{}{}",
+        if name.starts_with('x') { 'y' } else { 'x' },
+        &name[1..]
+    );
+    let length = say(1, &other);
     hear(&here);
     for (beat, all, reported) in [(2, true, false), (4, false, true)] {
         assert_eq!(say(beat, &place), length);
@@ -640,7 +646,7 @@ fn a_beacon_is_read_again_although_it_looks_the_same() {
         let reported = reported.into_iter().collect();
         here.look_at_beacons(&reported, all).unwrap();
         assert!(here.is_in_use_elsewhere(&stored));
-        say(beat + 1, &"x".repeat(place.len()));
+        say(beat + 1, &other);
         hear(&here);
     }
 }
@@ -663,4 +669,88 @@ fn who_opened_a_file_never_gets_the_contents_of_another_one() {
     assert!(here.read(&reader, &mut buf, 0).is_err());
     here.close(&reader);
     assert_eq!(text(&here, OLD), "new");
+}
+
+/// Two devices that opened `OLD` for writing before they knew of each other; the first one wins.
+fn rivals() -> (TempDir, [(VaultView, OpenNode); 2]) {
+    let (dir, here, there) = devices();
+    let mut both = [here, there].map(|view| {
+        let writer = open(&view, OLD);
+        view.hold(&writer).unwrap();
+        (view, writer)
+    });
+    both.sort_by(|(a, _), (b, _)| a.beacon_id().cmp(b.beacon_id()));
+    (dir, both)
+}
+
+fn is_busy(result: std::io::Result<()>) -> bool {
+    result.is_err_and(|e| e.kind() == ErrorKind::ResourceBusy)
+}
+
+/// Both saved in turn. After they heard of each other, the next save of one of them would cut off
+/// what the other one just wrote.
+#[test]
+fn who_has_to_wait_does_not_begin_another_save() {
+    let (_dir, [(first, winner), (second, loser)]) = rivals();
+    second.write(&loser, b"bbb", 0, false, false).unwrap();
+    second.flush(&loser).unwrap();
+    first.write(&winner, b"AAA", 0, false, false).unwrap();
+    first.flush(&winner).unwrap();
+    tell(&first, &second);
+    assert!(is_busy(second.set_file_size(&loser, 0, false)));
+    assert!(is_busy(
+        second.write(&loser, b"b", 0, false, false).map(|_| ())
+    ));
+    tell(&second, &first);
+    first.write(&winner, b"AAAA", 0, false, false).unwrap();
+    finish(&first, &winner);
+    second.close(&loser);
+    assert_eq!(text(&second, OLD), "AAAA");
+}
+
+#[test]
+fn a_save_is_not_stopped_halfway_but_nothing_else_counts_as_one() {
+    let (_dir, [(first, _winner), (second, loser)]) = rivals();
+    // None of this changes the contents.
+    second.set_file_size(&loser, 100, true).unwrap();
+    second.write(&loser, b"", 0, false, false).unwrap();
+    tell(&first, &second);
+    assert!(is_busy(
+        second.write(&loser, b"b", 0, false, false).map(|_| ())
+    ));
+
+    let (_dir, [(first, _winner), (second, loser)]) = rivals();
+    second.set_file_size(&loser, 0, false).unwrap();
+    tell(&first, &second);
+    second.write(&loser, b"all of", 0, false, false).unwrap();
+    second.write(&loser, b" it", 6, false, false).unwrap();
+    second.flush(&loser).unwrap();
+    assert!(is_busy(second.set_file_size(&loser, 0, false)));
+    assert_eq!(text(&second, OLD), "all of it");
+}
+
+/// Somebody is still at it when the vault is locked, and gets it done just before the time is up.
+#[test]
+fn the_last_words_come_after_the_last_change() {
+    let (_dir, here, there) = devices();
+    let there = Arc::new(Session::new(there));
+    let patience = Duration::from_secs(8);
+    let (inside, is_inside) = std::sync::mpsc::channel();
+    let late = {
+        let there = there.clone();
+        std::thread::spawn(move || {
+            let _ = there.with(|view| {
+                inside.send(()).unwrap();
+                std::thread::sleep(patience * 13 / 16);
+                view.create_dir(&wide("\\shared\\late")).map(|_| ())
+            });
+        })
+    };
+    is_inside.recv_timeout(PATIENCE).unwrap();
+    let locked = there.lock(patience);
+    late.join().unwrap();
+    assert!(locked.saved.is_ok() && locked.keys_gone);
+    hear(&here);
+    let late = change("\\shared\\late", ChangeKind::Added);
+    assert_eq!(told(&here), [late]);
 }

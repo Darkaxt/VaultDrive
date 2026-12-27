@@ -28,6 +28,7 @@ impl OpenCryptoFile {
         if result.is_err() {
             self.note_failed(reached..end);
         }
+        self.saving |= result.is_ok() && end > position;
         result.map(|()| end - position)
     }
 

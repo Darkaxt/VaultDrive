@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vaultdrive_core::constants::DATA_DIR_NAME;
-use vaultdrive_core::fs::{is_node_name, new_beacon_id, Beacon, Change, FilesystemEvent};
+use vaultdrive_core::fs::{
+    is_node_name, new_beacon_id, Beacon, Change, FileHandle, FilesystemEvent,
+};
 use vaultdrive_core::storage::{Contents, Mark};
 
 mod pending;
@@ -227,15 +229,19 @@ impl Beacons {
         other.beat = beacon.beat;
         let known = other.last;
         other.last = known.max(beacon.last);
-        if beacon.since > known.saturating_add(1) {
-            return vec![Change {
-                number: beacon.last,
-                place: String::new(), // some are not mentioned any more
-                mark: None,
-            }];
-        }
         let mut changes = beacon.changes;
         changes.retain(|c| c.number > known);
+        if beacon.since > known.saturating_add(1) {
+            // Some are not mentioned any more, so it may be anything. But where it can be seen when it
+            // arrives, that is still looked for.
+            changes.retain(|c| c.mark.is_some());
+            let anything = Change {
+                number: beacon.last,
+                place: String::new(),
+                mark: None,
+            };
+            changes.insert(0, anything);
+        }
         changes
     }
 
@@ -247,7 +253,9 @@ impl Beacons {
             .filter(|(_, o)| {
                 o.is_there
                     && o.until.is_some_and(|until| now < until)
-                    && (o.open.contains(place) || o.open.contains(content_of(place)))
+                    && [place, content_of(place), ""]
+                        .iter()
+                        .any(|p| o.open.contains(*p))
             })
             .map(|(id, _)| id.clone())
             .min()
@@ -420,7 +428,9 @@ impl VaultView {
             }
             open.sort_unstable();
             open.dedup();
-            open.truncate(MAX_OPEN);
+            if open.len() > MAX_OPEN {
+                open = vec![String::new()];
+            }
         }
         let Some(beacon) = self.beacons.next(now, open, ending) else {
             return Ok(());
@@ -586,18 +596,16 @@ impl VaultView {
         lock(&self.beacons.held).push(held);
     }
 
-    /// Asks before the first change of the contents whether another device opened the file for writing
-    /// as well, before both knew. Not again after that: a save that is stopped halfway would leave
-    /// neither the old nor the new contents.
-    pub(super) fn admit(&self, open: &OpenNode) -> io::Result<()> {
-        if open.is_admitted.load(Ordering::Relaxed) {
+    /// Asks before each save of the contents whether another device opened the file for writing as well,
+    /// before both knew. Not in the middle of one: stopped halfway it would leave neither the old nor
+    /// the new contents. A save ends when all of it is written out.
+    pub(super) fn admit(&self, open: &OpenNode, file: &FileHandle) -> io::Result<()> {
+        if file.is_saving() {
             return Ok(());
         }
-        if let Some(file) = used_file(&open.node()) {
-            self.refuse_other(&file, open.is_held.load(Ordering::Relaxed))?;
-        }
-        open.is_admitted.store(true, Ordering::Relaxed);
-        Ok(())
+        used_file(&open.node()).map_or(Ok(()), |node| {
+            self.refuse_other(&node, open.is_held.load(Ordering::Relaxed))
+        })
     }
 
     pub fn release(&self, open: &OpenNode) {

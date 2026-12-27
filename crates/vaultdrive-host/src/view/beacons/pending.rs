@@ -17,9 +17,18 @@ const SELDOM: Duration = Duration::from_secs(300);
 const GIVE_UP: Duration = Duration::from_secs(24 * 3600);
 /// If it was changed here since, it may never come.
 const GIVE_UP_OWN: Duration = Duration::from_secs(600);
-/// Without a mark nobody can see it arrive: it is told again after these times.
-const UNSEEN: &[Duration] = &[Duration::from_secs(60), Duration::from_secs(3600)];
-const UNSEEN_FOLDER: &[Duration] = &[Duration::from_secs(60), Duration::from_secs(600)];
+/// Without a mark nobody can see it arrive: it is told again after 1 and 10 minutes, 1, 4 and 24 hours.
+/// Each time from the one before.
+const UNSEEN: &[Duration] = &[
+    Duration::from_secs(60),
+    Duration::from_secs(9 * 60),
+    Duration::from_secs(50 * 60),
+    Duration::from_secs(3 * 3600),
+    Duration::from_secs(20 * 3600),
+];
+/// For how long it is taken for what is reported meanwhile. It may be there for long, and what is
+/// changed here is not to count as somebody else's all day.
+const LIKELY: Duration = Duration::from_secs(600);
 /// Reports of the change itself come within this time after it arrived.
 const AFTERWARDS: Duration = Duration::from_secs(60);
 /// Files that are looked into at a time.
@@ -35,6 +44,7 @@ struct Awaited {
     /// When to look, or when it was over.
     state: State,
     way: Way,
+    heard: Instant,
     limit: Instant,
 }
 
@@ -56,8 +66,7 @@ impl Pending {
     pub fn expect(&self, place: Place, mark: Option<Mark>, now: Instant) {
         let (way, first) = match (mark, &place) {
             (Some(mark), Place::Node(_)) => (Way::Mark(mark, SOON), SOON),
-            (_, Place::Node(_)) => (Way::Unseen(&UNSEEN[1..]), UNSEEN[0]),
-            _ => (Way::Unseen(&UNSEEN_FOLDER[1..]), UNSEEN_FOLDER[0]),
+            _ => (Way::Unseen(&UNSEEN[1..]), UNSEEN[0]),
         };
         let mut awaited = lock(&self.0);
         if awaited.len() >= MAX_AWAITED && !awaited.contains_key(&place) {
@@ -68,6 +77,7 @@ impl Pending {
         let new = Awaited {
             state: State::Due(now + first),
             way,
+            heard: now,
             limit: now + GIVE_UP,
         };
         awaited.insert(place, new);
@@ -78,6 +88,7 @@ impl Pending {
         let over = Awaited {
             state: State::Over(now),
             way: Way::Unseen(&[]),
+            heard: now,
             limit: now,
         };
         lock(&self.0).insert(place, over);
@@ -100,10 +111,11 @@ impl Pending {
             Place::Anywhere,
         ]
         .iter()
-        .any(|place| match awaited.get(place).map(|a| a.state) {
-            Some(State::Due(_)) => true,
-            Some(State::Over(at)) => at.elapsed() < AFTERWARDS,
-            None => false,
+        .filter_map(|place| awaited.get(place))
+        .any(|a| match (a.state, a.way) {
+            (State::Due(_), Way::Mark(..)) => true,
+            (State::Due(_), Way::Unseen(_)) => a.heard.elapsed() < LIKELY,
+            (State::Over(at), _) => at.elapsed() < AFTERWARDS,
         })
     }
 
@@ -203,23 +215,25 @@ mod tests {
     }
 
     #[test]
-    fn without_a_mark_it_is_told_twice() {
-        for (place, second) in [
-            (Place::Node(node()), UNSEEN[1]),
-            (Place::Content("d/AA/BB".into()), UNSEEN_FOLDER[1]),
-            (Place::Anywhere, UNSEEN_FOLDER[1]),
+    fn without_a_mark_it_is_told_again_and_again_for_a_day() {
+        for place in [
+            Place::Node(node()),
+            Place::Content("d/AA/BB".into()),
+            Place::Anywhere,
         ] {
             let pending = Pending::default();
-            let first = Instant::now() + UNSEEN[0];
-            pending.expect(place.clone(), None, Instant::now());
+            let mut now = Instant::now();
+            pending.expect(place.clone(), None, now);
             assert!(pending.is_expected(&node()));
-            let first = first + Duration::from_secs(1);
             let there = [place];
-            assert_eq!(pending.take_due(first, |_, _| false), there);
-            assert_eq!(pending.take_due(first, |_, _| false), []);
-            assert_eq!(pending.take_due(first + second, |_, _| false), there);
-            assert_eq!(pending.take_due(first + GIVE_UP, |_, _| false), []);
+            for wait in UNSEEN {
+                now += *wait;
+                assert_eq!(pending.take_due(now, |_, _| false), there);
+                assert_eq!(pending.take_due(now, |_, _| false), []);
+            }
+            assert_eq!(pending.take_due(now + GIVE_UP, |_, _| false), []);
         }
+        assert_eq!(UNSEEN.iter().sum::<Duration>(), GIVE_UP);
     }
 
     #[test]

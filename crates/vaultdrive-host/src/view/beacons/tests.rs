@@ -172,3 +172,32 @@ fn a_folder_in_use_stands_for_what_is_in_it() {
     assert!(here.user_of(&node(1, 2)).is_some());
     assert!(here.user_of(&node(2, 1)).is_none());
 }
+
+/// What was changed last may not be there yet when it is heard of, together with much that was missed.
+#[test]
+fn what_can_be_seen_arriving_is_looked_for_also_after_a_gap() {
+    let (here, there) = (Beacons::new(), Beacons::new());
+    let mark = Mark {
+        offset: 1,
+        bytes: [2; 16],
+    };
+    lock(&there.own).last = 1;
+    lock(&there.own).since = 2;
+    there.note(node(1, 1), Contents::Marked(mark));
+    there.note(node(1, 2), Contents::Unmarked);
+    let beacon = there.next(Instant::now(), Vec::new(), false).unwrap();
+    let heard = here.hear(beacon, seen(1));
+    let heard: Vec<_> = heard.into_iter().map(|c| (c.place, c.mark)).collect();
+    assert_eq!(heard, [(String::new(), None), (node(1, 1), Some(mark))]);
+}
+
+#[test]
+fn anything_in_use_stands_for_everything() {
+    let here = Beacons::new();
+    let beacon = Beacon {
+        open: vec![String::new()],
+        ..open_beacon(1, milliseconds(SystemTime::now()))
+    };
+    here.hear(beacon, seen(1));
+    assert!(here.user_of(&node(7, 2)).is_some());
+}

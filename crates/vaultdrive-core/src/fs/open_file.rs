@@ -255,6 +255,8 @@ pub struct OpenCryptoFile {
     foreign_time: bool,
     /// Whether any write or truncate happened since the last sync.
     changed: bool,
+    /// See [`is_saving`](Self::is_saving).
+    saving: bool,
     /// What somebody was told could not be written and has not written since. Until then the file is
     /// not what it is meant to be: it does not count as saved, and a new one gets no real name.
     failed: Vec<std::ops::Range<u64>>,
@@ -367,6 +369,7 @@ impl OpenCryptoFile {
             own_changes: false,
             foreign_time: false,
             changed: false,
+            saving: false,
             failed: Vec::new(),
             moving_to: None,
             handles: 1,
@@ -614,7 +617,21 @@ impl OpenCryptoFile {
         self.give_up_failed_beyond(new_size);
         self.adopted_shrink = false;
         self.changed = true;
+        self.saving = true;
         self.last_modified = Some(SystemTime::now());
+        Ok(())
+    }
+
+    /// Whether somebody is in the middle of changing the contents: he did, and did not have them all
+    /// written out since. A new file that has no name yet counts as well.
+    pub fn is_saving(&self) -> bool {
+        self.saving || self.is_unpublished()
+    }
+
+    /// The same as [`flush`](Self::flush), for somebody who wants to have it all written now.
+    pub fn finish_saving(&mut self) -> io::Result<()> {
+        self.flush()?;
+        self.saving = false;
         Ok(())
     }
 
@@ -658,7 +675,9 @@ impl OpenCryptoFile {
         } else {
             self.file.sync_data()?;
         }
-        self.refuse_if_incomplete()
+        self.refuse_if_incomplete()?;
+        self.saving = false;
+        Ok(())
     }
 
     // ---- write guard -------------------------------------------------------------------------

@@ -4,6 +4,7 @@
 //!
 //! Comparable to the in-use files of cryptofs 2.13 (`org.cryptomator.cryptofs.inuse`), which need an
 //! account and only say that a file is open. Cryptomator does not look at what is beside `d`.
+use super::changes::is_node_name;
 use super::CryptoFs;
 use crate::constants::{BEACON_DIR_NAME, BEACON_FILE_SUFFIX};
 use crate::crypto::stream::{DecryptingReader, EncryptingWriter};
@@ -49,18 +50,40 @@ pub struct Beacon {
     pub last: u64,
     /// By number.
     pub changes: Vec<Change>,
-    /// Nodes that are open for writing, or content directories with such nodes.
+    /// Nodes that are open for writing, or content directories with such nodes, or an empty path for
+    /// anything at all.
     pub open: Vec<String>,
 }
 
 impl Beacon {
-    /// Whether no device would write that. Nothing of it may be believed then.
+    /// Whether no device would write that. Nothing of it may be believed then. A number may be missing
+    /// if the same place was changed again, but never the last one, unless all are too old.
     fn is_inconsistent(&self) -> bool {
         let numbers = || self.changes.iter().map(|c| c.number);
+        let is_newest_there = match self.changes.last() {
+            Some(newest) => newest.number == self.last,
+            None => self.last == 0 || self.since == self.last.saturating_add(1),
+        };
         self.beat == 0
+            || !is_newest_there
             || self.since > self.last.saturating_add(1)
-            || numbers().any(|n| n == 0 || n < self.since || n > self.last)
+            || numbers().any(|n| n == 0 || n < self.since)
             || numbers().zip(numbers().skip(1)).any(|(a, b)| a >= b)
+            || !self.changes.iter().all(|c| is_place(&c.place))
+            || !self.open.iter().all(|place| is_place(place))
+    }
+}
+
+/// Whether it can be the path of a node or a content directory, or is empty.
+fn is_place(place: &str) -> bool {
+    let is_name =
+        |part: &&str| !matches!(*part, "" | "." | "..") && !part.contains([':', '\\', '\0']);
+    let parts: Vec<_> = place.split('/').collect();
+    match parts[..] {
+        [""] => true,
+        [_, _] => parts.iter().all(is_name),
+        [_, _, node] => parts.iter().all(is_name) && is_node_name(node),
+        _ => false,
     }
 }
 
@@ -187,7 +210,7 @@ mod tests {
             beacon(0, 3, &[1, 3]),
             beacon(4, 3, &[]),
             beacon(3, 3, &[3]),
-            beacon(u64::MAX, u64::MAX, &[]),
+            beacon(u64::MAX, u64::MAX, &[u64::MAX]),
         ] {
             assert!(!good.is_inconsistent(), "{good:?}");
         }
@@ -198,13 +221,29 @@ mod tests {
         for bad in [
             never,
             beacon(5, 3, &[]),
+            beacon(0, 3, &[]),
+            beacon(0, 2, &[1]),
             beacon(0, 1, &[2]),
-            beacon(2, 3, &[1]),
-            beacon(0, 3, &[0]),
-            beacon(0, 3, &[2, 2]),
-            beacon(0, 3, &[3, 1]),
+            beacon(2, 3, &[1, 3]),
+            beacon(0, 3, &[0, 3]),
+            beacon(0, 3, &[3, 3]),
+            beacon(0, 1, &[3, 1]),
         ] {
             assert!(bad.is_inconsistent(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn places_that_cannot_be_are_noticed() {
+        let node = format!("AA/BB/{}.c9r", "x".repeat(24));
+        for good in ["", "AA/BB", &node] {
+            assert!(is_place(good), "{good}");
+        }
+        let above = format!("AA/../{}.c9r", "x".repeat(24));
+        for bad in [
+            "AA", "/", "AA/", "../..", "AA/BB/C", "C:/b", "a\\b/c", &above, "a/b/c/d",
+        ] {
+            assert!(!is_place(bad), "{bad}");
         }
     }
 }

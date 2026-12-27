@@ -5,7 +5,6 @@ use super::{Directory, Found, Item, LinkTarget, Node, OpenNode, VaultView, SEPAR
 use crate::lock;
 use crate::names::{fold, is_representable};
 use std::io;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
@@ -123,7 +122,6 @@ impl VaultView {
             parent,
             is_gone: false,
         });
-        open.is_admitted.store(true, Ordering::Relaxed); // nobody else has it
         self.attach_handle(&open, handle)?;
         Ok(open)
     }
@@ -173,7 +171,6 @@ impl VaultView {
     ) -> io::Result<usize> {
         self.assert_writable()?;
         self.assert_modifiable(open)?;
-        self.admit(open)?;
         let handle = self.writable_file(open)?;
         let place = match (write_to_eof, constrained_io) {
             (true, true) => return Ok(0),
@@ -184,6 +181,7 @@ impl VaultView {
         if data.is_empty() {
             return Ok(0);
         }
+        self.admit(open, &handle)?;
         handle.write_to(data, place)
     }
 
@@ -196,11 +194,12 @@ impl VaultView {
     ) -> io::Result<()> {
         self.assert_writable()?;
         self.assert_modifiable(open)?;
-        self.admit(open)?;
         let handle = self.writable_file(open)?;
         if !allocation_only {
+            self.admit(open, &handle)?;
             handle.set_size(new_size)?;
         } else if new_size < handle.size() {
+            self.admit(open, &handle)?;
             handle.truncate(new_size)?;
         }
         if let Ok(attrs) = self.file_info(open) {

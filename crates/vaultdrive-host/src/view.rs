@@ -162,8 +162,6 @@ pub struct OpenNode {
     target_checked: AtomicBool,
     /// It was opened to be written to.
     is_held: AtomicBool,
-    /// Its contents may be changed: no other device had it open for writing when that began.
-    is_admitted: AtomicBool,
 }
 
 impl OpenNode {
@@ -183,7 +181,6 @@ impl From<Node> for OpenNode {
             file: Mutex::new(None),
             target_checked: AtomicBool::new(false),
             is_held: AtomicBool::new(false),
-            is_admitted: AtomicBool::new(false),
         }
     }
 }

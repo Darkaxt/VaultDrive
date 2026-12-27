@@ -70,7 +70,7 @@ impl Session {
 
     /// Closes every file and wipes the keys. Whatever is asked from now on fails.
     pub fn lock(&self, patience: Duration) -> Locked {
-        let Some(mut view) = lock(&self.view).take() else {
+        let Some(view) = lock(&self.view).take() else {
             return Locked {
                 saved: Ok(()),
                 keys_gone: true,
@@ -78,45 +78,29 @@ impl Session {
         };
         let started = Instant::now();
         // On a thread of its own: a read that hangs in the storage holds on to its file.
-        let (done, revoked) = sync_channel(1);
-        let other = view.clone();
+        let (saving, saved) = sync_channel(1);
+        let (wiping, wiped) = sync_channel(1);
         std::thread::spawn(move || {
-            let saved = other.revoke();
-            let _ = done.send(saved);
-            // Whoever was busy with the vault when it was locked still changes something. The last word
-            // has to come after that.
-            let is_in_use = || Arc::strong_count(&other) > 2; // this one and that of `lock`
-            while is_in_use() && started.elapsed() < patience * 3 / 4 {
+            let _ = saving.send(view.revoke());
+            // Everything is saved now. But whoever was busy with the vault may still change something in
+            // it, however late, and the last word has to come after that. Until then the others hear
+            // what is known.
+            while Arc::strong_count(&view) > 1 {
+                let _ = view.send_beacon(Instant::now());
                 std::thread::sleep(Duration::from_millis(5));
             }
-            // Whatever becomes of this, everything is saved. If it is missing, the other devices take
-            // it for still open here for a while.
-            let _ = other.end_beacon();
-            drop(other);
+            // If it fails, the other devices take the files for still open here for a while.
+            let _ = view.end_beacon();
+            drop(view); // the last one, so this wipes the keys
+            let _ = wiping.send(());
         });
-        let saved = revoked
+        let saved = saved
             .recv_timeout(patience)
             .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-        loop {
-            // The last owner drops the keys, which wipes them.
-            view = match Arc::try_unwrap(view) {
-                Ok(view) => {
-                    drop(view);
-                    return Locked {
-                        saved,
-                        keys_gone: true,
-                    };
-                }
-                Err(view) if started.elapsed() >= patience => {
-                    drop(view);
-                    return Locked {
-                        saved,
-                        keys_gone: false,
-                    };
-                }
-                Err(view) => view,
-            };
-            std::thread::sleep(Duration::from_millis(5));
+        let left = patience.saturating_sub(started.elapsed());
+        Locked {
+            saved,
+            keys_gone: wiped.recv_timeout(left).is_ok(),
         }
     }
 }
