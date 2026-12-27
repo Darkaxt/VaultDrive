@@ -304,8 +304,9 @@ fn a_large_read_asks_the_storage_once_per_run_and_sees_unsaved_changes() {
     reads();
     assert_eq!(f.read_at(&mut buf, 0).unwrap(), data.len());
     assert!(buf[..data.len()] == data);
-    // 32 + 32 + 7 chunks; the end of the file may take a request of its own
-    assert!((3..=4).contains(&reads()));
+    // the header, to see that it still is this file, and 32 + 32 + 7 chunks; the end of the file may
+    // take a request of its own
+    assert!((4..=5).contains(&reads()));
 
     // Changed chunks in the middle: they are saved and leave the cache while the read goes on.
     for chunk in [5, 9, 40] {

@@ -8,7 +8,6 @@ use sha2::{Digest, Sha256};
 use std::ffi::c_void;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vaultdrive_core::FileAttributes;
@@ -98,9 +97,9 @@ impl Mount {
                 .unwrap_or_default(),
             read_only,
             session,
-            telling: Arc::default(),
+            telling: Mutex::default(),
         };
-        let mut host = FileSystemHost::<Drive>::new_with_timer::<Batch, TELL_MS>(
+        let mut host = FileSystemHost::<Drive>::new_with_timer::<(), TELL_MS>(
             FileSystemParams::default_params(params),
             context,
         )?;
@@ -122,70 +121,57 @@ struct Drive {
     security: Vec<u8>,
     label: String,
     read_only: bool,
-    /// The system is being told about changes.
-    telling: Arc<AtomicBool>,
+    /// Held while the system is being told about changes: in the order in which they happened.
+    telling: Mutex<()>,
 }
 
-/// Changes the system is told about now. What is left in it when it is dropped waits for the next
-/// time. One at a time: WinFsp counts who is telling, and its binding also ends what never began.
-struct Batch {
-    session: Arc<Session>,
-    telling: Arc<AtomicBool>,
-    changes: Vec<DriveChange>,
-}
-
-impl Drop for Batch {
-    fn drop(&mut self) {
-        if !self.changes.is_empty() {
-            let changes = std::mem::take(&mut self.changes);
-            let _ = self.session.with(|view| {
-                view.put_back_changes(changes);
-                Ok(())
-            });
-        }
-        self.telling.store(false, Ordering::Release);
+impl NotifyingFileSystemContext<()> for Drive {
+    fn should_notify(&self) -> Option<()> {
+        let has_changes = self.session.with(|view| Ok(view.has_changes()));
+        has_changes.unwrap_or(false).then_some(())
     }
-}
 
-impl NotifyingFileSystemContext<Batch> for Drive {
-    fn should_notify(&self) -> Option<Batch> {
-        if self.telling.swap(true, Ordering::Acquire) {
-            return None;
-        }
-        let batch = Batch {
-            changes: self
-                .session
-                .with(|view| Ok(view.take_changes()))
-                .unwrap_or_default(),
-            session: self.session.clone(),
-            telling: self.telling.clone(),
+    /// Also makes the kernel forget what it remembers of these paths. Changes are taken only here, when
+    /// the system is ready to be told, and locking the vault waits for this or cuts it short.
+    fn notify(&self, (): (), notifier: &Notifier) {
+        let Ok(_telling) = self.telling.try_lock() else {
+            return; // they wait for the next time
         };
-        (!batch.changes.is_empty()).then_some(batch)
-    }
-
-    /// Also makes the kernel forget what it remembers of these paths.
-    fn notify(&self, mut batch: Batch, notifier: &Notifier) {
-        let mut info = NotifyInfo::<MAX_TOLD_PATH>::new();
-        for change in batch.changes.drain(..) {
-            info.reset();
-            let name = if change.is_directory {
-                FILE_NOTIFY_CHANGE_DIR_NAME
-            } else {
-                FILE_NOTIFY_CHANGE_FILE_NAME
-            };
-            (info.action, info.filter) = match change.kind {
-                ChangeKind::Added => (FILE_ACTION_ADDED.0, name.0),
-                ChangeKind::Removed => (FILE_ACTION_REMOVED.0, name.0),
-                ChangeKind::Modified => (
-                    FILE_ACTION_MODIFIED.0,
-                    (FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE).0,
-                ),
-            };
-            if info.set_name_raw(change.path.as_slice()).is_ok() {
+        let _ = self.session.with(|view| {
+            let mut info = NotifyInfo::<MAX_TOLD_PATH>::new();
+            for change in view.take_changes() {
+                if self.session.is_locked() {
+                    break;
+                }
+                describe_change(&change, &mut info);
                 notifier.notify(&info);
             }
-        }
+            Ok(())
+        });
     }
+}
+
+/// A path that is too long for a message is told as a change of the lowest folder above it that is not.
+fn describe_change(change: &DriveChange, info: &mut NotifyInfo<MAX_TOLD_PATH>) {
+    let name = if change.is_directory {
+        FILE_NOTIFY_CHANGE_DIR_NAME
+    } else {
+        FILE_NOTIFY_CHANGE_FILE_NAME
+    };
+    let contents = FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    let mut path = change.path.as_slice();
+    let mut kind = match change.kind {
+        ChangeKind::Added => (FILE_ACTION_ADDED.0, name.0),
+        ChangeKind::Removed => (FILE_ACTION_REMOVED.0, name.0),
+        ChangeKind::Modified => (FILE_ACTION_MODIFIED.0, contents.0),
+    };
+    info.reset();
+    while info.set_name_raw(path).is_err() {
+        let end = path.iter().rposition(|unit| *unit == u16::from(b'\\'));
+        path = &path[..end.unwrap_or(0).max(1)]; // at least the root
+        kind = (FILE_ACTION_MODIFIED.0, contents.0);
+    }
+    (info.action, info.filter) = kind;
 }
 
 /// What the kernel holds on to. No key and no open file is in here, see [`Session::lock`].
@@ -284,7 +270,9 @@ impl FileSystemContext for Drive {
             }
         }
         let open = self.with(|view| {
-            let open = view.open_node(node.clone(), granted_access & MODIFIES != 0)?;
+            // Whoever reads or changes means the file that is there now.
+            let uses = granted_access & (MODIFIES | READS_DATA) != 0;
+            let open = view.open_node(node.clone(), uses)?;
             if granted_access & WRITES_DATA != 0 {
                 view.assert_modifiable(&open)?;
             }

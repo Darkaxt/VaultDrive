@@ -224,4 +224,19 @@ impl CryptoFs {
         };
         self.open_files.file_id(&file)
     }
+
+    /// Ties an entry to the very file it is stored in now, with the size and time that file has.
+    pub fn bind(&self, entry: &mut DirEntry) -> io::Result<()> {
+        if entry.attributes.file_type == CiphertextFileType::File {
+            let file = super::nodes::entry_file_path(&entry.ciphertext_path);
+            self.open_files.look_again(&file)?;
+        }
+        entry.identity = self.identity_of(entry)?;
+        if entry.attributes.file_type == CiphertextFileType::File {
+            let now = self.entry_metadata(entry)?;
+            entry.attributes.size = now.size;
+            entry.attributes.modified = now.modified;
+        }
+        Ok(())
+    }
 }

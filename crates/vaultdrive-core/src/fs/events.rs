@@ -1,5 +1,5 @@
 //! `org.cryptomator.cryptofs.event.*` (without `FileIsInUseEvent`: `.c9u` markers exist only with Hub).
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -74,22 +74,24 @@ impl FilesystemEvent {
 }
 
 impl FilesystemEvent {
-    /// The node an event is about that every listing finds again, as long as nobody repairs it.
-    fn found_by_listing(&self) -> Option<&Path> {
-        match self {
+    /// What an event is about that every listing of a content directory finds again, as long as nobody
+    /// repairs it: that directory and the path.
+    fn found_by_listing(&self) -> Option<(&Path, &Path)> {
+        let (path, node) = match self {
             FilesystemEvent::ConflictResolutionFailed {
                 conflicting_ciphertext_path: path,
                 ..
             }
-            | FilesystemEvent::BrokenDirFile {
-                ciphertext_path: path,
-            }
             | FilesystemEvent::BrokenFileNode {
                 ciphertext_path: path,
                 ..
-            } => Some(path),
-            _ => None,
-        }
+            } => (path, path.as_path()),
+            FilesystemEvent::BrokenDirFile {
+                ciphertext_path: path,
+            } => (path, path.parent()?),
+            _ => return None,
+        };
+        Some((node.parent()?, path))
     }
 }
 
@@ -191,24 +193,55 @@ impl fmt::Display for FilesystemEvent {
 /// deadlocks.
 pub type EventSink = Arc<dyn Fn(FilesystemEvent) + Send + Sync>;
 
-/// Events that are remembered at most to keep them from being repeated.
-const MAX_REMEMBERED: usize = 10_000;
+/// What listings found wrong and nobody has repaired yet, by content directory. Each of these is
+/// passed on once, and again if it comes back after a listing that did not find it.
+#[derive(Debug, Default)]
+pub struct Outstanding(Mutex<Found>);
 
-/// Passes on what listings find wrong with a node only once.
-pub(crate) fn without_repetitions(events: EventSink) -> EventSink {
-    let seen: Mutex<HashSet<(&'static str, PathBuf)>> = Mutex::default();
-    Arc::new(move |event| {
-        if let Some(path) = event.found_by_listing() {
-            let mut seen = super::lock(&seen);
-            if seen.len() >= MAX_REMEMBERED {
-                seen.clear();
+#[derive(Debug, Default)]
+struct Found {
+    /// How many listings were begun.
+    passes: u64,
+    /// With the number of the last listing that was begun when it was found.
+    conditions: HashMap<PathBuf, HashMap<(&'static str, PathBuf), u64>>,
+}
+
+impl Outstanding {
+    pub(crate) fn filter(self: &Arc<Self>, events: EventSink) -> EventSink {
+        let outstanding = self.clone();
+        Arc::new(move |event| {
+            if let Some((dir, path)) = event.found_by_listing() {
+                let mut found = super::lock(&outstanding.0);
+                let pass = found.passes;
+                let conditions = found.conditions.entry(dir.to_path_buf()).or_default();
+                if conditions
+                    .insert((event.kind(), path.to_path_buf()), pass)
+                    .is_some()
+                {
+                    return;
+                }
             }
-            if !seen.insert((event.kind(), path.to_path_buf())) {
-                return;
+            events(event);
+        })
+    }
+
+    /// A listing begins. Its number is for [`end`](Self::end).
+    pub(crate) fn begin(&self) -> u64 {
+        let mut found = super::lock(&self.0);
+        found.passes += 1;
+        found.passes
+    }
+
+    /// A listing of all of `dir` is complete: what it did not find is not there any more.
+    pub(crate) fn end(&self, dir: &Path, pass: u64) {
+        let mut found = super::lock(&self.0);
+        if let Some(conditions) = found.conditions.get_mut(dir) {
+            conditions.retain(|_, last| *last >= pass);
+            if conditions.is_empty() {
+                found.conditions.remove(dir);
             }
         }
-        events(event);
-    })
+    }
 }
 
 pub fn discard_events() -> EventSink {
@@ -222,8 +255,9 @@ mod tests {
     #[test]
     fn what_every_listing_finds_again_is_passed_on_once() {
         let collected = EventCollector::new();
-        let events = without_repetitions(collected.sink());
-        for path in ["a", "a", "b"] {
+        let outstanding = Arc::new(Outstanding::default());
+        let events = outstanding.filter(collected.sink());
+        for path in ["x/a/dir.c9r", "x/a/dir.c9r", "x/b/dir.c9r"] {
             events(FilesystemEvent::BrokenDirFile {
                 ciphertext_path: path.into(),
             });
@@ -235,6 +269,31 @@ mod tests {
         let kinds = collected.kinds();
         let count = |kind| kinds.iter().filter(|k| **k == kind).count();
         assert_eq!((count("BROKEN_DIR_FILE"), count("SAVE_FAILED")), (2, 3));
+    }
+
+    #[test]
+    fn many_conditions_are_remembered_and_one_that_was_repaired_is_told_again() {
+        let collected = EventCollector::new();
+        let outstanding = Arc::new(Outstanding::default());
+        let events = outstanding.filter(collected.sink());
+        let list = |broken: std::ops::Range<usize>| {
+            let pass = outstanding.begin();
+            for i in broken {
+                events(FilesystemEvent::ConflictResolutionFailed {
+                    canonical_cleartext_path: String::new(),
+                    conflicting_ciphertext_path: format!("dir/{i}").into(),
+                    reason: String::new(),
+                });
+            }
+            outstanding.end(Path::new("dir"), pass);
+            collected.take().len()
+        };
+        assert_eq!(list(0..10_001), 10_001);
+        assert_eq!(list(0..10_001), 0);
+        assert_eq!(list(1..10_001), 0);
+        assert_eq!(list(0..10_001), 1);
+        assert_eq!(list(0..0), 0);
+        assert!(crate::fs::lock(&outstanding.0).conditions.is_empty());
     }
 }
 

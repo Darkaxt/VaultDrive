@@ -469,14 +469,15 @@ def check_live():
         reader = open(folder + "\\open.bin", "rb", buffering=0)
         begin = reader.read(4096)
         os.replace(other, target)
-        seen = b""
+        time.sleep(0.2)
+        seen, refused = b"", False
         try:
             while part := reader.read(MIB):
                 seen += part
-        except OSError as e:
-            seen += b"" if e.errno else b"?"
-        check("a replaced file is never mixed with the new one",
-              begin == b"A" * 4096 and set(seen) <= set(b"A"), f"{len(seen)} bytes more")
+        except OSError:
+            refused = True
+        check("reading a replaced file fails, and nothing of the new one is seen",
+              refused and begin == b"A" * 4096 and set(seen) <= set(b"A"), f"{len(seen)} bytes more")
         reader.close()
         check("opened again it is the new one", read(folder + "\\open.bin") == b"B" * (20 * MIB))
 

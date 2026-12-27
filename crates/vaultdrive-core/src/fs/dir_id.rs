@@ -13,6 +13,7 @@ use crate::Cryptor;
 use data_encoding::BASE32;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// `DirectoryIdLoader.MAX_DIR_ID_LENGTH` (the loader tolerates more than the 36 chars of a UUID).
@@ -27,6 +28,9 @@ pub struct DirIdLoader {
     storage: Storage,
     events: EventSink,
     cache: Mutex<ExpiringMap<PathBuf, CachedId>>,
+    /// How often everything that was read was forgotten, changed with `cache` locked. What was read
+    /// before that must not be remembered after it.
+    purges: AtomicU64,
     claims: Claims,
 }
 
@@ -51,6 +55,7 @@ impl DirIdLoader {
             storage,
             events,
             cache: Mutex::new(ExpiringMap::new()),
+            purges: AtomicU64::new(0),
             claims: Claims::default(),
         }
     }
@@ -77,8 +82,8 @@ impl DirIdLoader {
         if let Some(cached) = self.cached(dir_file) {
             return Ok(cached.id);
         }
-        Ok(match self.read_id(dir_file)? {
-            Some(id) => self.remember(dir_file, id, true),
+        Ok(match self.read_and_remember(dir_file)? {
+            Some(id) => id,
             None => self.remember(dir_file, uuid::Uuid::new_v4().to_string(), false),
         })
     }
@@ -93,9 +98,33 @@ impl DirIdLoader {
         if let Some(cached) = self.cached(dir_file).filter(|c| c.read) {
             return Ok(cached.id);
         }
-        match self.read_id(dir_file)? {
-            Some(id) => Ok(self.remember(dir_file, id, true)),
-            None => Err(super::not_found(dir_file.display())),
+        self.read_and_remember(dir_file)?
+            .ok_or_else(|| super::not_found(dir_file.display()))
+    }
+
+    /// The id as it is stored now, whatever is remembered; `None` if there is none.
+    pub fn read_now(&self, dir_file: &Path) -> io::Result<Option<String>> {
+        self.read_id(dir_file)
+    }
+
+    /// Reads again if everything is forgotten meanwhile, because the answer may be from before that.
+    fn read_and_remember(&self, dir_file: &Path) -> io::Result<Option<String>> {
+        loop {
+            let purges = self.purges.load(Ordering::SeqCst);
+            let id = self.read_id(dir_file)?;
+            let mut cache = super::lock(&self.cache);
+            if self.purges.load(Ordering::SeqCst) != purges {
+                continue;
+            }
+            if let Some(id) = &id {
+                let now = cache.now();
+                let cached = CachedId {
+                    id: id.clone(),
+                    read: true,
+                };
+                cache.insert(dir_file.to_path_buf(), cached, now);
+            }
+            return Ok(id);
         }
     }
 
@@ -162,7 +191,9 @@ impl DirIdLoader {
 
     /// Like [`forget_read`](Self::forget_read) for all of them.
     pub fn forget_all_read(&self) {
-        super::lock(&self.cache).retain(|_, id| !id.read);
+        let mut cache = super::lock(&self.cache);
+        self.purges.fetch_add(1, Ordering::SeqCst);
+        cache.retain(|_, id| !id.read);
     }
 
     /// `DirectoryIdProvider.move`: transfers a cached id to the new dir file path (with its load
@@ -269,6 +300,29 @@ mod tests {
         loader.delete(&dir_file);
         assert_eq!(loader.load(&dir_file).unwrap(), "changed");
         assert!(events.take().is_empty());
+    }
+
+    #[test]
+    fn an_id_that_was_read_before_everything_was_forgotten_is_read_again() {
+        use crate::storage::testing::{virtual_root, TestStorage};
+        let dir = tempfile::tempdir().unwrap();
+        let backend = TestStorage::new(dir.path());
+        let faults = backend.faults.clone();
+        let loader = DirIdLoader::new(Storage::new(backend), crate::fs::discard_events());
+        let (real, shown) = (dir.path().join("dir.c9r"), virtual_root().join("dir.c9r"));
+        std::fs::write(&real, "first-id").unwrap();
+        faults.hang_from.store(1, Ordering::SeqCst); // after the first id was read
+        std::thread::scope(|scope| {
+            let loaded = scope.spawn(|| loader.load_existing(&shown).unwrap());
+            while faults.reads.load(Ordering::SeqCst) < 2 {
+                std::thread::yield_now();
+            }
+            std::fs::write(&real, "other-id").unwrap();
+            loader.forget_all_read();
+            faults.hang_from.store(u64::MAX, Ordering::SeqCst);
+            assert_eq!(loaded.join().unwrap(), "other-id");
+        });
+        assert_eq!(loader.load_existing(&shown).unwrap(), "other-id");
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::attrs::{attributes_of, FileAttributes};
 use super::ciphertext_path::{CiphertextDirectory, CiphertextFileType};
 use super::dir_id::{encrypt_dir_id, DirIdLoader};
 use super::dir_stream::{DirEntry, DirectoryLister};
-use super::events::{discard_events, without_repetitions, EventSink};
+use super::events::{discard_events, EventSink, Outstanding};
 use super::open_file::OpenOptions;
 use super::open_files::{FileHandle, OpenCryptoFiles, PublishContext, RngFactory};
 use super::path::CleartextPath;
@@ -75,6 +75,7 @@ pub struct CryptoFs {
     symlinks: Symlinks,
     stats: Arc<CryptoFsStats>,
     options: CryptoFsOptions,
+    outstanding: Arc<Outstanding>,
     /// RNG for `dirid.c9r` backups (file content uses the per-file RNG from `open_files`).
     rng: Mutex<Box<dyn Rng + Send>>,
 }
@@ -112,7 +113,8 @@ impl CryptoFs {
         rng: Box<dyn Rng + Send>,
         rng_factory: RngFactory,
     ) -> Self {
-        options.events = without_repetitions(options.events);
+        let outstanding = Arc::new(Outstanding::default());
+        options.events = outstanding.filter(options.events);
         let OpenedVault {
             storage,
             path,
@@ -161,6 +163,7 @@ impl CryptoFs {
             symlinks,
             stats,
             options,
+            outstanding,
             rng: Mutex::new(rng),
         }
     }
@@ -240,6 +243,7 @@ impl CryptoFs {
             read_only: self.options.read_only,
             open_files: Some(&self.open_files),
             unpublished: Some(&self.unpublished),
+            outstanding: Some(&self.outstanding),
         }
     }
 

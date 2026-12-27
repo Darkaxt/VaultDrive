@@ -1,5 +1,6 @@
 //! `CryptoPathMapper` + `CiphertextDirCache`: cleartext path ↔ ciphertext node / content directory.
 use super::ciphertext_path::{CiphertextDirectory, CiphertextFilePath, CiphertextFileType};
+use super::claims::Claims;
 use super::dir_id::DirIdLoader;
 use super::events::{EventSink, FilesystemEvent};
 use super::expiring::ExpiringMap;
@@ -10,6 +11,7 @@ use crate::storage::Storage;
 use crate::Cryptor;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -23,6 +25,10 @@ pub struct CryptoPathMapper {
     /// `CiphertextDirCache`: mapping plus the time it was loaded, expiring after
     /// [`DIR_CACHE_TTL`](super::DIR_CACHE_TTL).
     dir_cache: Mutex<ExpiringMap<CleartextPath, CiphertextDirectory>>,
+    /// How often mappings were declared invalid. One read before that is not kept after it.
+    invalidations: AtomicU64,
+    /// Directories in which copies of the sync client are being given names.
+    pub(crate) conflicts: Claims,
     root: CiphertextDirectory,
 }
 
@@ -53,6 +59,8 @@ impl CryptoPathMapper {
             shortening_threshold: shortening_threshold as usize,
             events,
             dir_cache: Mutex::new(ExpiringMap::new()),
+            invalidations: AtomicU64::new(0),
+            conflicts: Claims::default(),
             root,
         }
     }
@@ -167,13 +175,16 @@ impl CryptoPathMapper {
 
     /// Removes the mapping of `cleartext` and everything below it.
     pub fn invalidate_path_mapping(&self, cleartext: &CleartextPath) {
-        super::lock(&self.dir_cache).retain(|key, _| !key.starts_with(cleartext));
+        let mut cache = super::lock(&self.dir_cache);
+        self.invalidations.fetch_add(1, Ordering::SeqCst);
+        cache.retain(|key, _| !key.starts_with(cleartext));
     }
 
     /// Re-keys every mapping below `src` to live below `dst`. The moved entries keep their load
     /// time, so a rename cannot extend an entry's life beyond the 20 seconds it started with.
     pub fn move_path_mapping(&self, src: &CleartextPath, dst: &CleartextPath) {
         let mut cache = super::lock(&self.dir_cache);
+        self.invalidations.fetch_add(1, Ordering::SeqCst);
         let moved: Vec<(CleartextPath, Instant, CiphertextDirectory)> = cache
             .iter()
             .filter(|(key, _, _)| key.starts_with(src))
@@ -195,10 +206,14 @@ impl CryptoPathMapper {
         if let Some(dir) = super::lock(&self.dir_cache).get(cleartext) {
             return Ok(dir.clone());
         }
+        let invalidations = self.invalidations.load(Ordering::SeqCst);
         // not holding the lock: the lookup recurses into the parent directory
         let dir_file = self.ciphertext_file_path(cleartext)?.dir_file_path();
         let dir = self.resolve_directory(&dir_file)?;
         let mut cache = super::lock(&self.dir_cache);
+        if self.invalidations.load(Ordering::SeqCst) != invalidations {
+            return Ok(dir);
+        }
         let now = cache.now();
         // Overwrites a concurrently inserted entry instead of cryptofs' `putIfAbsent`: both were
         // read from the same `dir.c9r`, and this one is the younger of the two. Pruning of

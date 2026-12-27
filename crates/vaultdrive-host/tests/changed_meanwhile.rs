@@ -79,7 +79,8 @@ fn is_denied(result: io::Result<()>) -> bool {
 #[test]
 fn nothing_is_done_to_a_file_that_was_not_opened() {
     type Change = fn(&VaultView, &OpenNode) -> io::Result<()>;
-    let changes: [(&str, Change); 5] = [
+    let changes: [(&str, Change); 6] = [
+        ("read", |v, o| v.read(o, &mut [0; 9], 0).map(drop)),
         ("write", |v, o| v.write(o, b"X", 0, false, false).map(drop)),
         ("resize", |v, o| v.set_file_size(o, 1, false)),
         ("times", |v, o| {
@@ -94,6 +95,7 @@ fn nothing_is_done_to_a_file_that_was_not_opened() {
             let file = open(&view, "/f.txt");
             if read_first {
                 assert_eq!(read(&view, &file), "first");
+                std::thread::sleep(Duration::from_millis(150)); // until a read looks again
             }
             replace(&dir, &file, "theirs");
             let stored = file.node().item.unwrap().ciphertext_path().to_path_buf();

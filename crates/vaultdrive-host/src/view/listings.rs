@@ -2,53 +2,36 @@
 //!
 //! Own changes are patched in. When another device changes something, or a listing expires, the
 //! directory is read again and compared with what was shown: the differences are for the system to
-//! be told ([`VaultView::take_changes`]). So it does not matter that a watch also reports what this
-//! process did itself: there is no difference then.
+//! be told ([`VaultView::take_changes`]). What makes that happen is in [`elsewhere`](super::elsewhere).
+use super::elsewhere::Different;
 use super::{Directory, Item, Listing, VaultView, SEPARATOR};
 use crate::lock;
 use crate::names::NameIndex;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use vaultdrive_core::constants::{CRYPTOMATOR_FILE_SUFFIX, DATA_DIR_NAME, DEFLATED_FILE_SUFFIX};
-use vaultdrive_core::fs::dir_stream::matches_encrypted_content_pattern;
 use vaultdrive_core::FileAttributes;
 
 /// Listings that are kept at most.
 const MAX_LISTINGS: usize = 2048;
-/// Changes that wait for the system to be told at most. Beyond that it finds out by itself, once
-/// what it remembers expires.
-const MAX_CHANGES: usize = 20_000;
 
 /// A listing that is remembered.
 #[derive(Debug)]
 pub(super) struct Cached {
-    made: Instant,
+    pub(super) made: Instant,
     /// Not to be shown any more, only to be compared with.
     pub(super) stale: bool,
     pub(super) listing: Arc<Listing>,
     /// As it was last reached.
-    dir: Directory,
+    pub(super) dir: Directory,
+    /// Nodes that somebody else is known to have changed since, however they look.
+    pub(super) reported: HashSet<PathBuf>,
 }
 
 pub(super) type Slot = Arc<Mutex<Option<Cached>>>;
-
-/// A change of the ciphertext, by a path relative to the folder `d` of the vault.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct StoredChange {
-    pub path: PathBuf,
-    pub kind: StoredKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StoredKind {
-    Appeared,
-    Gone,
-    Modified,
-}
 
 /// Something that is different on the drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,23 +60,32 @@ impl VaultView {
                 .or_default()
                 .clone()
         };
-        let mut slot = lock(&slot);
-        if let Some(cached) = slot.as_mut() {
-            if !cached.stale && cached.made.elapsed() < self.listing_ttl {
-                if cached.dir.drive_path != dir.drive_path {
-                    cached.dir = dir.clone(); // renamed, or a folder above it
+        let (listing, different) = {
+            let mut slot = lock(&slot);
+            if let Some(cached) = slot.as_ref() {
+                // Links in it lead somewhere else after it or a folder above it was moved.
+                let is_there =
+                    cached.dir.drive_path == dir.drive_path && cached.dir.trail == dir.trail;
+                if !cached.stale && is_there && cached.made.elapsed() < self.listing_ttl {
+                    return Ok(cached.listing.clone());
                 }
-                return Ok(cached.listing.clone());
             }
-        }
-        self.renew(&mut slot, dir)
+            self.renew(&mut slot, dir)?
+        };
+        self.follow(different);
+        Ok(listing)
     }
 
-    /// Reads a directory again and notes what is different.
-    fn renew(&self, slot: &mut Option<Cached>, dir: &Directory) -> io::Result<Arc<Listing>> {
+    /// Reads a directory again and notes what is different. The caller has to
+    /// [`follow`](Self::follow) that, once `slot` is not locked any more.
+    pub(super) fn renew(
+        &self,
+        slot: &mut Option<Cached>,
+        dir: &Directory,
+    ) -> io::Result<(Arc<Listing>, Different)> {
         let made = Instant::now();
-        let listing = match self.read_listing(dir) {
-            Ok(listing) => Arc::new(listing),
+        let (listing, changed_open) = match self.read_listing(dir) {
+            Ok((listing, changed)) => (Arc::new(listing), changed),
             Err(e) => {
                 if e.kind() == io::ErrorKind::NotFound {
                     *slot = None;
@@ -108,14 +100,17 @@ impl VaultView {
             stale: false,
             listing: listing.clone(),
             dir: dir.clone(),
+            reported: HashSet::new(),
         });
-        if let Some(old) = old {
-            self.compare(dir, &old.listing, &listing);
-        }
-        Ok(listing)
+        let different = match old {
+            Some(old) => self.compare(dir, &old, &listing, &changed_open),
+            None => Different::default(),
+        };
+        Ok((listing, different))
     }
 
-    fn read_listing(&self, dir: &Directory) -> io::Result<Listing> {
+    /// Also returns the nodes of open files that somebody else changed.
+    fn read_listing(&self, dir: &Directory) -> io::Result<(Listing, Vec<PathBuf>)> {
         // sorted by the stored name, which decides who of two twins keeps it
         let contents = self.fs.directory_contents(dir.content(), &dir.path)?;
         let entries = contents.entries;
@@ -138,35 +133,51 @@ impl VaultView {
         if items.iter().any(|i: &Arc<Item>| i.link.is_some()) {
             self.has_links.store(true, Ordering::Relaxed);
         }
-        Ok(Listing {
+        let listing = Listing {
             items,
             index,
             incomplete: contents.incomplete,
-        })
+        };
+        Ok((listing, contents.changed_elsewhere))
     }
 
-    fn compare(&self, dir: &Directory, old: &Listing, new: &Listing) {
+    fn compare(
+        &self,
+        dir: &Directory,
+        old: &Cached,
+        new: &Listing,
+        changed_open: &[PathBuf],
+    ) -> Different {
+        let mut different = Different::default();
         let mut changes = Vec::new();
-        let mut note = |item: &Item, kind| {
+        let mut note = |item: &Arc<Item>, kind| {
             let mut path = dir.drive_path.clone();
             path.push(SEPARATOR);
             path.extend_from_slice(&item.name);
+            different.note(&path, item, kind);
             changes.push(DriveChange {
                 path,
                 kind,
                 is_directory: item.is_directory(),
             });
         };
-        let mut before: HashMap<&[u16], &Arc<Item>> =
-            old.items.iter().map(|i| (i.name.as_slice(), i)).collect();
+        let mut before: HashMap<&[u16], &Arc<Item>> = old
+            .listing
+            .items
+            .iter()
+            .map(|i| (i.name.as_slice(), i))
+            .collect();
         for item in &new.items {
             match before.remove(item.name.as_slice()) {
                 None => note(item, ChangeKind::Added),
-                Some(was) if was.is_directory() != item.is_directory() => {
+                Some(was) if is_another(was, item) => {
                     note(was, ChangeKind::Removed);
                     note(item, ChangeKind::Added);
                 }
-                Some(was) if self.looks_changed(was, item) => {
+                Some(was)
+                    if changed_open.contains(&item.entry.ciphertext_path)
+                        || self.is_changed(was, item, &old.reported) =>
+                {
                     note(item, ChangeKind::Modified);
                     self.renew_open_nodes(item);
                 }
@@ -176,35 +187,42 @@ impl VaultView {
         for item in before.into_values() {
             note(item, ChangeKind::Removed);
         }
-        self.put_back_changes(changes);
+        lock(&self.changes).append(&mut changes);
+        different
     }
 
     /// The time of a folder does not count: it changes with everything in it, which is noted there.
-    /// Nor does a file that is open here, whose size and time are the live ones.
-    fn looks_changed(&self, old: &Item, new: &Item) -> bool {
+    /// Nor does a file that is being written here, whose size and time are the live ones.
+    fn is_changed(&self, old: &Item, new: &Item, reported: &HashSet<PathBuf>) -> bool {
         // a streaming drive keeps whole milliseconds, and says so only later
         let millis = |time: Option<SystemTime>| {
             time.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis())
         };
         !new.is_directory()
-            && (old.attributes.size != new.attributes.size
+            && (reported.contains(&new.entry.ciphertext_path)
+                || old.attributes.size != new.attributes.size
                 || millis(old.attributes.modified) != millis(new.attributes.modified)
                 || old.entry.ciphertext_path != new.entry.ciphertext_path)
             && self.fs.open_file_attrs(&new.entry).is_none()
     }
 
-    /// Whoever opened a file without having read or changed anything gets its new size and time.
-    /// Others hold on to the file they mean.
+    /// Whoever has this very file open gets its new size and time. Others hold on to the file they
+    /// mean.
     fn renew_open_nodes(&self, item: &Item) {
         let nodes: Vec<_> = lock(&self.nodes).iter().filter_map(Weak::upgrade).collect();
+        let mut stored = None; // asked for once, and only if somebody has it open
         for node in nodes {
             let mut node = lock(&node);
             let Some(opened) = &node.item else { continue };
-            if opened.entry.identity.is_none()
-                && opened.link.is_none()
-                && opened.entry.ciphertext_path == item.entry.ciphertext_path
-            {
+            if opened.link.is_some() || opened.entry.ciphertext_path != item.entry.ciphertext_path {
+                continue;
+            }
+            let is_same = opened.entry.identity.is_none() || {
+                let stored = stored.get_or_insert_with(|| self.fs.stored_file(&item.entry));
+                matches!(stored, Ok((_, id)) if *id == opened.entry.identity)
+            };
+            if is_same {
                 node.item = Some(Arc::new(Item {
                     attributes: item.attributes.clone(),
                     ..(**opened).clone()
@@ -218,114 +236,8 @@ impl VaultView {
         std::mem::take(&mut *lock(&self.changes))
     }
 
-    /// For changes the system could not be told now.
-    pub fn put_back_changes(&self, mut changes: Vec<DriveChange>) {
-        let mut waiting = lock(&self.changes);
-        changes.truncate(MAX_CHANGES.saturating_sub(waiting.len()));
-        waiting.append(&mut changes);
-    }
-
-    /// The content directories to [`refresh`](Self::refresh) after changes of the ciphertext.
-    pub fn affected(&self, changes: &[StoredChange]) -> HashSet<PathBuf> {
-        let data = self.fs.vault_path().join(DATA_DIR_NAME);
-        let mut affected = HashSet::new();
-        let (mut content_appeared, mut content_gone) = (false, HashSet::new());
-        for change in changes {
-            let parts: Vec<_> = change
-                .path
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(name) => Some(name),
-                    _ => None,
-                })
-                .collect();
-            let [first, second, node, ..] = parts[..] else {
-                // `d/XX` or `d/XX/YYYY`: a directory whose node may be there already, or still
-                match change.kind {
-                    StoredKind::Appeared => content_appeared = true,
-                    StoredKind::Gone => {
-                        content_gone.insert(data.join(&change.path));
-                    }
-                    StoredKind::Modified => {}
-                }
-                continue;
-            };
-            let Some(name) = node.to_str() else { continue };
-            let is_node = matches_encrypted_content_pattern(name)
-                && (name.ends_with(CRYPTOMATOR_FILE_SUFFIX)
-                    || name.ends_with(DEFLATED_FILE_SUFFIX));
-            if !is_node {
-                continue; // a temporary file, or the backup of a directory id
-            }
-            let content = data.join(first).join(second);
-            let node = content.join(node);
-            if change.kind == StoredKind::Modified && self.fs.is_open(&node) {
-                continue; // most likely written right here; and if not, whoever has it open notices
-            }
-            self.fs.forget_node(&node);
-            affected.insert(content);
-        }
-        if content_appeared || !content_gone.is_empty() {
-            let is_gone = |path: &Path| path.ancestors().any(|p| content_gone.contains(p));
-            for (path, slot) in self.slots() {
-                let concerned = lock(&slot).as_ref().is_some_and(|cached| {
-                    let mut items = cached.listing.items.iter();
-                    content_appeared && cached.listing.incomplete
-                        || items.any(|i| {
-                            let dir = i.entry.directory.as_ref();
-                            dir.is_some_and(|d| is_gone(&d.path))
-                        })
-                });
-                if concerned || is_gone(&path) {
-                    affected.insert(path);
-                }
-            }
-        }
-        affected
-    }
-
-    /// Reads a content directory again if its listing is remembered. Nobody waits for a listing that
-    /// nobody asked for before.
-    pub fn refresh(&self, content: &Path) -> io::Result<()> {
-        let Some(slot) = lock(&self.listings).get(content).cloned() else {
-            return Ok(());
-        };
-        {
-            let mut slot = lock(&slot);
-            let Some(dir) = slot.as_ref().map(|cached| cached.dir.clone()) else {
-                return Ok(());
-            };
-            match self.renew(&mut slot, &dir) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-        }
-        if !lock(&self.changes).is_empty() {
-            self.forget_links();
-        }
-        Ok(())
-    }
-
-    /// Trusts nothing that is remembered any more, because changes were missed. Returns the content
-    /// directories to [`refresh`](Self::refresh).
-    pub fn forget_all(&self) -> HashSet<PathBuf> {
-        self.fs.forget_all_nodes();
-        self.slots()
-            .into_iter()
-            .map(|(path, slot)| {
-                if let Some(cached) = &mut *lock(&slot) {
-                    cached.stale = true;
-                }
-                path
-            })
-            .collect()
-    }
-
-    fn slots(&self) -> Vec<(PathBuf, Slot)> {
-        lock(&self.listings)
-            .iter()
-            .map(|(path, slot)| (path.clone(), slot.clone()))
-            .collect()
+    pub fn has_changes(&self) -> bool {
+        !lock(&self.changes).is_empty()
     }
 
     /// Has the directory read again when it is needed next.
@@ -340,17 +252,15 @@ impl VaultView {
             return;
         };
         let mut slot = lock(&slot);
-        let Some(cached) = slot.as_mut().filter(|cached| !cached.stale) else {
+        let Some(cached) = slot.as_mut() else {
             return;
         };
-        if cached.made.elapsed() < self.listing_ttl {
-            let mut listing = (*cached.listing).clone();
-            if change(&mut listing) {
-                cached.listing = Arc::new(listing);
-                return;
-            }
+        let mut listing = (*cached.listing).clone();
+        if change(&mut listing) {
+            cached.listing = Arc::new(listing);
+        } else {
+            cached.stale = true;
         }
-        cached.stale = true;
     }
 
     /// Adds a new, unaliased item. Its name may give others an alias, or it needs one itself; then
@@ -398,6 +308,15 @@ impl VaultView {
             true
         });
     }
+}
+
+/// Whether something else is under the same name: another kind, or a folder with another id.
+fn is_another(old: &Item, new: &Item) -> bool {
+    let another_folder = match (&old.entry.directory, &new.entry.directory) {
+        (Some(old), Some(new)) => old.path != new.path,
+        _ => false,
+    };
+    old.is_directory() != new.is_directory() || another_folder
 }
 
 /// Makes room. One that is being made right now stays.

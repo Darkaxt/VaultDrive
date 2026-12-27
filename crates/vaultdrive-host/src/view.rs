@@ -15,11 +15,14 @@ use vaultdrive_core::fs::{CryptoFs, DirEntry, FileHandle, LinkEnd};
 use vaultdrive_core::{CiphertextDirectory, CiphertextFileType, CleartextPath, FileAttributes};
 
 mod bound;
+mod elsewhere;
 mod listings;
 mod write;
 
+use elsewhere::OwnChanges;
+pub use elsewhere::{StoredChange, StoredKind};
 use listings::Slot;
-pub use listings::{ChangeKind, DriveChange, StoredChange, StoredKind};
+pub use listings::{ChangeKind, DriveChange};
 
 /// How long a listing is good for. What another device changed shows up after this at the latest.
 pub const LISTING_TTL: Duration = Duration::from_secs(10);
@@ -30,6 +33,8 @@ const SEPARATOR: u16 = b'\\' as u16;
 pub struct Directory {
     /// The content directories from the root to this one.
     trail: Vec<CiphertextDirectory>,
+    /// The nodes of all of them but the root, which has none.
+    nodes: Vec<PathBuf>,
     /// Only names the directory in events: it is composed, so another one may have this path.
     path: CleartextPath,
     /// Where it is on the drive, in its real spelling; empty for the root.
@@ -118,6 +123,8 @@ pub struct Node {
     /// The path on the drive in its real spelling.
     pub path: Vec<u16>,
     parent: Arc<Directory>,
+    /// A folder that is not there any more, because it or one above it went away.
+    is_gone: bool,
 }
 
 impl Node {
@@ -186,6 +193,7 @@ pub struct VaultView {
     nodes: Mutex<Vec<Weak<Mutex<Node>>>>,
     /// What changed on the drive without a program having done it there, for the system to be told.
     changes: Mutex<Vec<DriveChange>>,
+    own_changes: Mutex<OwnChanges>,
     /// There is a link in some listing.
     has_links: AtomicBool,
 }
@@ -194,6 +202,7 @@ impl VaultView {
     pub fn new(fs: CryptoFs, listing_ttl: Duration) -> Self {
         let root = Arc::new(Directory {
             trail: vec![fs.root_directory()],
+            nodes: Vec::new(),
             path: CleartextPath::root(),
             drive_path: Vec::new(),
         });
@@ -205,6 +214,7 @@ impl VaultView {
             open: Mutex::default(),
             nodes: Mutex::default(),
             changes: Mutex::default(),
+            own_changes: Mutex::default(),
             has_links: AtomicBool::new(false),
         }
     }
@@ -226,6 +236,7 @@ impl VaultView {
                 item: None,
                 path: vec![SEPARATOR],
                 parent,
+                is_gone: false,
             }));
         };
         for name in above {
@@ -248,6 +259,7 @@ impl VaultView {
             item: Some(item),
             path: real_path,
             parent,
+            is_gone: false,
         }))
     }
 
@@ -261,11 +273,14 @@ impl VaultView {
     fn enter(&self, parent: &Directory, item: &Item) -> io::Result<Directory> {
         let mut trail = parent.trail.clone();
         trail.push(self.fs.directory_of(&item.entry)?);
+        let mut nodes = parent.nodes.clone();
+        nodes.push(item.entry.ciphertext_path.clone());
         let mut drive_path = parent.drive_path.clone();
         drive_path.push(SEPARATOR);
         drive_path.extend_from_slice(&item.name);
         Ok(Directory {
             trail,
+            nodes,
             drive_path,
             path: parent
                 .path
@@ -276,6 +291,9 @@ impl VaultView {
 
     /// The entries of a directory, overlaid with live size and mtime of open files (D12, Point 12).
     pub fn list(&self, node: &Node) -> io::Result<Arc<Listing>> {
+        if node.is_gone {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         let listing = match &node.item {
             None => self.listing(&self.root)?,
             Some(item) => self.listing(&self.enter(&node.parent, item)?)?,

@@ -66,9 +66,20 @@ impl CryptoFs {
 
     /// Forgets what is known about a stored node, because somebody else may have changed it.
     pub fn forget_node(&self, node: &Path) {
-        if self.dir_ids.forget_read(&node.join(DIR_FILE_NAME)) {
-            self.mapper.invalidate_path_mapping(&CleartextPath::root());
+        self.dir_ids.forget_read(&node.join(DIR_FILE_NAME));
+        self.mapper.invalidate_path_mapping(&CleartextPath::root());
+    }
+
+    /// Whether the directory stored at `node` still is `dir`, asked right before something is put into
+    /// it. If not, the node is forgotten.
+    pub fn is_directory_at(&self, node: &Path, dir: &CiphertextDirectory) -> io::Result<bool> {
+        match self.dir_ids.read_now(&node.join(DIR_FILE_NAME)) {
+            Ok(Some(id)) if id == dir.dir_id => return Ok(true),
+            Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(e),
+            _ => {}
         }
+        self.forget_node(node);
+        Ok(false)
     }
 
     /// The same for the whole vault. Open files are not affected: they look for themselves.
@@ -77,9 +88,56 @@ impl CryptoFs {
         self.mapper.invalidate_path_mapping(&CleartextPath::root());
     }
 
-    /// Whether the file stored at this node is open here.
-    pub fn is_open(&self, node: &Path) -> bool {
-        self.open_files.get_cached(&entry_file_path(node)).is_some()
+    /// Whether the file stored at this node is open here, and for writing.
+    pub fn is_open_to_write(&self, node: &Path) -> bool {
+        let open = self.open_files.get_cached(&entry_file_path(node));
+        open.is_some_and(|open| fs::lock(&open).is_writable())
+    }
+
+    /// Somebody changed this node. If its file is open here, says whether it was somebody else, as far
+    /// as that can be told, and has it read again.
+    pub fn look_again(&self, node: &Path) -> io::Result<bool> {
+        let file = entry_file_path(node);
+        let changed = self.open_files.look_again(&file)?;
+        if let Some(open) = self.open_files.get_cached(&file) {
+            let mut open = fs::lock(&open);
+            if !open.is_writable() {
+                open.forget_read();
+            }
+        }
+        Ok(changed)
+    }
+
+    /// What tells whether an entry is still stored in the same file: the path of that and its id. Its
+    /// open file does not matter.
+    pub fn stored_file(&self, entry: &DirEntry) -> io::Result<(PathBuf, Option<FileId>)> {
+        let node = &entry.ciphertext_path;
+        let file = match entry.attributes.file_type {
+            CiphertextFileType::Directory => node.join(DIR_FILE_NAME),
+            CiphertextFileType::Symlink => node.join(SYMLINK_FILE_NAME),
+            CiphertextFileType::File => entry_file_path(node),
+        };
+        let id = match entry.identity {
+            Some(id) => Some(id),
+            None => self.storage.file_id(&file)?,
+        };
+        Ok((file, id))
+    }
+
+    /// Whether anything is stored under this name.
+    pub fn is_stored(&self, node: &Path) -> io::Result<bool> {
+        match self.storage.symlink_metadata(node) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            found => found.map(|_| true),
+        }
+    }
+
+    /// The id of a stored file, or `None` if there is none.
+    pub fn id_of_stored(&self, file: &Path) -> io::Result<Option<FileId>> {
+        match self.storage.file_id(file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            id => id,
+        }
     }
 
     /// The content directory of a listed directory.
@@ -199,7 +257,8 @@ impl CryptoFs {
         (self.options.events)(event);
     }
 
-    /// Pure in-memory lookup of an open file's live size and modified time (Point 12).
+    /// Pure in-memory lookup of the live size and modified time of a file that is open for writing
+    /// (Point 12).
     pub fn open_file_attrs(&self, entry: &DirEntry) -> Option<(u64, Option<SystemTime>)> {
         if entry.attributes.file_type != CiphertextFileType::File {
             return None;
@@ -207,6 +266,10 @@ impl CryptoFs {
         let file_path = entry_file_path(&entry.ciphertext_path);
         let open = self.open_files.get_cached(&file_path)?;
         let open = fs::lock(&open);
+        let another = matches!((entry.identity, open.file_id()), (Some(a), Some(b)) if a != b);
+        if another || !open.is_writable() {
+            return None; // as listed
+        }
         let (size, modified) = open.live_attributes();
         Some((size, modified.or(entry.attributes.modified)))
     }

@@ -6,7 +6,7 @@
 //! locked for a moment and never while the storage is used, so a slow file holds up nobody else.
 use super::claims::Claims;
 use super::events::EventSink;
-use super::open_file::{OpenCryptoFile, OpenOptions, ReadsAhead};
+use super::open_file::{OpenCryptoFile, OpenOptions, Place, ReadsAhead};
 use super::stats::CryptoFsStats;
 use super::unpublished::normalize;
 use super::write_list::{noop_write_list, WriteList};
@@ -186,6 +186,18 @@ impl OpenCryptoFiles {
     /// The open file for a ciphertext path, if any (without opening it).
     pub fn get(&self, ciphertext_path: &Path) -> io::Result<Option<SharedFile>> {
         self.registry.current(&normalize(ciphertext_path))
+    }
+
+    /// Looks what others did to the open file at a path. `true` if it is another one now, which is not
+    /// open, or if it has another size, which then counts here as well.
+    pub fn look_again(&self, ciphertext_path: &Path) -> io::Result<bool> {
+        if self.get_cached(ciphertext_path).is_none() {
+            return Ok(false);
+        }
+        match self.registry.current(&normalize(ciphertext_path))? {
+            Some(file) => super::lock(&file).look_at_size(),
+            None => Ok(true),
+        }
     }
 
     pub fn open(&self, ciphertext_path: &Path, options: OpenOptions) -> io::Result<FileHandle> {
@@ -442,6 +454,13 @@ impl std::fmt::Debug for FileHandle {
     }
 }
 
+fn not_writable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "handle not opened for writing",
+    )
+}
+
 impl FileHandle {
     pub fn is_readable(&self) -> bool {
         self.readable
@@ -484,12 +503,25 @@ impl FileHandle {
     pub fn write_at(&self, data: &[u8], position: u64) -> io::Result<usize> {
         self.registry.refuse_if_revoked()?;
         if !self.writable {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "handle not opened for writing",
-            ));
+            return Err(not_writable());
         }
         super::lock(&self.file).write_at(data, position)
+    }
+    /// See [`OpenCryptoFile::write_to`].
+    pub fn write_to(&self, data: &[u8], place: Place) -> io::Result<usize> {
+        self.registry.refuse_if_revoked()?;
+        if !self.writable {
+            return Err(not_writable());
+        }
+        super::lock(&self.file).write_to(data, place)
+    }
+    /// See [`OpenCryptoFile::set_size`].
+    pub fn set_size(&self, size: u64) -> io::Result<()> {
+        self.registry.refuse_if_revoked()?;
+        if !self.writable {
+            return Err(not_writable());
+        }
+        super::lock(&self.file).set_size(size)
     }
     pub fn write_all_at(&self, data: &[u8], position: u64) -> io::Result<()> {
         let mut done = 0;
@@ -501,10 +533,7 @@ impl FileHandle {
     pub fn truncate(&self, size: u64) -> io::Result<()> {
         self.registry.refuse_if_revoked()?;
         if !self.writable {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "handle not opened for writing",
-            ));
+            return Err(not_writable());
         }
         super::lock(&self.file).truncate(size)
     }

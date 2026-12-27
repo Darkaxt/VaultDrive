@@ -130,8 +130,7 @@ fn a_file_replaced_on_disk_is_opened_afresh_while_old_handles_are_refused() {
     assert_eq!(fs.read_file(&p).unwrap(), b"new");
     assert!(old.write_at(b"x", 0).is_err());
     let mut buf = [0u8; 12];
-    old.read_exact_at(&mut buf, 0).unwrap();
-    assert_eq!(&buf, b"old contents", "no mix of old and new");
+    assert!(old.read_at(&mut buf, 0).is_err());
     assert!(old.close().is_err(), "the refused write is not forgotten");
     let new = fs.open_file(&p, OpenOptions::read_write()).unwrap();
     new.write_all_at(b"N", 0).unwrap();

@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["crates/vaultdrive-core", "crates/vaultdrive-host", "crates/vaultdrive-migrate"]
+exclude = ["vendor"]
+
+# 0.13.3 with one correction, see UPSTREAM.md.
+[patch.crates-io]
+winfsp = { path = "vendor/winfsp" }
 
 [workspace.package]
 version = "0.1.0"

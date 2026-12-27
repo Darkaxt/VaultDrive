@@ -460,7 +460,7 @@ fn a_trailing_empty_chunk_does_not_hide_the_contents() {
 // ---- replaced files ----
 
 #[test]
-fn a_replaced_file_refuses_changes_and_keeps_reading_the_old_one() {
+fn a_replaced_file_refuses_changes_and_reads() {
     let x = Fixture::new();
     let mut f = x.existing(&data(2 * CLEAR, 1));
     f.set_cleartext_path("/notes.txt".into());
@@ -474,8 +474,7 @@ fn a_replaced_file_refuses_changes_and_keeps_reading_the_old_one() {
         "the new file is untouched"
     );
     let mut buf = vec![0u8; 2 * CLEAR];
-    assert_eq!(f.read_at(&mut buf, 0).unwrap(), buf.len());
-    assert_eq!(buf, data(2 * CLEAR, 1));
+    assert!(is_conflict(f.read_at(&mut buf, 0)));
     assert_eq!(
         x.events.take(),
         [FilesystemEvent::FileWriteConflict {

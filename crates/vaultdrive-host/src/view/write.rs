@@ -8,7 +8,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
-use vaultdrive_core::fs::{DirEntry, FileHandle, FilesystemEvent, OpenOptions};
+use vaultdrive_core::fs::{DirEntry, FileHandle, FilesystemEvent, OpenOptions, Place};
 use vaultdrive_core::storage::FileTimes;
 use vaultdrive_core::FileAttributes;
 
@@ -84,6 +84,7 @@ impl VaultView {
                 item: Some(existing),
                 path: real_path,
                 parent,
+                is_gone: false,
             };
             return self.open_node(node, true);
         }
@@ -112,6 +113,7 @@ impl VaultView {
             item: Some(item),
             path: real_path,
             parent,
+            is_gone: false,
         });
         self.attach_handle(&open, handle)?;
         Ok(open)
@@ -132,6 +134,7 @@ impl VaultView {
         let entry = self
             .fs
             .create_dir_in(parent.content(), &parent.path, &name)?;
+        self.note_own(&entry);
         let item = Arc::new(Item {
             name: wide_name,
             aliased: false,
@@ -145,6 +148,7 @@ impl VaultView {
             item: Some(item),
             path: real_path,
             parent,
+            is_gone: false,
         }))
     }
 
@@ -161,22 +165,16 @@ impl VaultView {
         self.assert_writable()?;
         self.assert_modifiable(open)?;
         let handle = self.writable_file(open)?;
-        let current_size = handle.size();
-        let pos = if write_to_eof { current_size } else { offset };
-        let slice = if constrained_io {
-            if pos >= current_size {
-                return Ok(0);
-            }
-            let max = (current_size - pos).min(data.len() as u64) as usize;
-            &data[..max]
-        } else {
-            data
+        let place = match (write_to_eof, constrained_io) {
+            (true, true) => return Ok(0),
+            (true, false) => Place::End,
+            (false, true) => Place::Within(offset),
+            (false, false) => Place::At(offset),
         };
-        if slice.is_empty() {
+        if data.is_empty() {
             return Ok(0);
         }
-        handle.write_all_at(slice, pos)?;
-        Ok(slice.len())
+        handle.write_to(data, place)
     }
 
     /// Truncates or extends `open` (D9, D10, D12).
@@ -189,17 +187,10 @@ impl VaultView {
         self.assert_writable()?;
         self.assert_modifiable(open)?;
         let handle = self.writable_file(open)?;
-        let current = handle.size();
-        if allocation_only {
-            if new_size < current {
-                handle.truncate(new_size)?;
-            }
-        } else if new_size < current {
+        if !allocation_only {
+            handle.set_size(new_size)?;
+        } else if new_size < handle.size() {
             handle.truncate(new_size)?;
-        } else if new_size > current {
-            handle.write_at(&[], new_size)?;
-        } else {
-            handle.give_up_failed_beyond(new_size);
         }
         if let Ok(attrs) = self.file_info(open) {
             let node = open.node();
@@ -247,6 +238,7 @@ impl VaultView {
         } else {
             &item.entry
         };
+        self.note_own(target);
         match self.open_handle(open) {
             Some(file) => file.set_times(FileTimes { modified, accessed })?,
             None => self.fs.set_entry_times(target, modified, accessed)?,
@@ -286,6 +278,14 @@ impl VaultView {
     pub fn cleanup(&self, open: &OpenNode) -> io::Result<()> {
         if let Some(handle) = self.open_handle(open) {
             let before = handle.current_path();
+            if let Some(Ok(entry)) = open.node().item.as_ref().map(|i| i.file().cloned()) {
+                if handle.is_writable() {
+                    self.note_own(&DirEntry {
+                        identity: handle.file_id(),
+                        ..entry
+                    });
+                }
+            }
             handle.cleanup().inspect_err(|_| {
                 self.invalidate_dir(&open.node().parent.content().path);
             })?;
@@ -325,6 +325,7 @@ impl VaultView {
         } else {
             None
         };
+        self.note_own_gone(&item.entry.ciphertext_path);
         let deleted = self
             .fs
             .delete_open_or_entry(handle.as_deref(), &item.entry, &shown);
@@ -376,6 +377,21 @@ impl VaultView {
         let same_parent = node.parent.content().path == dst_parent.content().path;
         let same_folded = same_parent && fold(&src_item.entry.cleartext_name) == fold(&dst_name);
         let wide_dst: Vec<u16> = dst_name.encode_utf16().collect();
+        self.note_own_gone(&src_item.entry.ciphertext_path);
+        let mut stored = src_item.entry.clone();
+        stored.ciphertext_path = self
+            .fs
+            .mapper()
+            .ciphertext_file_path_in(
+                &dst_parent.content().path,
+                &dst_parent.content().dir_id,
+                &dst_name,
+            )
+            .raw_path()
+            .to_path_buf();
+        if stored.identity.is_some() {
+            self.note_own(&stored); // before anybody can report it
+        }
 
         let mut simple_move = false;
         if same_folded {
@@ -422,18 +438,14 @@ impl VaultView {
             simple_move = src_item.link.is_none();
         }
 
+        self.note_own(&stored);
         if simple_move {
             self.listing_remove(&node.parent.content().path, &src_item.name);
-            let new_ct = self.fs.mapper().ciphertext_file_path_in(
-                &dst_parent.content().path,
-                &dst_parent.content().dir_id,
-                &dst_name,
-            );
             let mut moved_item = (**src_item).clone();
             moved_item.name = wide_dst;
             moved_item.aliased = false;
             moved_item.entry.cleartext_name = dst_name;
-            moved_item.entry.ciphertext_path = new_ct.raw_path().to_path_buf();
+            moved_item.entry.ciphertext_path = stored.ciphertext_path.clone();
             let mut listed = moved_item.clone();
             listed.entry.identity = None;
             self.listing_insert(&dst_parent.content().path, Arc::new(listed));
@@ -441,6 +453,7 @@ impl VaultView {
                 item: Some(Arc::new(moved_item)),
                 path: dst_real_path,
                 parent: dst_parent,
+                is_gone: false,
             });
         } else {
             self.invalidate_dir(&node.parent.content().path);
@@ -481,6 +494,10 @@ impl VaultView {
             );
         }
         // Step 1: atomically replace the existing entry's exact stored node.
+        self.note_own(&DirEntry {
+            ciphertext_path: existing.entry.ciphertext_path.clone(),
+            ..src.entry.clone()
+        });
         self.fs.replace_entry_node(
             node.parent.content(),
             &src.entry,
@@ -490,6 +507,7 @@ impl VaultView {
         )?;
         // Step 2: rename that node, which is what `src` was, to the wanted spelling.
         if self.fs.node_exists_exact(dst, new_name)?.is_none() {
+            self.note_own_gone(&existing.entry.ciphertext_path);
             let mut moved = src.entry.clone();
             moved.ciphertext_path = existing.entry.ciphertext_path.clone();
             moved.cleartext_name = existing.entry.cleartext_name.clone();
@@ -577,8 +595,22 @@ impl VaultView {
         self.fs.check_cleartext_name(name)
     }
 
-    /// Splits a Windows path into `(parent_dir, nfc_name, normalized_wide_path)` (Point 8).
+    /// Splits a Windows path into `(parent_dir, nfc_name, normalized_wide_path)` (Point 8). Something is
+    /// going to be put there, so the folders on the way must still be those that were listed.
     fn split_new_path(&self, path: &[u16]) -> io::Result<(Arc<Directory>, String, Vec<u16>)> {
+        for _ in 0..2 {
+            let split = self.split_listed_path(path)?;
+            if self.is_reachable(&split.0)? {
+                return Ok(split);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the parent directory is being changed",
+        ))
+    }
+
+    fn split_listed_path(&self, path: &[u16]) -> io::Result<(Arc<Directory>, String, Vec<u16>)> {
         let parts: Vec<&[u16]> = path
             .split(|u| *u == SEPARATOR)
             .filter(|p| !p.is_empty())

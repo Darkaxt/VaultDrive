@@ -7,7 +7,6 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 use windows::Win32::Foundation::{
@@ -34,7 +33,8 @@ const RETRY: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
     Changed(Vec<StoredChange>),
-    /// Changes were missed: too many at once, or the folder was away for a while.
+    /// Changes may have been missed: too many at once, the watch has only begun, or the folder was away
+    /// for a while.
     Missed,
     /// The folder cannot be watched right now. It is tried again, and `Missed` follows.
     Failed,
@@ -47,37 +47,24 @@ pub struct DirWatch {
 }
 
 impl DirWatch {
-    /// Watches everything below `dir`. Nothing that changes after this returns is missed without a
-    /// report. `report` is called on a thread of its own.
+    /// Watches everything below `dir`. Does not wait until that has begun, because the storage may
+    /// hang: once it has, `Missed` is reported, and nothing is missed without a report from then on.
+    /// `report` is called on a thread of its own.
     pub fn start(dir: &Path, report: impl Fn(Report) + Send + 'static) -> io::Result<Self> {
         let stop = Arc::new(new_event()?);
-        let (started, has_started) = sync_channel(1);
         let (dir, stopped) = (dir.to_path_buf(), stop.clone());
         std::thread::spawn(move || {
-            let mut started = Some(started);
-            let mut missed = false;
-            loop {
-                let end = watch(&dir, &stopped, &report, &mut started, &mut missed);
-                if let Some(started) = started.take() {
-                    let _ = started.send(end.map(drop)); // never worked: whoever started it decides
-                    return;
-                }
-                match end {
-                    Ok(Ended::Stopped) => return,
-                    Err(_) if !missed => {
-                        missed = true;
-                        report(Report::Failed);
-                    }
-                    Err(_) => {}
+            let mut state = State::Beginning;
+            while watch(&dir, &stopped, &report, &mut state).is_err() {
+                if state != State::Failing {
+                    state = State::Failing;
+                    report(Report::Failed);
                 }
                 if wait_for(&[raw(&stopped)], RETRY.as_millis() as u32) == WAIT_OBJECT_0 {
                     return;
                 }
             }
         });
-        has_started
-            .recv()
-            .map_err(|_| io::Error::other("the watch ended"))??;
         Ok(Self { stop })
     }
 }
@@ -90,17 +77,20 @@ impl Drop for DirWatch {
     }
 }
 
-enum Ended {
-    Stopped,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Beginning,
+    Watching,
+    Failing,
 }
 
+/// Returns without an error when the watch is stopped.
 fn watch(
     dir: &Path,
     stop: &OwnedHandle,
     report: &impl Fn(Report),
-    started: &mut Option<SyncSender<io::Result<()>>>,
-    missed: &mut bool,
-) -> io::Result<Ended> {
+    state: &mut State,
+) -> io::Result<()> {
     let folder = std::fs::OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY.0)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
@@ -110,14 +100,11 @@ fn watch(
     let mut buffer = vec![0u32; BUFFER_UNITS];
     loop {
         let request = Request::start(&folder, &done, &mut buffer)?;
-        if let Some(started) = started.take() {
-            let _ = started.send(Ok(()));
-        }
-        if std::mem::take(missed) {
+        if std::mem::replace(state, State::Watching) != State::Watching {
             report(Report::Missed);
         }
         if wait_for(&[raw(stop), raw(&done)], INFINITE) == WAIT_OBJECT_0 {
-            return Ok(Ended::Stopped); // dropping the request cancels it
+            return Ok(()); // dropping the request cancels it
         }
         match request.finish() {
             Ok(0) => report(Report::Missed),
@@ -301,6 +288,7 @@ mod tests {
             let _ = send.send(r);
         })
         .unwrap();
+        assert_eq!(reports.recv_timeout(LONG).unwrap(), Report::Missed);
         let expect = |path: &str, kind| loop {
             let Report::Changed(changes) = reports.recv_timeout(LONG).unwrap() else {
                 panic!("changes were missed");
@@ -322,9 +310,17 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_folder_cannot_be_watched() {
+    fn a_folder_that_is_missing_is_watched_once_it_is_there() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(DirWatch::start(&dir.path().join("none"), |_| {}).is_err());
+        let folder = dir.path().join("later");
+        let (send, reports) = channel();
+        let _watch = DirWatch::start(&folder, move |r| {
+            let _ = send.send(r);
+        })
+        .unwrap();
+        assert_eq!(reports.recv_timeout(LONG).unwrap(), Report::Failed);
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(reports.recv_timeout(LONG).unwrap(), Report::Missed);
     }
 
     /// The buffer of the system is small on purpose: nobody takes the reports out meanwhile.
@@ -338,6 +334,7 @@ mod tests {
             let _ = may_go_on.recv(); // busy until the test ends or says so
         })
         .unwrap();
+        assert_eq!(reports.recv_timeout(LONG).unwrap(), Report::Missed); // it has begun
         let name = "n".repeat(200);
         for i in 0..1000 {
             std::fs::write(dir.path().join(format!("{name}{i}")), "").unwrap();

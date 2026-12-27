@@ -1,11 +1,12 @@
 //! Keeps the drive up to date while other devices change the vault: takes the reports of a watch on
-//! the ciphertext and has the directories they concern read again.
+//! the ciphertext and has the directories they concern read again. What is remembered is also read
+//! again without a report when its time has come, one directory after the other.
 use crate::lock;
 use crate::session::Session;
 use crate::view::StoredChange;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,10 @@ const GATHER: Duration = Duration::from_millis(200);
 /// who fills it, here or elsewhere, is not slowed down.
 const REST: u32 = 9;
 const LONGEST_REST: Duration = Duration::from_secs(10);
+/// The least time between two listings that are read again without a report.
+const BREATH: Duration = Duration::from_millis(50);
+/// How often to look whether a listing has expired, if none has.
+const LOOK: Duration = Duration::from_secs(1);
 /// More changes than this are not looked at one by one.
 const MAX_WAITING: usize = 50_000;
 
@@ -91,28 +96,45 @@ impl Drop for Refresher {
 fn run(shared: &Shared, session: &Session) {
     let mut due: HashSet<PathBuf> = HashSet::new();
     let mut resting: HashMap<PathBuf, Instant> = HashMap::new();
-    while let Some((changes, everything)) = next(shared, wait_time(&due, &resting)) {
+    let mut look = Instant::now() + LOOK;
+    loop {
+        let until_look = look.saturating_duration_since(Instant::now());
+        let limit = wait_time(&due, &resting).map_or(until_look, |t| t.min(until_look));
+        let Some((changes, everything)) = next(shared, limit) else {
+            return;
+        };
         // In small steps, so that locking the vault never has to wait for all of it.
-        let affected = session.with(|view| {
-            Ok(if everything {
-                view.forget_all()
-            } else {
-                view.affected(&changes)
-            })
-        });
-        due.extend(affected.unwrap_or_default());
+        if everything || !changes.is_empty() {
+            let affected = session.with(|view| {
+                Ok(if everything {
+                    view.forget_all()
+                } else {
+                    view.affected(&changes)
+                })
+            });
+            due.extend(affected.unwrap_or_default());
+        }
         let now = Instant::now();
         resting.retain(|_, until| *until > now);
-        let ready: Vec<_> = due
+        let mut ready: Vec<_> = due
             .iter()
             .filter(|dir| !resting.contains_key(*dir))
             .cloned()
             .collect();
+        if now >= look {
+            let is_known = |dir: &Path| due.contains(dir) || resting.contains_key(dir);
+            let expired = session.with(|view| Ok(view.expired(is_known)));
+            look = now + LOOK;
+            if let Ok(Some(dir)) = expired {
+                look = now; // there may be more; `REST` applies to all of them together
+                ready.push(dir);
+            }
+        }
         for dir in ready {
             if session.is_locked() || lock(&shared.waiting).ending {
                 return;
             }
-            due.remove(&dir);
+            let was_reported = due.remove(&dir);
             let started = Instant::now();
             let refreshed = session.with(|view| view.refresh(&dir));
             let mut rest = (started.elapsed() * REST).min(LONGEST_REST);
@@ -120,7 +142,11 @@ fn run(shared: &Shared, session: &Session) {
                 due.insert(dir.clone()); // still not known what changed
                 rest = LONGEST_REST;
             }
-            resting.insert(dir, Instant::now() + rest);
+            let now = Instant::now();
+            if !was_reported {
+                look = now + rest.max(BREATH);
+            }
+            resting.insert(dir, now + rest);
         }
         if session.is_locked() {
             return;
@@ -141,27 +167,19 @@ fn wait_time(due: &HashSet<PathBuf>, resting: &HashMap<PathBuf, Instant>) -> Opt
 }
 
 /// Waits for changes, at most `limit`, and gathers what comes right after them. `None` at the end.
-fn next(shared: &Shared, limit: Option<Duration>) -> Option<(Vec<StoredChange>, bool)> {
+fn next(shared: &Shared, limit: Duration) -> Option<(Vec<StoredChange>, bool)> {
     let idle = |w: &mut Waiting| !w.ending && !w.everything && w.changes.is_empty();
-    let mut waiting = lock(&shared.waiting);
-    waiting = match limit {
-        None => shared
-            .news
-            .wait_while(waiting, idle)
-            .unwrap_or_else(PoisonError::into_inner),
-        Some(limit) => {
-            shared
-                .news
-                .wait_timeout_while(waiting, limit, idle)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0
-        }
-    };
-    waiting = shared
+    let (mut waiting, timeout) = shared
         .news
-        .wait_timeout_while(waiting, GATHER, |w| !w.ending)
-        .unwrap_or_else(PoisonError::into_inner)
-        .0;
+        .wait_timeout_while(lock(&shared.waiting), limit, idle)
+        .unwrap_or_else(PoisonError::into_inner);
+    if !timeout.timed_out() {
+        waiting = shared
+            .news
+            .wait_timeout_while(waiting, GATHER, |w| !w.ending)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
     if waiting.ending {
         return None;
     }

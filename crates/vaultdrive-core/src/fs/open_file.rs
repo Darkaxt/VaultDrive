@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use zeroize::Zeroizing;
 
 pub const MAX_CACHED_CLEARTEXT_CHUNKS: usize = 5;
@@ -231,6 +231,8 @@ pub struct OpenCryptoFile {
     conflicted: bool,
     /// Another file took this one's name.
     replaced: bool,
+    /// When a read last made sure that this is still the file under its name.
+    looked: Option<Instant>,
     /// Another writer made the file shorter and that size was adopted.
     adopted_shrink: bool,
     /// The time of the last edit made here.
@@ -346,6 +348,7 @@ impl OpenCryptoFile {
             expected_size: ciphertext_size,
             conflicted: false,
             replaced: false,
+            looked: None,
             adopted_shrink: false,
             last_modified: None,
             time_baseline: None,
@@ -385,9 +388,11 @@ impl OpenCryptoFile {
             self.changed = false;
         }
     }
-    /// Somebody else put another file under this one's name. Reads go on; the next change is refused.
+    /// Somebody else put another file under this one's name, or deleted this one. The next change is
+    /// refused, and so is the next read once there is another file.
     pub fn detach_replaced(&mut self) {
         self.path = None;
+        self.looked = None;
         self.replaced = true;
     }
     /// The name to use in conflict events.
@@ -466,6 +471,7 @@ impl OpenCryptoFile {
     /// `CleartextFileChannel.readLocked`: returns 0 at or beyond EOF.
     pub fn read_at(&mut self, dst: &mut [u8], position: u64) -> io::Result<usize> {
         self.ensure_open()?;
+        self.refuse_to_read_if_replaced()?;
         let readable = self.readable_size()?;
         if position >= readable {
             return Ok(0);
@@ -723,15 +729,10 @@ impl OpenCryptoFile {
         if actual == self.expected_size {
             return Ok(());
         }
-        match cleartext_size_of(&self.cryptor, actual) {
-            Some(size) if !self.is_dirty() => {
-                self.adopted_shrink |= size < self.size;
-                self.size = size;
-                self.expected_size = actual;
-                self.chunks.clear();
-                Ok(())
-            }
-            _ => Err(self.conflict()),
+        if self.adopt_size(actual) {
+            Ok(())
+        } else {
+            Err(self.conflict())
         }
     }
 
@@ -917,6 +918,7 @@ fn ciphertext_position(cryptor: &Cryptor, index: u64) -> io::Result<u64> {
         .ok_or_else(|| super::invalid_input("file offset out of range"))
 }
 
+mod elsewhere;
 mod reads_ahead;
 mod revoked;
 mod runs;
@@ -926,6 +928,7 @@ mod tests;
 mod times;
 mod write_safety;
 
+pub use elsewhere::Place;
 pub use reads_ahead::ReadsAhead;
 
 /// The write guard: `CiphertextWriteGuardTest` of cryptofs 2.13, plus replaced files.

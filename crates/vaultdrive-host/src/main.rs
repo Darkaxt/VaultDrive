@@ -221,6 +221,8 @@ mod app {
     }
 
     /// Without a watch the drive still shows every change, only later.
+    const DELAYED: &str = "warning: changes from other devices show up with a delay";
+
     fn watch_changes(
         vault: &Path,
         session: &Arc<Session>,
@@ -230,16 +232,12 @@ mod app {
         let watch = DirWatch::start(&vault.join(DATA_DIR_NAME), move |report| match report {
             Report::Changed(changes) => reports.changed(changes),
             Report::Missed => reports.missed(),
-            Report::Failed => session.look_at_storage(),
+            Report::Failed => {
+                complain(DELAYED);
+                session.look_at_storage();
+            }
         });
-        watch
-            .inspect_err(|e| {
-                complain(&format!(
-                    "warning: changes from other devices show up with a delay ({})",
-                    e.kind()
-                ));
-            })
-            .ok()
+        watch.inspect_err(|_| complain(DELAYED)).ok()
     }
 
     fn wait_for_lock(mut input: Input, stop: &Sender<Stop>) {

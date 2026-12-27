@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
-use vaultdrive_core::fs::{CryptoFs, CryptoFsOptions, EventCollector};
+use vaultdrive_core::fs::{CryptoFs, CryptoFsOptions, EventCollector, OpenOptions};
 use vaultdrive_core::{open_vault_with_key, CleartextPath, Masterkey, Storage};
 use vaultdrive_host::changes::Refresher;
 use vaultdrive_host::dir_watch::{DirWatch, Report};
@@ -193,8 +193,226 @@ fn a_folder_that_was_replaced_shows_the_contents_of_the_new_one() {
     let other = open_fs(view.vault_path(), CryptoFsOptions::default());
     other.create_dir(&trip).unwrap();
     put(&other, "/shared/trip/second.txt", "2");
+    let Found::Node(folder) = view.find(&wide("/shared/trip")).unwrap() else {
+        panic!("missing");
+    };
+    let open = view.open_node(folder, false).unwrap();
+    told(&view);
     report(&view, &node.join("dir.c9r"), StoredKind::Modified);
+    let path = "\\shared\\trip".to_string();
+    let replaced = [
+        (path.clone(), ChangeKind::Removed),
+        (path, ChangeKind::Added),
+    ];
+    assert_eq!(told(&view), replaced);
     assert_eq!(names(&view, "/shared/trip"), ["second.txt"]);
+    // also for who had the first one open
+    let listing = view.list(&open.node()).unwrap();
+    assert_eq!(listing.items[0].name, wide("second.txt"));
+}
+
+/// Puts another file under the name, like a sync client.
+fn replace(other: &CryptoFs, path: &str, text: &str) -> PathBuf {
+    put(other, "/incoming", text);
+    let node = node_of(other, path);
+    std::fs::rename(node_of(other, "/incoming"), &node).unwrap();
+    node
+}
+
+fn open(view: &VaultView, path: &str) -> OpenNode {
+    let Found::Node(node) = view.find(&wide(path)).unwrap() else {
+        panic!("{path} is missing");
+    };
+    view.open_node(node, true).unwrap()
+}
+
+fn text(view: &VaultView, path: &str) -> String {
+    let (open, mut buf) = (open(view, path), [0u8; 100]);
+    let n = view.read(&open, &mut buf, 0).unwrap();
+    view.close(&open);
+    String::from_utf8(buf[..n].to_vec()).unwrap()
+}
+
+/// Neither before the report nor between it and reading the listing again.
+#[test]
+fn a_new_file_goes_into_the_folder_that_is_there_now() {
+    for is_reported in [false, true] {
+        let (_dir, other, view) = vault(LONG);
+        let trip = CleartextPath::parse("/shared/trip");
+        other.create_dir(&trip).unwrap();
+        assert!(names(&view, "/shared/trip").is_empty());
+        let node = node_of(&other, "/shared/trip");
+        std::fs::remove_dir_all(&node).unwrap();
+        let other = open_fs(view.vault_path(), CryptoFsOptions::default());
+        other.create_dir(&trip).unwrap();
+        if is_reported {
+            let path = node.join("dir.c9r");
+            let path = path.strip_prefix(view.vault_path().join("d")).unwrap();
+            let kind = StoredKind::Appeared;
+            view.affected(&[StoredChange {
+                path: path.to_path_buf(),
+                kind,
+            }]);
+        }
+        let new = view
+            .create_file(&wide("/shared/trip/new.txt"), true)
+            .unwrap();
+        view.write(&new, b"new", 0, false, false).unwrap();
+        view.cleanup(&new).unwrap();
+        view.close(&new);
+        let saved = other.read_file(&CleartextPath::parse("/shared/trip/new.txt"));
+        assert_eq!(saved.unwrap(), b"new", "reported: {is_reported}");
+    }
+}
+
+#[test]
+fn a_file_that_was_replaced_is_told_even_if_it_looks_the_same() {
+    let (_dir, other, view) = vault(LONG);
+    let old = CleartextPath::parse("/shared/old.txt");
+    let time = SystemTime::now() - Duration::from_secs(100);
+    other.set_times(&old, Some(time), None).unwrap();
+    names(&view, "/shared");
+    let reader = open(&view, "/shared/old.txt");
+    assert_eq!(view.read(&reader, &mut [0; 9], 0).unwrap(), 3);
+    let node = replace(&other, "/shared/old.txt", "new");
+    let stored = std::fs::File::options().write(true).open(&node).unwrap();
+    stored.set_modified(time).unwrap();
+    drop(stored);
+    report(&view, &node, StoredKind::Gone);
+    report(&view, &node, StoredKind::Appeared);
+    let changed = ("\\shared\\old.txt".to_string(), ChangeKind::Modified);
+    assert_eq!(told(&view)[0], changed);
+    std::thread::sleep(Duration::from_millis(150)); // until a read looks again
+    assert!(view.read(&reader, &mut [0; 9], 0).is_err());
+    view.close(&reader);
+    assert_eq!(text(&view, "/shared/old.txt"), "new");
+}
+
+#[test]
+fn who_opens_a_replaced_file_gets_the_new_one_while_somebody_reads_the_old() {
+    let (_dir, other, view) = vault(LONG);
+    let reader = open(&view, "/shared/old.txt");
+    assert_eq!(view.read(&reader, &mut [0; 9], 0).unwrap(), 3);
+    replace(&other, "/shared/old.txt", "a longer one");
+    let second = open(&view, "/shared/old.txt");
+    assert_eq!(view.file_info(&second).unwrap().size, 12);
+    view.close(&second);
+    assert_eq!(text(&view, "/shared/old.txt"), "a longer one");
+    view.close(&reader);
+}
+
+/// Both write at the end of the same stored file.
+#[test]
+fn what_another_device_appended_survives_appending_and_resizing_here() {
+    let (_dir, other, view) = vault(LONG);
+    let extend = |text: &[u8]| {
+        let path = CleartextPath::parse("/shared/old.txt");
+        let file = other.open_file(&path, OpenOptions::read_write()).unwrap();
+        file.write_all_at(text, file.size()).unwrap();
+        file.close().unwrap();
+    };
+    let open = open(&view, "/shared/old.txt");
+    assert_eq!(view.write(&open, b"", 0, false, false).unwrap(), 0);
+    extend(b"+theirs");
+    assert_eq!(view.write(&open, b"+mine", 0, true, false).unwrap(), 5);
+    view.cleanup(&open).unwrap();
+    assert_eq!(text(&view, "/shared/old.txt"), "old+theirs+mine");
+    extend(b"+more");
+    view.set_file_size(&open, 22, false).unwrap();
+    view.cleanup(&open).unwrap();
+    view.close(&open);
+    assert_eq!(text(&view, "/shared/old.txt"), "old+theirs+mine+more\0\0");
+}
+
+/// The links in the folder lead somewhere else from its new place.
+#[test]
+fn a_folder_that_moved_elsewhere_is_read_again_with_everything_below_it() {
+    let (_dir, other, view) = vault(LONG);
+    for dir in ["/left", "/right", "/left/sub"] {
+        other.create_dir(&CleartextPath::parse(dir)).unwrap();
+    }
+    put(&other, "/left/t.txt", "left");
+    put(&other, "/right/t.txt", "right");
+    let link = CleartextPath::parse("/left/sub/link");
+    other.create_symlink(&link, "../t.txt").unwrap();
+    assert_eq!(text(&view, "/left/sub/link"), "left");
+    names(&view, "/right");
+    let opened = open(&view, "/left/sub");
+    let from = node_of(&other, "/left/sub");
+    let new = CleartextPath::parse("/right/sub");
+    let old = CleartextPath::parse("/left/sub");
+    other.rename(&old, &new, false).unwrap();
+    report(&view, &from, StoredKind::Gone);
+    report(&view, &node_of(&other, "/right/sub"), StoredKind::Appeared);
+    assert_eq!(names(&view, "/right/sub"), ["link"]);
+    assert_eq!(text(&view, "/right/sub/link"), "right");
+    assert!(names(&view, "/left") == ["t.txt"]);
+    assert!(view.list(&opened.node()).is_err(), "gone from there");
+}
+
+/// Nobody has to come twice to be told everything.
+#[test]
+fn a_flood_of_changes_is_told_completely_and_in_order() {
+    const MANY: usize = 20_001;
+    let (_dir, other, view) = vault(LONG);
+    names(&view, "/shared");
+    let shared = CleartextPath::parse("/shared");
+    let content = other.mapper().ciphertext_dir(&shared).unwrap();
+    let empty = {
+        put(&other, "/empty", "");
+        std::fs::read(node_of(&other, "/empty")).unwrap()
+    };
+    for i in 0..MANY {
+        let node = other.mapper().ciphertext_file_path_in(
+            &content.path,
+            &content.dir_id,
+            &format!("{i:05}"),
+        );
+        std::fs::write(node.raw_path(), &empty).unwrap();
+    }
+    let first = node_of(&other, "/shared/00000");
+    report(&view, &first, StoredKind::Appeared);
+    let old = node_of(&other, "/shared/old.txt");
+    std::fs::remove_file(&old).unwrap();
+    report(&view, &old, StoredKind::Gone);
+    let told = told(&view);
+    assert_eq!(told.len(), MANY + 1);
+    assert!(told[..MANY]
+        .iter()
+        .all(|(_, kind)| *kind == ChangeKind::Added));
+    assert_eq!(told[MANY].1, ChangeKind::Removed);
+}
+
+/// A drive nobody looks at, on a storage that reports nothing.
+#[test]
+fn changes_nobody_reports_are_found_by_themselves() {
+    let (_dir, other, view) = vault(Duration::from_millis(100));
+    names(&view, "/shared");
+    let path = CleartextPath::parse("/shared/trip");
+    other.create_dir(&path).unwrap();
+    let content = other.mapper().ciphertext_dir(&path).unwrap().path;
+    let away = view.vault_path().join("away");
+    std::fs::rename(&content, &away).unwrap();
+    let session = Arc::new(Session::new(view));
+    let _refresher = Refresher::start(session.clone());
+    let mut all = Vec::new();
+    let mut wait_for = |path: &str| {
+        let until = Instant::now() + PATIENCE;
+        while !all
+            .iter()
+            .any(|(p, k)| p == path && *k == ChangeKind::Added)
+        {
+            assert!(Instant::now() < until, "{path}: {all:?}");
+            std::thread::sleep(Duration::from_millis(20));
+            all.extend(session.with(|view| Ok(told(view))).unwrap());
+        }
+        all.iter().any(|(p, _)| p == "\\shared\\trip")
+    };
+    put(&other, "/shared/new.txt", "new");
+    assert!(!wait_for("\\shared\\new.txt"), "not complete yet");
+    std::fs::rename(&away, &content).unwrap();
+    assert!(wait_for("\\shared\\trip"));
+    assert!(session.lock(PATIENCE).keys_gone);
 }
 
 /// The sync client puts the file of the phone beside the one that is open here.
@@ -232,17 +450,8 @@ fn a_file_the_phone_stores_under_an_open_name_is_kept_beside_it() {
         view.write(&open, b"HERE", 0, false, false).unwrap();
         view.cleanup(&open).unwrap();
         view.close(&open);
-        let text = |path: String| {
-            let Found::Node(node) = view.find(&wide(&path)).unwrap() else {
-                panic!("{path} is missing");
-            };
-            let (open, mut buf) = (OpenNode::from(node), [0u8; 100]);
-            let n = view.read(&open, &mut buf, 0).unwrap();
-            view.close(&open);
-            String::from_utf8(buf[..n].to_vec()).unwrap()
-        };
-        assert_eq!(text(path), "HERE");
-        assert_eq!(text(format!("/shared/{kept}")), "from the phone");
+        assert_eq!(text(&view, &path), "HERE");
+        assert_eq!(text(&view, &format!("/shared/{kept}")), "from the phone");
     }
 }
 

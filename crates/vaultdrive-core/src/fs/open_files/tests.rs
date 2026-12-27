@@ -286,8 +286,7 @@ fn a_replaced_file_leaves_the_registry_and_its_old_handles_cannot_write() {
     let mut buf = [0u8; 3];
     new.read_exact_at(&mut buf, 0).unwrap();
     assert_eq!(&buf, b"new");
-    old.read_exact_at(&mut buf, 0).unwrap();
-    assert_eq!(&buf, b"old");
+    assert!(old.read_at(&mut buf, 0).is_err());
     assert!(old.write_at(b"x", 0).is_err());
     old.close().unwrap_err();
     assert_eq!(files.len(), 1, "closing the old handle keeps the new entry");

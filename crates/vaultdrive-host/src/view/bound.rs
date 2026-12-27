@@ -11,11 +11,11 @@ use std::sync::{Arc, Weak};
 use vaultdrive_core::CleartextPath;
 
 impl VaultView {
-    /// Opens a node. If it is `to_change`, all changes are for the file that has the name now, and
-    /// refused if that is no longer the one.
-    pub fn open_node(&self, node: Node, to_change: bool) -> io::Result<OpenNode> {
+    /// Opens a node. If it is `to_use`, everything read or changed is of the file that has the name now,
+    /// and refused if that is no longer the one.
+    pub fn open_node(&self, node: Node, to_use: bool) -> io::Result<OpenNode> {
         let node = match &node.item {
-            Some(item) if to_change => Node {
+            Some(item) if to_use => Node {
                 item: Some(Arc::new(self.identified(item)?)),
                 ..node
             },
@@ -37,10 +37,14 @@ impl VaultView {
 
     fn identified(&self, item: &Item) -> io::Result<Item> {
         let mut item = item.clone();
-        item.entry.identity = self.fs.identity_of(&item.entry)?;
-        if let Some((target, _)) = &mut item.target {
-            // One that cannot be reached is refused when it is written, not when the link goes.
-            target.identity = self.fs.identity_of(target).ok().flatten();
+        self.fs.bind(&mut item.entry)?;
+        if item.link.is_none() {
+            item.attributes = item.entry.attributes.clone();
+        } else if let Some((target, _)) = &mut item.target {
+            // One that cannot be reached is refused when it is used, not when the link goes.
+            if self.fs.bind(target).is_ok() {
+                item.attributes = target.attributes.clone();
+            }
         }
         Ok(item)
     }
