@@ -83,6 +83,8 @@ mod app {
     const ENDED_BY_FORCE: u8 = 7;
     /// How long taking the drive down may last once the keys are gone.
     const UNMOUNT_PATIENCE: Duration = Duration::from_secs(5);
+    /// How long the drive waits for what other devices say.
+    const FIRST_LOOK: Duration = Duration::from_secs(3);
 
     // Not `println!`, which panics if nobody listens any more: the drive must still be taken down.
     fn say(line: &str) {
@@ -99,6 +101,8 @@ mod app {
             drive,
             read_only,
         } = Args::parse().command;
+        // Files are known by their whole path.
+        let vault = std::path::absolute(&vault).unwrap_or(vault);
         match mount(&vault, &drive, read_only) {
             Ok(code) => ExitCode::from(code),
             Err(Failure(code, message)) => {
@@ -169,6 +173,8 @@ mod app {
         let refresher = Refresher::start(session.clone());
         let changes = watch_changes(vault, &session, &refresher);
         let announcer = Announcer::start(session.clone());
+        // Before anybody can write: what other devices have open is not open for writing here.
+        refresher.wait_for_first_look(FIRST_LOOK);
 
         let mount = Mount::new(session.clone(), drive)
             .map_err(|e| Failure(MOUNT_FAILED, format!("cannot mount {drive}: {e}")))?;

@@ -8,6 +8,7 @@ use super::CryptoFs;
 use crate::constants::{BEACON_DIR_NAME, BEACON_FILE_SUFFIX};
 use crate::crypto::stream::{DecryptingReader, EncryptingWriter};
 use crate::fs::invalid_data;
+use crate::storage::Mark;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,17 @@ const VERSION: u32 = 1;
 /// More than any device writes.
 const MAX_SIZE: usize = 4 * 1024 * 1024;
 
+/// Something that was changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub number: u64,
+    /// A node, or a content directory for anything in it, or empty for anything at all.
+    pub place: String,
+    /// How to see that the contents of the node have arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<Mark>,
+}
+
 /// What one device says. Paths are those of the ciphertext, relative to `d` and with `/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Beacon {
@@ -25,7 +37,7 @@ pub struct Beacon {
     pub version: u32,
     /// Another one each time a vault is unlocked.
     pub id: String,
-    /// Grows each time this is written.
+    /// Grows each time this is written, from 1.
     pub beat: u64,
     /// Milliseconds since 1970, by the clock of the device.
     pub written: u64,
@@ -33,11 +45,23 @@ pub struct Beacon {
     pub ended: bool,
     /// Changes with lower numbers may be missing from `changes`.
     pub since: u64,
-    /// What was changed, each with its number: a node, or a content directory for anything in it, or
-    /// an empty path for anything at all.
-    pub changes: Vec<(u64, String)>,
-    /// Nodes that are open for writing.
+    /// The number of the last change there was, from 1.
+    pub last: u64,
+    /// By number.
+    pub changes: Vec<Change>,
+    /// Nodes that are open for writing, or content directories with such nodes.
     pub open: Vec<String>,
+}
+
+impl Beacon {
+    /// Whether no device would write that. Nothing of it may be believed then.
+    fn is_inconsistent(&self) -> bool {
+        let numbers = || self.changes.iter().map(|c| c.number);
+        self.beat == 0
+            || self.since > self.last.saturating_add(1)
+            || numbers().any(|n| n == 0 || n < self.since || n > self.last)
+            || numbers().zip(numbers().skip(1)).any(|(a, b)| a >= b)
+    }
 }
 
 /// A beacon as it is found, without looking into it.
@@ -101,7 +125,7 @@ impl CryptoFs {
         DecryptingReader::new(sealed.as_slice(), &self.cryptor).read_to_end(&mut text)?;
         let beacon: Beacon =
             serde_json::from_slice(&text).map_err(|_| invalid_data("not a beacon"))?;
-        if beacon.version != VERSION || beacon.id != id {
+        if beacon.version != VERSION || beacon.id != id || beacon.is_inconsistent() {
             return Err(invalid_data("another beacon"));
         }
         Ok(beacon)
@@ -134,5 +158,53 @@ impl CryptoFs {
     pub fn remove_beacon(&self, id: &str) -> io::Result<()> {
         self.assert_writable()?;
         self.storage.remove_file(self.beacon_path(id)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn beacon(since: u64, last: u64, numbers: &[u64]) -> Beacon {
+        let change = |number: &u64| Change {
+            number: *number,
+            place: String::new(),
+            mark: None,
+        };
+        Beacon {
+            beat: 1,
+            since,
+            last,
+            changes: numbers.iter().map(change).collect(),
+            ..Beacon::default()
+        }
+    }
+
+    #[test]
+    fn numbers_that_cannot_be_are_noticed() {
+        for good in [
+            beacon(0, 0, &[]),
+            beacon(0, 3, &[1, 3]),
+            beacon(4, 3, &[]),
+            beacon(3, 3, &[3]),
+            beacon(u64::MAX, u64::MAX, &[]),
+        ] {
+            assert!(!good.is_inconsistent(), "{good:?}");
+        }
+        let never = Beacon {
+            beat: 0,
+            ..beacon(0, 0, &[])
+        };
+        for bad in [
+            never,
+            beacon(5, 3, &[]),
+            beacon(0, 1, &[2]),
+            beacon(2, 3, &[1]),
+            beacon(0, 3, &[0]),
+            beacon(0, 3, &[2, 2]),
+            beacon(0, 3, &[3, 1]),
+        ] {
+            assert!(bad.is_inconsistent(), "{bad:?}");
+        }
     }
 }

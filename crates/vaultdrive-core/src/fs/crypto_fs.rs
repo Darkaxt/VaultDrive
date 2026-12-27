@@ -15,6 +15,7 @@ use super::unpublished::Unpublished;
 use super::write_list::{noop_write_list, WriteList};
 use crate::constants::{DATA_DIR_NAME, DIR_ID_BACKUP_FILE_NAME};
 use crate::crypto::rng::{OsRng, Rng};
+use crate::storage::recording::{Recorder, Recording};
 use crate::storage::{staged_path, FileTimes, OpenFlags, Storage};
 use crate::vault::open::OpenedVault;
 use crate::{Cryptor, VaultConfig};
@@ -26,12 +27,14 @@ use std::time::SystemTime;
 use replace::Destination;
 
 mod beacon;
+mod changes;
 mod delete;
 mod links;
 mod nodes;
 mod replace;
 
-pub use beacon::{new_beacon_id, Beacon, BeaconFile};
+pub use beacon::{new_beacon_id, Beacon, BeaconFile, Change};
+pub use changes::{is_node_name, OwnChanges};
 pub use links::LinkEnd;
 
 /// `CryptoFileSystemProperties.DEFAULT_MAX_CLEARTEXT_NAME_LENGTH`
@@ -78,6 +81,8 @@ pub struct CryptoFs {
     stats: Arc<CryptoFsStats>,
     options: CryptoFsOptions,
     outstanding: Arc<Outstanding>,
+    /// What was changed below `d`.
+    recorder: Arc<Recorder>,
     /// RNG for `dirid.c9r` backups (file content uses the per-file RNG from `open_files`).
     rng: Mutex<Box<dyn Rng + Send>>,
 }
@@ -125,6 +130,11 @@ impl CryptoFs {
             masterkey,
         } = vault;
         drop(masterkey);
+        let recorder = Arc::new(Recorder::new(path.join(DATA_DIR_NAME)));
+        let storage = Storage::new(Recording {
+            below: storage,
+            recorder: recorder.clone(),
+        });
         let cryptor = Arc::new(cryptor);
         let stats = Arc::new(CryptoFsStats::default());
         let dir_ids = Arc::new(DirIdLoader::new(storage.clone(), options.events.clone()));
@@ -166,6 +176,7 @@ impl CryptoFs {
             stats,
             options,
             outstanding,
+            recorder,
             rng: Mutex::new(rng),
         }
     }

@@ -5,6 +5,7 @@ use super::{Directory, Found, Item, LinkTarget, Node, OpenNode, VaultView, SEPAR
 use crate::lock;
 use crate::names::{fold, is_representable};
 use std::io;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
@@ -122,6 +123,7 @@ impl VaultView {
             parent,
             is_gone: false,
         });
+        open.is_admitted.store(true, Ordering::Relaxed); // nobody else has it
         self.attach_handle(&open, handle)?;
         Ok(open)
     }
@@ -142,7 +144,6 @@ impl VaultView {
             .fs
             .create_dir_in(parent.content(), &parent.path, &name)?;
         self.note_own(&entry);
-        self.announce(&entry.ciphertext_path);
         let item = Arc::new(Item {
             name: wide_name,
             aliased: false,
@@ -172,6 +173,7 @@ impl VaultView {
     ) -> io::Result<usize> {
         self.assert_writable()?;
         self.assert_modifiable(open)?;
+        self.admit(open)?;
         let handle = self.writable_file(open)?;
         let place = match (write_to_eof, constrained_io) {
             (true, true) => return Ok(0),
@@ -194,6 +196,7 @@ impl VaultView {
     ) -> io::Result<()> {
         self.assert_writable()?;
         self.assert_modifiable(open)?;
+        self.admit(open)?;
         let handle = self.writable_file(open)?;
         if !allocation_only {
             handle.set_size(new_size)?;
@@ -251,7 +254,6 @@ impl VaultView {
             Some(file) => file.set_times(FileTimes { modified, accessed })?,
             None => self.fs.set_entry_times(target, modified, accessed)?,
         }
-        self.announce(&target.ciphertext_path);
         let mut attributes = self.file_info(open)?;
         attributes.modified = modified.or(attributes.modified);
         attributes.accessed = accessed.or(attributes.accessed);
@@ -300,9 +302,7 @@ impl VaultView {
                     });
                 }
             }
-            let saved = handle.cleanup();
-            self.announce_written(&handle);
-            saved.inspect_err(|_| {
+            handle.cleanup().inspect_err(|_| {
                 self.invalidate_dir(&open.node().parent.content().path);
             })?;
             let after = handle.current_path();
@@ -327,6 +327,9 @@ impl VaultView {
         let Some(item) = &node.item else {
             return Err(denied("cannot delete root"));
         };
+        if !item.is_directory() {
+            self.refuse_if_in_use(&item.entry.ciphertext_path)?; // since it was allowed
+        }
         // Through a link the open file is the target, and it is the link that goes.
         let handle = match item.link {
             None => self.open_handle(open),
@@ -349,7 +352,6 @@ impl VaultView {
         drop(handle);
         self.close(open);
         deleted?;
-        self.announce(&item.entry.ciphertext_path);
         let parent = node.parent.content();
         match self
             .fs
@@ -399,7 +401,6 @@ impl VaultView {
         let same_parent = node.parent.content().path == dst_parent.content().path;
         let same_folded = same_parent && fold(&src_item.entry.cleartext_name) == fold(&dst_name);
         let wide_dst: Vec<u16> = dst_name.encode_utf16().collect();
-        self.note_own_gone(&src_item.entry.ciphertext_path);
         let mut stored = src_item.entry.clone();
         stored.ciphertext_path = self
             .fs
@@ -411,6 +412,10 @@ impl VaultView {
             )
             .raw_path()
             .to_path_buf();
+        if !src_item.is_directory() {
+            self.refuse_if_in_use(&stored.ciphertext_path)?; // also what is not listed here yet
+        }
+        self.note_own_gone(&src_item.entry.ciphertext_path);
         if stored.identity.is_some() {
             self.note_own(&stored); // before anybody can report it
         }
@@ -448,7 +453,6 @@ impl VaultView {
             }
             self.refuse_if_in_use(&existing.entry.ciphertext_path)?;
             self.replace_file(&node, src_item, &dst_parent, &existing, &dst_name)?;
-            self.announce(&existing.entry.ciphertext_path);
         } else {
             self.fs.rename_entry(
                 node.parent.content(),
@@ -463,8 +467,6 @@ impl VaultView {
         }
 
         self.note_own(&stored);
-        self.announce(&src_item.entry.ciphertext_path);
-        self.announce(&stored.ciphertext_path);
         self.set_way(&stored, &dst_parent);
         if simple_move {
             self.listing_remove(&node.parent.content().path, &src_item.name);

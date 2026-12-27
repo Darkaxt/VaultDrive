@@ -7,6 +7,7 @@
 //! apart without them stays in force.
 use super::{Node, OpenNode, VaultView};
 use crate::lock;
+use pending::{Pending, LOOKS};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vaultdrive_core::constants::DATA_DIR_NAME;
-use vaultdrive_core::fs::{new_beacon_id, Beacon, FileHandle, FilesystemEvent};
+use vaultdrive_core::fs::{is_node_name, new_beacon_id, Beacon, Change, FilesystemEvent};
+use vaultdrive_core::storage::{Contents, Mark};
+
+mod pending;
 
 /// How long a device is believed to have files open after its last word (as in cryptofs).
 const STALE: Duration = Duration::from_secs(600);
@@ -29,9 +33,10 @@ const MENTIONED: Duration = Duration::from_secs(900);
 /// More nodes than this are summed up by their content directories, and more of those as anything.
 const MAX_NODES: usize = 200;
 const MAX_PLACES: usize = 2000;
-/// For how long a node another device changed is not taken for what was put there from here: the
-/// change itself may arrive after the beacon.
-const EXPECTED: Duration = Duration::from_secs(3600);
+/// More open files than this are summed up by their content directories.
+const MAX_OPEN: usize = 5000;
+/// How often one that cannot be read is tried again soon.
+const TRIES: u32 = 3;
 /// A beacon nobody wrote to for this long is not read when the vault was just opened.
 const OLD: Duration = Duration::from_secs(24 * 3600);
 /// And one like this is removed. Its device writes a new one when it has something to say.
@@ -45,8 +50,7 @@ pub(super) struct Beacons {
     sending: Mutex<()>,
     others: Mutex<HashMap<String, Other>>,
     looked: AtomicBool,
-    /// Nodes other devices changed, and when that was heard.
-    expected: Mutex<HashMap<PathBuf, Instant>>,
+    pending: Pending,
     /// What is open for writing here, and since when.
     held: Mutex<Vec<(Weak<Mutex<Node>>, Instant)>>,
 }
@@ -59,7 +63,7 @@ struct Own {
     last: u64,
     since: u64,
     /// By place. A later change of the same place replaces an earlier one.
-    changes: HashMap<String, (u64, Instant)>,
+    changes: HashMap<String, Noted>,
     /// How many of them are nodes, at most.
     nodes: usize,
     /// What the beacon in the vault says; `None` if there is none.
@@ -68,20 +72,43 @@ struct Own {
     ended: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Noted {
+    number: u64,
+    when: Instant,
+    mark: Option<Mark>,
+}
+
 /// What another device said last.
 #[derive(Debug, Default)]
 struct Other {
+    /// `None` if the beacon has to be read whatever it looks like.
     seen: Option<(u64, Option<SystemTime>)>,
+    /// It can be read. One that is damaged or gone locks nothing, until it is there again.
+    is_there: bool,
+    failed: u32,
     beat: u64,
+    ended: bool,
     /// The number of the last change that is known.
     last: u64,
     open: HashSet<String>,
     /// `open` counts until then.
     until: Option<Instant>,
+    /// By how much its clock is ahead of ours, at least, in milliseconds.
+    ahead: i64,
+}
+
+/// What follows from the beacons of the others.
+#[derive(Debug, Default)]
+pub struct Look {
+    /// The content directories to [`refresh`](VaultView::refresh).
+    pub affected: HashSet<PathBuf>,
+    /// One could not be read and may be half written: look again soon.
+    pub is_unsettled: bool,
 }
 
 /// Where something changed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Place {
     Node(PathBuf),
     Content(PathBuf),
@@ -96,15 +123,24 @@ impl Beacons {
             sending: Mutex::default(),
             others: Mutex::default(),
             looked: AtomicBool::new(false),
-            expected: Mutex::default(),
+            pending: Pending::default(),
             held: Mutex::default(),
         }
     }
 
-    fn note(&self, place: String) {
+    fn note(&self, place: String, contents: Contents) {
         let mut own = lock(&self.own);
         own.last += 1;
-        let change = (own.last, Instant::now());
+        let known = own.changes.get(&place);
+        let change = Noted {
+            number: own.last,
+            when: Instant::now(),
+            mark: match contents {
+                Contents::Same => known.and_then(|k| k.mark),
+                Contents::Unmarked => None,
+                Contents::Marked(mark) => Some(mark),
+            },
+        };
         let is_node = is_node(&place);
         if own.changes.insert(place, change).is_none() && is_node {
             own.nodes += 1;
@@ -142,15 +178,20 @@ impl Beacons {
         let mut changes: Vec<_> = own
             .changes
             .iter()
-            .map(|(place, (number, _))| (*number, place.clone()))
+            .map(|(place, noted)| Change {
+                number: noted.number,
+                place: place.clone(),
+                mark: noted.mark,
+            })
             .collect();
-        changes.sort_unstable();
+        changes.sort_unstable_by_key(|c| c.number);
         Some(Beacon {
             id: self.id.clone(),
             beat: own.beat,
             written: milliseconds(SystemTime::now()),
             ended: ending,
             since: own.since,
+            last: own.last,
             changes,
             open,
             ..Beacon::default()
@@ -158,36 +199,44 @@ impl Beacons {
     }
 
     /// Takes in what another device says and returns what it changed since it was last heard.
-    fn hear(&self, beacon: Beacon, seen: (u64, Option<SystemTime>)) -> Vec<String> {
+    fn hear(&self, beacon: Beacon, seen: (u64, Option<SystemTime>)) -> Vec<Change> {
         let mut others = lock(&self.others);
         let other = others.entry(beacon.id).or_default();
         other.seen = Some(seen);
-        if beacon.beat <= other.beat {
+        other.failed = 0;
+        if beacon.beat < other.beat {
             return Vec::new(); // an older one came back
         }
-        // Only the first time is its clock asked: that may be wrong, and ours tells how long it has
-        // been silent since.
-        let age = if other.beat == 0 {
-            milliseconds(SystemTime::now()).saturating_sub(beacon.written)
-        } else {
-            0
-        };
+        other.is_there = true;
+        if beacon.beat == other.beat {
+            return Vec::new(); // what it said still counts, for as long as it did
+        }
+        // How long ago it was written, by our clock. That of the other one may be ahead, but nothing is
+        // heard before it is said.
+        let now = i64::try_from(milliseconds(SystemTime::now())).unwrap_or(i64::MAX);
+        let written = i64::try_from(beacon.written).unwrap_or(i64::MAX);
+        let lag = now.saturating_sub(written);
+        other.ahead = other.ahead.max(lag.saturating_neg());
+        let age = u64::try_from(lag.saturating_add(other.ahead)).unwrap_or(0);
         let rest = STALE.saturating_sub(Duration::from_millis(age));
         other.until = Instant::now()
             .checked_add(rest)
             .filter(|_| !beacon.ended && !rest.is_zero());
+        other.ended = beacon.ended;
         other.open = beacon.open.into_iter().collect();
         other.beat = beacon.beat;
-        let known = std::mem::replace(&mut other.last, 0);
-        let newest = beacon.changes.iter().map(|(number, _)| *number).max();
-        other.last = known
-            .max(newest.unwrap_or(0))
-            .max(beacon.since.saturating_sub(1));
-        if beacon.since > known + 1 {
-            return vec![String::new()]; // some are not mentioned any more
+        let known = other.last;
+        other.last = known.max(beacon.last);
+        if beacon.since > known.saturating_add(1) {
+            return vec![Change {
+                number: beacon.last,
+                place: String::new(), // some are not mentioned any more
+                mark: None,
+            }];
         }
-        let is_new = |(number, place)| (number > known).then_some(place);
-        beacon.changes.into_iter().filter_map(is_new).collect()
+        let mut changes = beacon.changes;
+        changes.retain(|c| c.number > known);
+        changes
     }
 
     /// The device that has `place` open for writing; of several the first by id.
@@ -195,23 +244,23 @@ impl Beacons {
         let now = Instant::now();
         lock(&self.others)
             .iter()
-            .filter(|(_, o)| o.until.is_some_and(|until| now < until) && o.open.contains(place))
+            .filter(|(_, o)| {
+                o.is_there
+                    && o.until.is_some_and(|until| now < until)
+                    && (o.open.contains(place) || o.open.contains(content_of(place)))
+            })
             .map(|(id, _)| id.clone())
             .min()
     }
 
-    fn expect(&self, node: &Path) {
-        let mut expected = lock(&self.expected);
-        if expected.len() == expected.capacity() {
-            expected.retain(|_, heard| heard.elapsed() < EXPECTED);
-        }
-        expected.insert(node.to_path_buf(), Instant::now());
-    }
-
-    pub(super) fn is_expected(&self, node: &Path) -> bool {
-        lock(&self.expected)
-            .get(node)
-            .is_some_and(|heard| heard.elapsed() < EXPECTED)
+    /// Notes that the beacon `id` is not there or cannot be read. Returns how often that was so.
+    fn lost(&self, id: &str) -> u32 {
+        let mut others = lock(&self.others);
+        let other = others.entry(id.to_string()).or_default();
+        other.is_there = false;
+        other.seen = None;
+        other.failed = other.failed.saturating_add(1);
+        other.failed
     }
 
     fn held(&self) -> Vec<(Arc<Mutex<Node>>, Instant)> {
@@ -225,10 +274,16 @@ impl Beacons {
 
 impl Own {
     fn sum_up(&mut self) {
-        let mut changes: HashMap<String, (u64, Instant)> = HashMap::new();
-        let mut add = |place: String, change: (u64, Instant)| {
+        let mut changes: HashMap<String, Noted> = HashMap::new();
+        let mut add = |place: String, change: Noted| {
+            let change = Noted {
+                mark: None,
+                ..change
+            };
             let known = changes.entry(place).or_insert(change);
-            *known = (*known).max(change);
+            if known.number < change.number {
+                *known = change;
+            }
         };
         for (place, change) in self.changes.drain() {
             match place.rsplit_once('/') {
@@ -237,7 +292,7 @@ impl Own {
             }
         }
         if changes.len() > MAX_PLACES {
-            let newest = changes.values().max().copied();
+            let newest = changes.values().max_by_key(|c| c.number).copied();
             changes = newest.map(|c| (String::new(), c)).into_iter().collect();
         }
         self.changes = changes;
@@ -246,10 +301,10 @@ impl Own {
 
     fn forget_old(&mut self, now: Instant) {
         let mut since = self.since;
-        self.changes.retain(|_, (number, when)| {
-            let is_recent = now.saturating_duration_since(*when) < MENTIONED;
+        self.changes.retain(|_, noted| {
+            let is_recent = now.saturating_duration_since(noted.when) < MENTIONED;
             if !is_recent {
-                since = since.max(*number + 1);
+                since = since.max(noted.number + 1);
             }
             is_recent
         });
@@ -259,6 +314,11 @@ impl Own {
 
 fn is_node(place: &str) -> bool {
     place.matches('/').count() == 2
+}
+
+/// The content directory of a node, as beacons call it.
+fn content_of(node: &str) -> &str {
+    node.rsplit_once('/').map_or("", |(content, _)| content)
 }
 
 fn milliseconds(time: SystemTime) -> u64 {
@@ -276,9 +336,17 @@ impl VaultView {
     /// `path` of the ciphertext, or the node it is a part of, as beacons call it.
     fn place_of(&self, path: &Path) -> Option<String> {
         let data = self.fs.vault_path().join(DATA_DIR_NAME);
-        let parts: Option<Vec<&str>> = path
-            .strip_prefix(data)
-            .ok()?
+        // One of them may be relative.
+        let (whole_path, whole_data);
+        let relative = match path.strip_prefix(&data) {
+            Ok(relative) => relative,
+            Err(_) => {
+                whole_path = std::path::absolute(path).ok()?;
+                whole_data = std::path::absolute(&data).ok()?;
+                whole_path.strip_prefix(&whole_data).ok()?
+            }
+        };
+        let parts: Option<Vec<&str>> = relative
             .components()
             .take(3)
             .map(|part| part.as_os_str().to_str())
@@ -304,26 +372,22 @@ impl VaultView {
         }
         match parts[..] {
             [_, _] => Some(Place::Content(path)),
-            [_, _, node] if super::elsewhere::is_node_name(node) => Some(Place::Node(path)),
+            [_, _, node] if is_node_name(node) => Some(Place::Node(path)),
             _ => None,
         }
     }
 
-    /// The other devices are to know that something was done here to what is stored at `path`.
-    pub(super) fn announce(&self, path: &Path) {
-        if self.fs.is_read_only() {
-            return;
+    /// Takes over what was changed on the storage from here, for the other devices to be told.
+    fn note_changes(&self) {
+        let changes = self.fs.take_own_changes();
+        if changes.everything {
+            self.beacons.note(String::new(), Contents::Unmarked);
         }
-        if let Some(place) = self.place_of(path) {
-            self.beacons.note(place);
-        }
-    }
-
-    /// The same if anything of `file` was written since it was last asked.
-    pub(super) fn announce_written(&self, file: &FileHandle) {
-        if file.take_written() {
-            if let Some(path) = file.current_path() {
-                self.announce(&path);
+        let now = Instant::now();
+        for (node, contents) in changes.nodes {
+            self.beacons.pending.changed_here(&node, now);
+            if let Some(place) = self.place_of(&node) {
+                self.beacons.note(place, contents);
             }
         }
     }
@@ -343,30 +407,26 @@ impl VaultView {
             return Ok(());
         }
         let _sending = lock(&self.beacons.sending);
+        self.note_changes();
         let mut open = Vec::new();
         if !ending {
-            // What was written to a file that stays open for long.
-            let files: Vec<_> = lock(&self.open).files.values().cloned().collect();
-            for file in files {
-                if file.has_written() {
-                    self.announce_written(&file);
-                }
-            }
             for (node, since) in self.beacons.held() {
                 if now.saturating_duration_since(since) >= BRIEF {
                     open.extend(used_file(&lock(&node)).and_then(|p| self.place_of(&p)));
                 }
             }
+            if open.len() > MAX_OPEN {
+                open = open.iter().map(|p| content_of(p).to_string()).collect();
+            }
             open.sort_unstable();
             open.dedup();
+            open.truncate(MAX_OPEN);
         }
         let Some(beacon) = self.beacons.next(now, open, ending) else {
             return Ok(());
         };
         self.fs.write_beacon(&beacon)?;
-        let newest = beacon.changes.last().map_or(0, |(number, _)| *number);
-        let said = newest.max(beacon.since.saturating_sub(1));
-        lock(&self.beacons.own).sent = Some((said, beacon.open));
+        lock(&self.beacons.own).sent = Some((beacon.last, beacon.open));
         Ok(())
     }
 
@@ -382,7 +442,7 @@ impl VaultView {
             return Ok(());
         }
         self.fs.write_beacon(&Beacon {
-            beat: beacon.beat + 1,
+            beat: beacon.beat.saturating_add(1),
             written: milliseconds(SystemTime::now()),
             ended: true,
             open: Vec::new(),
@@ -390,12 +450,13 @@ impl VaultView {
         })
     }
 
-    /// Reads the beacons of the other devices. Returns the content directories to
-    /// [`refresh`](Self::refresh).
-    pub fn look_at_beacons(&self) -> io::Result<HashSet<PathBuf>> {
+    /// Reads the beacons of the other devices that look new or were `reported` to be, or `all` that may
+    /// say something: two of them can look the same from outside.
+    pub fn look_at_beacons(&self, reported: &HashSet<String>, all: bool) -> io::Result<Look> {
         let files = self.fs.beacons()?;
         let was_just_opened = !self.beacons.looked.swap(true, Ordering::Relaxed);
-        let mut affected = HashSet::new();
+        let mut look = Look::default();
+        let mut looks = if was_just_opened { 0 } else { LOOKS };
         for file in &files {
             if file.id == self.beacons.id {
                 continue;
@@ -404,44 +465,88 @@ impl VaultView {
             if is_older_than(file.modified, FORGOTTEN) && !self.fs.is_read_only() {
                 let _ = self.fs.remove_beacon(&file.id); // or somebody else does it
             }
-            if was_just_opened && is_older_than(file.modified, OLD) {
+            let is_old = is_older_than(file.modified, OLD);
+            if was_just_opened && is_old {
                 let mut others = lock(&self.beacons.others);
                 others.entry(file.id.clone()).or_default().seen = Some(seen);
                 continue;
             }
-            let known = lock(&self.beacons.others)
+            let is_known = lock(&self.beacons.others)
                 .get(&file.id)
-                .and_then(|o| o.seen);
-            if known == Some(seen) {
+                .is_some_and(|o| o.seen == Some(seen) && (o.ended || is_old || !all));
+            if is_known && !reported.contains(&file.id) {
                 continue;
             }
-            // One that cannot be read is tried again the next time.
-            if let Ok(beacon) = self.fs.read_beacon(&file.id) {
-                for place in self.beacons.hear(beacon, seen) {
-                    self.changed_by_other(&place, &mut affected);
+            match self.fs.read_beacon(&file.id) {
+                Ok(beacon) => {
+                    for change in self.beacons.hear(beacon, seen) {
+                        self.changed_by_other(&change, &mut looks, &mut look.affected);
+                    }
                 }
+                // It may be being written right now.
+                Err(_) => look.is_unsettled |= self.beacons.lost(&file.id) <= TRIES,
             }
         }
         let there: HashSet<_> = files.iter().map(|f| f.id.as_str()).collect();
         for (id, other) in lock(&self.beacons.others).iter_mut() {
             if !there.contains(id.as_str()) {
-                other.open.clear();
+                other.is_there = false;
                 other.seen = None;
             }
         }
-        Ok(affected)
+        Ok(look)
     }
 
-    fn changed_by_other(&self, place: &str, affected: &mut HashSet<PathBuf>) {
-        let contents = match self.find_place(place) {
-            Some(Place::Node(node)) => {
-                self.beacons.expect(&node);
-                self.affected_by(&node, false, true, affected);
+    /// Whether something arrived that was announced before. Returns the content directories to
+    /// [`refresh`](Self::refresh).
+    pub fn look_at_pending(&self, now: Instant) -> HashSet<PathBuf> {
+        let has_arrived = |node: &Path, mark: &Mark| self.fs.has_mark(node, mark).unwrap_or(false);
+        let mut affected = HashSet::new();
+        for place in self.beacons.pending.take_due(now, has_arrived) {
+            self.tell(&place, &mut affected);
+        }
+        affected
+    }
+
+    /// Whether something that another device announced is still to be looked for.
+    pub(super) fn is_expected(&self, node: &Path) -> bool {
+        self.beacons.pending.is_expected(node)
+    }
+
+    fn changed_by_other(
+        &self,
+        change: &Change,
+        looks: &mut usize,
+        affected: &mut HashSet<PathBuf>,
+    ) {
+        let Some(place) = self.find_place(&change.place) else {
+            return;
+        };
+        let has_arrived = match (&place, &change.mark) {
+            (Place::Node(node), Some(mark)) if *looks > 0 => {
+                *looks -= 1;
+                self.fs.has_mark(node, mark).unwrap_or(false)
+            }
+            _ => false,
+        };
+        let (now, pending) = (Instant::now(), &self.beacons.pending);
+        if has_arrived {
+            pending.arrived(place.clone(), now);
+        } else {
+            pending.expect(place.clone(), change.mark, now);
+        }
+        self.tell(&place, affected);
+    }
+
+    /// What is at `place` counts as changed, whatever it looks like.
+    fn tell(&self, place: &Place, affected: &mut HashSet<PathBuf>) {
+        let contents = match place {
+            Place::Node(node) => {
+                self.affected_by(node, false, true, affected);
                 return;
             }
-            Some(Place::Content(content)) => vec![content],
-            Some(Place::Anywhere) => self.forget_all().into_iter().collect(),
-            None => return,
+            Place::Content(content) => vec![content.clone()],
+            Place::Anywhere => self.forget_all().into_iter().collect(),
         };
         for content in contents {
             let Some(slot) = lock(&self.listings).get(&content).cloned() else {
@@ -457,7 +562,6 @@ impl VaultView {
                 None => Vec::new(),
             };
             for node in nodes {
-                self.beacons.expect(&node);
                 self.affected_by(&node, false, true, affected);
             }
             affected.insert(content);
@@ -477,13 +581,23 @@ impl VaultView {
 
     /// The same for a file that was just created.
     pub fn hold_new(&self, open: &OpenNode) {
+        open.is_held.store(true, Ordering::Relaxed);
         let held = (Arc::downgrade(&open.node), Instant::now());
         lock(&self.beacons.held).push(held);
     }
 
-    /// Refuses to empty a file another device has open for writing.
-    pub fn assert_free(&self, open: &OpenNode) -> io::Result<()> {
-        used_file(&open.node()).map_or(Ok(()), |file| self.refuse_if_in_use(&file))
+    /// Asks before the first change of the contents whether another device opened the file for writing
+    /// as well, before both knew. Not again after that: a save that is stopped halfway would leave
+    /// neither the old nor the new contents.
+    pub(super) fn admit(&self, open: &OpenNode) -> io::Result<()> {
+        if open.is_admitted.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Some(file) = used_file(&open.node()) {
+            self.refuse_other(&file, open.is_held.load(Ordering::Relaxed))?;
+        }
+        open.is_admitted.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn release(&self, open: &OpenNode) {
@@ -497,17 +611,20 @@ impl VaultView {
         place.is_some_and(|place| self.beacons.user_of(&place).is_some())
     }
 
-    /// If both opened it before they heard of each other, one of them, always the same, may go on:
-    /// else neither could save.
     pub(super) fn refuse_if_in_use(&self, node: &Path) -> io::Result<()> {
+        self.refuse_other(node, false)
+    }
+
+    /// If both opened it before they heard of each other, one of them, always the same, may go on:
+    /// else neither could save. `is_held` if it is known to be open for writing here.
+    fn refuse_other(&self, node: &Path, is_held: bool) -> io::Result<()> {
         let user = self
             .place_of(node)
             .and_then(|place| self.beacons.user_of(&place));
         let Some(user) = user else { return Ok(()) };
         if self.beacons.id < user {
-            let held = self.beacons.held();
-            let is_held = |n: &Mutex<Node>| used_file(&lock(n)).is_some_and(|p| p == node);
-            if held.iter().any(|(held, _)| is_held(held)) {
+            let is_it = |n: &Mutex<Node>| used_file(&lock(n)).is_some_and(|p| p == node);
+            if is_held || self.beacons.held().iter().any(|(held, _)| is_it(held)) {
                 return Ok(());
             }
         }

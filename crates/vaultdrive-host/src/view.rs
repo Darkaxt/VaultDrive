@@ -21,6 +21,7 @@ mod listings;
 mod write;
 
 use beacons::Beacons;
+pub use beacons::Look;
 use elsewhere::OwnChanges;
 pub use elsewhere::{StoredChange, StoredKind};
 use listings::Slot;
@@ -150,8 +151,8 @@ pub enum Found {
     NoSuchPath,
 }
 
-/// A node somebody opened. The file behind it is opened by the first read or write, so looking at
-/// a file never downloads it.
+/// A node somebody opened. The file behind it is opened when somebody wants its contents
+/// ([`VaultView::open_contents`]), so looking at a file never downloads it.
 #[derive(Debug)]
 pub struct OpenNode {
     /// Shared with the view, which follows renames through other handles.
@@ -159,6 +160,10 @@ pub struct OpenNode {
     file: Mutex<Option<u64>>,
     /// The file a link leads to was found to be one that may be changed.
     target_checked: AtomicBool,
+    /// It was opened to be written to.
+    is_held: AtomicBool,
+    /// Its contents may be changed: no other device had it open for writing when that began.
+    is_admitted: AtomicBool,
 }
 
 impl OpenNode {
@@ -177,6 +182,8 @@ impl From<Node> for OpenNode {
             node: Arc::new(Mutex::new(node)),
             file: Mutex::new(None),
             target_checked: AtomicBool::new(false),
+            is_held: AtomicBool::new(false),
+            is_admitted: AtomicBool::new(false),
         }
     }
 }
@@ -412,6 +419,15 @@ impl VaultView {
         Ok(file)
     }
 
+    /// Opens the file behind a node for somebody who is going to read or write it. From here on he has
+    /// the very contents it has now: another file, or other contents in the same one, are told apart.
+    pub fn open_contents(&self, open: &OpenNode) -> io::Result<()> {
+        if open.node().is_directory() {
+            return Ok(());
+        }
+        self.file(open).map(|_| ())
+    }
+
     fn open_file(&self, node: &Node) -> io::Result<FileHandle> {
         match &node.item {
             Some(item) => self.fs.open_entry(item.file()?),
@@ -441,9 +457,6 @@ impl VaultView {
             std::mem::take(&mut table.files)
         };
         let saved = self.fs.revoke_all();
-        for file in files.values() {
-            self.announce_written(file);
-        }
         drop(files);
         self.fs.end_reads_ahead();
         saved

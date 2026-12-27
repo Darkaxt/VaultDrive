@@ -8,9 +8,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use vaultdrive_core::constants::{CRYPTOMATOR_FILE_SUFFIX, DATA_DIR_NAME, DEFLATED_FILE_SUFFIX};
-use vaultdrive_core::fs::dir_stream::matches_encrypted_content_pattern;
-use vaultdrive_core::fs::DirEntry;
+use vaultdrive_core::constants::DATA_DIR_NAME;
+use vaultdrive_core::fs::{is_node_name, DirEntry};
 use vaultdrive_core::storage::FileId;
 
 /// A listing nobody asks for is read again by itself after this many times its usual life.
@@ -71,12 +70,6 @@ fn is_in(path: &[u16], folder: &[u16]) -> bool {
         .is_some_and(|rest| rest.first().is_none_or(|unit| *unit == SEPARATOR))
 }
 
-/// Whether an entry of a content directory is one of the vault, and not a temporary file or a backup.
-pub(super) fn is_node_name(name: &str) -> bool {
-    matches_encrypted_content_pattern(name)
-        && (name.ends_with(CRYPTOMATOR_FILE_SUFFIX) || name.ends_with(DEFLATED_FILE_SUFFIX))
-}
-
 /// What was changed here lately, by node: the file that is stored there now and its id, or nothing.
 #[derive(Debug, Default)]
 pub(super) struct OwnChanges {
@@ -112,9 +105,6 @@ impl VaultView {
 
     /// Whether what is stored at `node` is what was put there from here.
     fn is_own(&self, node: &Path) -> bool {
-        if self.beacons.is_expected(node) {
-            return false; // it may be what another device said it did
-        }
         let own = lock(&self.own_changes).nodes.get(node).cloned();
         match own {
             Some((when, _)) if when.elapsed() >= OWN_LIFE => false,
@@ -194,7 +184,8 @@ impl VaultView {
         let Some(content) = node.parent() else { return };
         let is_written_here = self.fs.is_open_to_write(node);
         let changed_while_open = self.fs.look_again(node).unwrap_or(true);
-        let is_changed = is_certain || changed_while_open;
+        // Also in a file that is being written here: it may be what another device said it did.
+        let is_changed = is_certain || changed_while_open || self.is_expected(node);
         if is_written_here && !is_changed {
             if only_written {
                 return;
@@ -206,6 +197,9 @@ impl VaultView {
                 if let Some(cached) = &mut *lock(&slot) {
                     cached.stale = true;
                     cached.reported.insert(node.to_path_buf());
+                    if is_certain {
+                        cached.announced.insert(node.to_path_buf());
+                    }
                 }
             }
         }

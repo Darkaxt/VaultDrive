@@ -18,7 +18,7 @@ use crate::fs::{
     self, CiphertextDirectory, CiphertextFilePath, CiphertextFileType, CleartextPath, DirContents,
     DirEntry, FileHandle, OpenOptions,
 };
-use crate::storage::{staged_path, FileId, FileTimes};
+use crate::storage::{staged_path, Contents, FileId, FileTimes};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -476,7 +476,10 @@ impl CryptoFs {
         match entry.attributes.file_type {
             CiphertextFileType::Directory => {
                 let dir = self.directory_of(entry)?;
-                self.storage.set_times(dir.path, times)
+                self.storage.set_times(dir.path, times)?;
+                // They are kept with its contents, but are those of the node.
+                self.recorder.note(&entry.ciphertext_path, Contents::Same);
+                Ok(())
             }
             CiphertextFileType::Symlink => {
                 let file_path = entry.ciphertext_path.join(SYMLINK_FILE_NAME);

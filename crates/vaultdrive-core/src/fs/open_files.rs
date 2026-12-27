@@ -583,13 +583,6 @@ impl FileHandle {
     pub fn is_unpublished(&self) -> bool {
         super::lock(&self.file).is_unpublished()
     }
-    /// See [`OpenCryptoFile::has_written`]. `false` while the file is busy.
-    pub fn has_written(&self) -> bool {
-        self.file.try_lock().is_ok_and(|file| file.has_written())
-    }
-    pub fn take_written(&self) -> bool {
-        super::lock(&self.file).take_written()
-    }
     /// Whether somebody else's file was found under this one's name.
     pub fn lost_its_name(&self) -> bool {
         super::lock(&self.file).was_replaced()

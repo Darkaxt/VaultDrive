@@ -46,10 +46,12 @@ pub(crate) fn is_active_staged(path: &Path) -> bool {
 }
 
 pub mod local;
+pub(crate) mod recording;
 #[cfg(test)]
 pub(crate) mod testing;
 
 pub use local::LocalStorage;
+pub use recording::{Contents, Mark};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeType {

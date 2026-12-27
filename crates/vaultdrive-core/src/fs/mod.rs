@@ -25,8 +25,8 @@ pub use attrs::FileAttributes;
 pub use capabilities::determine_supported_cleartext_file_name_length;
 pub use ciphertext_path::{CiphertextDirectory, CiphertextFilePath, CiphertextFileType};
 pub use crypto_fs::{
-    new_beacon_id, Beacon, BeaconFile, CryptoFs, CryptoFsOptions, LinkEnd,
-    DEFAULT_MAX_CLEARTEXT_NAME_LENGTH,
+    is_node_name, new_beacon_id, Beacon, BeaconFile, Change, CryptoFs, CryptoFsOptions, LinkEnd,
+    OwnChanges, DEFAULT_MAX_CLEARTEXT_NAME_LENGTH,
 };
 pub use dir_id::DirIdLoader;
 pub use dir_stream::{DirContents, DirEntry};

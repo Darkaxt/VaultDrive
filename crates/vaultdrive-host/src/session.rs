@@ -83,6 +83,12 @@ impl Session {
         std::thread::spawn(move || {
             let saved = other.revoke();
             let _ = done.send(saved);
+            // Whoever was busy with the vault when it was locked still changes something. The last word
+            // has to come after that.
+            let is_in_use = || Arc::strong_count(&other) > 2; // this one and that of `lock`
+            while is_in_use() && started.elapsed() < patience * 3 / 4 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             // Whatever becomes of this, everything is saved. If it is missing, the other devices take
             // it for still open here for a while.
             let _ = other.end_beacon();

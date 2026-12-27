@@ -31,6 +31,8 @@ pub(super) struct Cached {
     pub(super) dir: Directory,
     /// Nodes that somebody else is known to have changed since, however they look.
     pub(super) reported: HashSet<PathBuf>,
+    /// Those of them another device said it changed. That may be the time of a folder.
+    pub(super) announced: HashSet<PathBuf>,
 }
 
 pub(super) type Slot = Arc<Mutex<Option<Cached>>>;
@@ -105,6 +107,7 @@ impl VaultView {
             listing: listing.clone(),
             dir: dir.clone(),
             reported: HashSet::new(),
+            announced: HashSet::new(),
         });
         let different = match old {
             Some(old) => self.compare(dir, &old, &listing, &changed_open),
@@ -180,7 +183,7 @@ impl VaultView {
                 }
                 Some(was)
                     if changed_open.contains(&item.entry.ciphertext_path)
-                        || self.is_changed(was, item, &old.reported) =>
+                        || self.is_changed(was, item, old) =>
                 {
                     note(item, ChangeKind::Modified);
                     self.renew_open_nodes(item);
@@ -195,19 +198,20 @@ impl VaultView {
         different
     }
 
-    /// The time of a folder does not count: it changes with everything in it, which is noted there.
+    /// The time of a folder does not count unless another device set it: it changes with everything in
+    /// it, which is noted there.
     /// Nor do size and time of a file that is being written here, which are the live ones; but what
     /// somebody else is known to have done to it does.
-    fn is_changed(&self, old: &Item, new: &Item, reported: &HashSet<PathBuf>) -> bool {
+    fn is_changed(&self, old: &Item, new: &Item, known: &Cached) -> bool {
         // a streaming drive keeps whole milliseconds, and says so only later
         let millis = |time: Option<SystemTime>| {
             time.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis())
         };
         if new.is_directory() {
-            return false;
+            return known.announced.contains(&new.entry.ciphertext_path);
         }
-        reported.contains(&new.entry.ciphertext_path)
+        known.reported.contains(&new.entry.ciphertext_path)
             || (old.attributes.size != new.attributes.size
                 || millis(old.attributes.modified) != millis(new.attributes.modified)
                 || old.entry.ciphertext_path != new.entry.ciphertext_path)

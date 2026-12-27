@@ -246,7 +246,12 @@ impl ConflictResolver<'_> {
             ..conflicting.clone()
         };
         Ok(
-            match self.resolve_trivially(&conflicting.ciphertext_path, &source, canonical)? {
+            match self.resolve_trivially(
+                &conflicting.ciphertext_path,
+                &source,
+                canonical,
+                long_name,
+            )? {
                 Trivial::MovedToCanonical => Resolution::Listed(canonical_node()),
                 Trivial::RemovedDuplicate => Resolution::DuplicateOf(canonical_node()),
                 Trivial::Different if long_name.is_some() => {
@@ -264,6 +269,7 @@ impl ConflictResolver<'_> {
         conflicting: &Path,
         source: &Observed,
         canonical: &Path,
+        long_name: Option<&str>,
     ) -> io::Result<Trivial> {
         match self.storage.rename_noreplace(conflicting, canonical) {
             Ok(()) => return Ok(Trivial::MovedToCanonical),
@@ -288,6 +294,10 @@ impl ConflictResolver<'_> {
         if !kept.is_complete() {
             Ok(Trivial::Postponed)
         } else if !is_same {
+            Ok(Trivial::Different)
+        } else if long_name.is_some() && kept.member(INFLATED_FILE_NAME).is_none() {
+            Ok(Trivial::Postponed) // without its name nobody would find it
+        } else if long_name.is_some_and(|name| !kept.is_named(name)) {
             Ok(Trivial::Different)
         } else if self.observe(canonical)?.as_ref() != Some(&kept) {
             Ok(Trivial::Postponed) // the one that would be left
@@ -687,6 +697,36 @@ mod tests {
             let result = x.with_resolver(|r| r.process_shortened(read_before, &copy));
             assert_eq!(result, Resolution::Hidden);
             assert_eq!(x.content(&format!("{copy}/name.c9s")), "other.c9r");
+        }
+    }
+
+    /// The copy is the only one that still has its name.
+    #[test]
+    fn a_long_copy_stays_if_the_other_one_lost_its_name() {
+        for named in [None, Some("other.c9r"), Some("long.c9r")] {
+            let long = "x".repeat(300);
+            let x = Fixture::new(&[Box::leak(long.into_boxed_str())]);
+            let hash = deflate(Path::new("long.c9r")).c9s_path;
+            let hash = hash.to_str().unwrap();
+            let copy = hash.replace(".c9s", " (1).c9s");
+            for name in [hash, copy.as_str()] {
+                x.node(name, DIR_FILE_NAME, DIR_ID);
+            }
+            x.node(&copy, INFLATED_FILE_NAME, "long.c9r");
+            if let Some(name) = named {
+                x.node(hash, INFLATED_FILE_NAME, name);
+            }
+            let result =
+                x.with_resolver(|r| r.process_shortened(node(&copy, "bar", "long"), &copy));
+            let is_merged = named == Some("long.c9r");
+            assert_eq!(matches!(result, Resolution::DuplicateOf(_)), is_merged);
+            assert_eq!(named.is_none(), result == Resolution::Hidden);
+            assert_eq!(x.exists(&copy), named.is_none(), "{named:?}");
+            assert!(x.exists(&format!("{hash}/dir.c9r")));
+            if let Resolution::Listed(other) = result {
+                let name = other.ciphertext_path.file_name().unwrap().to_str();
+                assert!(x.exists(name.unwrap()));
+            }
         }
     }
 

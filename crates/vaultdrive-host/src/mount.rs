@@ -273,16 +273,13 @@ impl FileSystemContext for Drive {
             // Whoever reads or changes means the file that is there now.
             let uses = granted_access & (MODIFIES | READS_DATA) != 0;
             let open = view.open_node(node.clone(), uses)?;
-            if granted_access & (READS_DATA | WRITES_DATA) != 0 {
-                let item = open.node().item;
-                // Through a link: what it leads to may be gone since it was listed.
-                if let Some(item) = item.filter(|i| !i.is_directory()) {
-                    item.file()?;
-                }
-            }
             if granted_access & WRITES_DATA != 0 {
                 view.assert_modifiable(&open)?;
                 view.hold(&open)?;
+            }
+            if granted_access & (READS_DATA | WRITES_DATA) != 0 {
+                view.open_contents(&open)
+                    .inspect_err(|_| view.release(&open))?;
             }
             Ok(open)
         })?;
@@ -352,10 +349,7 @@ impl FileSystemContext for Drive {
         info: &mut FileInfo,
     ) -> winfsp::Result<()> {
         self.assert_writable()?;
-        self.with(|view| {
-            view.assert_free(&context.open)?;
-            view.set_file_size(&context.open, 0, false)
-        })?;
+        self.with(|view| view.set_file_size(&context.open, 0, false))?;
         self.describe(&context.open, info)
     }
 
@@ -436,9 +430,10 @@ impl FileSystemContext for Drive {
         if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
             if let Err(e) = self.session.with(|view| view.delete(&context.open)) {
                 if e.kind() != io::ErrorKind::NotConnected {
+                    // It stays, so it has to be saved.
                     let _ = self.session.with(|view| {
                         view.report_delete_failed(&context.open, &e);
-                        Ok(())
+                        view.cleanup(&context.open)
                     });
                 }
             }

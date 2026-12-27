@@ -5,12 +5,15 @@ mod common;
 
 use common::open_fixture;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
-use vaultdrive_core::fs::{new_beacon_id, Beacon, CryptoFs, CryptoFsOptions, EventCollector};
+use vaultdrive_core::fs::{
+    new_beacon_id, Beacon, Change, CryptoFs, CryptoFsOptions, EventCollector,
+};
 use vaultdrive_core::{open_vault_with_key, CleartextPath, Masterkey, Storage};
 use vaultdrive_host::announcer::Announcer;
 use vaultdrive_host::changes::Refresher;
@@ -115,7 +118,12 @@ fn tell(from: &VaultView, to: &VaultView) {
 }
 
 fn hear(view: &VaultView) {
-    for dir in view.look_at_beacons().unwrap() {
+    let look = view.look_at_beacons(&HashSet::new(), true).unwrap();
+    refresh(view, look.affected);
+}
+
+fn refresh(view: &VaultView, affected: HashSet<PathBuf>) {
+    for dir in affected {
         view.refresh(&dir).unwrap();
     }
 }
@@ -260,7 +268,8 @@ fn a_file_that_is_open_for_writing_elsewhere_can_only_be_read() {
         assert_eq!(result.unwrap_err().kind(), ErrorKind::ResourceBusy);
     };
     busy(here.hold(&mine));
-    busy(here.assert_free(&mine));
+    busy(here.write(&mine, b"x", 0, false, false).map(|_| ()));
+    busy(here.set_file_size(&mine, 0, false));
     busy(here.can_delete(&mine));
     busy(here.rename(&mine, &wide("\\shared\\mine.txt"), false));
     let other = here
@@ -270,7 +279,7 @@ fn a_file_that_is_open_for_writing_elsewhere_can_only_be_read() {
     let other = open(&here, "\\shared\\other.txt");
     busy(here.rename(&other, &wide(OLD), true));
     assert_eq!(text(&here, OLD), "old");
-    assert_eq!(events.kinds(), ["IN_USE_ELSEWHERE"; 5]);
+    assert_eq!(events.kinds(), ["IN_USE_ELSEWHERE"; 6]);
 
     finish(&there, &writer);
     tell(&there, &here);
@@ -287,8 +296,20 @@ fn of_two_who_opened_the_same_file_one_may_go_on() {
     there.hold(&theirs).unwrap();
     tell(&here, &there);
     tell(&there, &here);
-    let results = [here.assert_free(&mine), there.assert_free(&theirs)];
+    let results = [
+        here.write(&mine, b"here", 0, false, false),
+        there.write(&theirs, b"over there", 0, false, false),
+    ];
     assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    let resized = [
+        here.set_file_size(&mine, 1, false),
+        there.set_file_size(&theirs, 1, false),
+    ];
+    assert_eq!(
+        results.map(|r| r.is_ok()),
+        resized.map(|r| r.is_ok()),
+        "the same one"
+    );
     // Who comes later has to wait for both.
     let third = view(here.vault_path());
     hear(&third);
@@ -322,20 +343,23 @@ fn a_beacon_that_is_left_behind_or_damaged_or_gone_is_in_nobodys_way() {
     fs.write_beacon(&ahead).unwrap();
     hear(&here);
     assert!(here.is_in_use_elsewhere(&stored));
-    // Half of it is missing, nothing is known from it, and what was known stays.
+    // Half of it is missing: it locks nothing until the rest is there again.
     let file = dir
         .path()
         .join("beacons")
         .join(format!("{}.lock", ahead.id));
     let bytes = std::fs::read(&file).unwrap();
     std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
-    hear(&here);
-    hear(&there);
-    assert!(here.is_in_use_elsewhere(&stored));
-    assert!(!there.is_in_use_elsewhere(&stored));
+    for view in [&here, &there] {
+        let look = view.look_at_beacons(&HashSet::new(), true).unwrap();
+        assert!(look.is_unsettled);
+        assert!(!view.is_in_use_elsewhere(&stored));
+    }
     std::fs::write(&file, &bytes).unwrap();
-    hear(&there);
-    assert!(there.is_in_use_elsewhere(&stored));
+    for view in [&here, &there] {
+        hear(view);
+        assert!(view.is_in_use_elsewhere(&stored));
+    }
     // Put there by somebody else under another name.
     std::fs::copy(
         &file,
@@ -351,12 +375,18 @@ fn a_beacon_that_is_left_behind_or_damaged_or_gone_is_in_nobodys_way() {
         changes: ["../../x", "C:/a/b", "AA", "AA/B/C/D", "AA/../masterkey.c9r"]
             .iter()
             .zip(1..)
-            .map(|(place, number)| (number, place.to_string()))
+            .map(|(place, number)| Change {
+                number,
+                place: place.to_string(),
+                mark: None,
+            })
             .collect(),
+        last: 5,
         ..beacon(1, now())
     };
     fs.write_beacon(&strange).unwrap();
-    assert!(here.look_at_beacons().unwrap().is_empty());
+    let look = here.look_at_beacons(&HashSet::new(), true).unwrap();
+    assert!(look.affected.is_empty());
     assert_eq!(told(&here), []);
 }
 
@@ -369,6 +399,7 @@ fn if_changes_are_not_mentioned_any_more_everything_that_is_known_counts() {
         beat: 7,
         written: now(),
         since: 5,
+        last: 4,
         ..Beacon::default()
     };
     fs.write_beacon(&beacon).unwrap();
@@ -458,4 +489,178 @@ fn the_next_program_ends_the_beacon_of_the_one_before() {
     hear(&here);
     assert!(!here.is_in_use_elsewhere(&stored));
     assert!(next.end_beacon_of(&new_beacon_id()).is_err(), "none");
+}
+
+/// The beacon is there first, and what it speaks of follows without a trace.
+#[test]
+fn a_change_that_arrives_later_and_does_not_show_is_told_when_it_is_there() {
+    let (_dir, here, there) = devices();
+    let stored = node(&here, OLD);
+    let time = std::fs::metadata(&stored).unwrap().modified().unwrap();
+    let arrive = |bytes: &[u8]| {
+        let file = std::fs::OpenOptions::new().write(true).open(&stored);
+        let mut file = file.unwrap();
+        std::io::Write::write_all(&mut file, bytes).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    let before = std::fs::read(&stored).unwrap();
+    write(&there, OLD, "new");
+    let after = std::fs::read(&stored).unwrap();
+    assert_eq!(before.len(), after.len());
+
+    arrive(&before);
+    tell(&there, &here);
+    assert_eq!(told(&here), [change(OLD, ChangeKind::Modified)]);
+    assert_eq!(text(&here, OLD), "old");
+    let later = |seconds| Instant::now() + Duration::from_secs(seconds);
+    refresh(&here, here.look_at_pending(later(6)));
+    assert_eq!(told(&here), []);
+    arrive(&after);
+    refresh(&here, here.look_at_pending(later(60)));
+    assert_eq!(told(&here), [change(OLD, ChangeKind::Modified)]);
+    assert_eq!(text(&here, OLD), "new");
+    refresh(&here, here.look_at_pending(later(120)));
+    assert_eq!(told(&here), []);
+}
+
+/// It becomes known only after the system was told that the file may be deleted.
+#[test]
+fn a_file_that_is_in_use_by_now_is_neither_deleted_nor_replaced() {
+    let (_dir, here, there) = devices();
+    let mine = open(&here, OLD);
+    here.can_delete(&mine).unwrap();
+    let writer = open(&there, OLD);
+    there.hold(&writer).unwrap();
+    // And one that is not listed here yet.
+    let new = there.create_file(&wide("\\shared\\new.txt"), true).unwrap();
+    there.hold_new(&new);
+    there.write(&new, b"new", 0, false, false).unwrap();
+    there.flush(&new).unwrap();
+    let later = LATER.get() + Duration::from_secs(6);
+    LATER.set(later);
+    there.send_beacon(Instant::now() + later).unwrap();
+    here.look_at_beacons(&HashSet::new(), true).unwrap();
+    let busy = |result: std::io::Result<()>| {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ResourceBusy);
+    };
+    busy(here.delete(&mine));
+    let other = here
+        .create_file(&wide("\\shared\\other.txt"), true)
+        .unwrap();
+    finish(&here, &other);
+    let other = open(&here, "\\shared\\other.txt");
+    busy(here.rename(&other, &wide("\\shared\\new.txt"), true));
+    assert_eq!(text(&here, OLD), "old");
+}
+
+#[test]
+fn a_file_that_is_replaced_in_two_steps_is_told() {
+    let (_dir, here, there) = devices();
+    let new = there.create_file(&wide("\\shared\\new.txt"), true).unwrap();
+    there.write(&new, b"new", 0, false, false).unwrap();
+    finish(&there, &new);
+    tell(&there, &here);
+    here.take_changes();
+    let new = open(&there, "\\shared\\new.txt");
+    there
+        .rename(&new, &wide("\\shared\\OLD.txt"), true)
+        .unwrap();
+    tell(&there, &here);
+    assert_eq!(names(&here), ["OLD.txt"]);
+    let told = told(&here);
+    assert!(told.contains(&change("\\shared\\OLD.txt", ChangeKind::Added)));
+    assert!(told.contains(&change(OLD, ChangeKind::Removed)));
+}
+
+#[test]
+fn the_time_of_a_folder_is_told_if_somebody_set_it() {
+    let (_dir, here, there) = devices();
+    let Found::Node(root) = here.find(&wide("\\")).unwrap() else {
+        panic!("no root");
+    };
+    here.list(&root).unwrap();
+    let folder = open(&there, "\\shared");
+    there
+        .set_times(&folder, Some(UNIX_EPOCH + LONG), None)
+        .unwrap();
+    tell(&there, &here);
+    assert_eq!(told(&here), [change("\\shared", ChangeKind::Modified)]);
+}
+
+/// What was not saved yet when the vault was locked.
+#[test]
+fn the_last_words_mention_what_locking_saved() {
+    let (_dir, here, there) = devices();
+    let there = Session::new(there);
+    there
+        .with(|view| {
+            let writer = open(view, OLD);
+            view.hold(&writer)?;
+            view.write(&writer, b"new", 0, false, false)
+        })
+        .unwrap();
+    let locked = there.lock(PATIENCE);
+    assert!(locked.saved.is_ok() && locked.keys_gone);
+    hear(&here);
+    assert_eq!(told(&here), [change(OLD, ChangeKind::Modified)]);
+    assert!(!here.is_in_use_elsewhere(&node(&here, OLD)));
+    assert_eq!(text(&here, OLD), "new");
+}
+
+/// Two beacons that look the same from outside.
+#[test]
+fn a_beacon_is_read_again_although_it_looks_the_same() {
+    let (dir, here, _) = devices();
+    let fs = open_fs(dir.path(), CryptoFsOptions::default());
+    let stored = node(&here, OLD);
+    let id = new_beacon_id();
+    let time = SystemTime::now();
+    let say = |beat, open: &str| {
+        let beacon = Beacon {
+            id: id.clone(),
+            beat,
+            written: now(),
+            open: vec![open.to_string()],
+            ..Beacon::default()
+        };
+        fs.write_beacon(&beacon).unwrap();
+        let path = dir.path().join("beacons").join(format!("{id}.lock"));
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+        file.metadata().unwrap().len()
+    };
+    let place = place(&here, &stored);
+    let length = say(1, &"x".repeat(place.len()));
+    hear(&here);
+    for (beat, all, reported) in [(2, true, false), (4, false, true)] {
+        assert_eq!(say(beat, &place), length);
+        here.look_at_beacons(&HashSet::new(), false).unwrap();
+        assert!(!here.is_in_use_elsewhere(&stored), "nothing to see");
+        let reported = if reported { vec![id.clone()] } else { vec![] };
+        let reported = reported.into_iter().collect();
+        here.look_at_beacons(&reported, all).unwrap();
+        assert!(here.is_in_use_elsewhere(&stored));
+        say(beat + 1, &"x".repeat(place.len()));
+        hear(&here);
+    }
+}
+
+/// Another program rewrites the file between its opening and the first read.
+#[test]
+fn who_opened_a_file_never_gets_the_contents_of_another_one() {
+    let (_dir, here, there) = devices();
+    let stored = node(&here, OLD);
+    let other = there
+        .create_file(&wide("\\shared\\other.txt"), true)
+        .unwrap();
+    there.write(&other, b"new", 0, false, false).unwrap();
+    finish(&there, &other);
+    let other = std::fs::read(node(&there, "\\shared\\other.txt")).unwrap();
+    let reader = open(&here, OLD);
+    here.open_contents(&reader).unwrap();
+    std::fs::write(&stored, other).unwrap(); // the same file, with another header
+    let mut buf = [0; 3];
+    assert!(here.read(&reader, &mut buf, 0).is_err());
+    here.close(&reader);
+    assert_eq!(text(&here, OLD), "new");
 }

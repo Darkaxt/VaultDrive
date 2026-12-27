@@ -142,11 +142,12 @@ def tree(top):
     return found
 
 
-def refused(what, action):
+def refused(what, action, error=None):
+    """`error` if it has to be this one of the system."""
     try:
         action()
     except OSError as e:
-        check(f"refused: {what}", True, f"error {e.winerror or e.errno}")
+        check(f"refused: {what}", error in (None, e.winerror), f"error {e.winerror or e.errno}")
     else:
         check(f"refused: {what}", False)
 
@@ -522,19 +523,24 @@ def check_devices():
             time.sleep(0.1)
         return time.perf_counter() - started
 
+    in_use = 32  # by another process
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+
+    def error_of_writing(path):
+        """The error of the system for opening it to read and write, 0 if there is none. That of `open`
+        is one of the C library, which has the same one for everything that is refused."""
+        handle = kernel.CreateFileW(path, 0xC0000000, 7, None, 3, 0, None)
+        if handle == ctypes.c_void_p(-1).value:
+            return ctypes.get_last_error()
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+        return 0
+
     def is_locked(path):
-        try:
-            open(path, "r+b").close()
-            return False
-        except PermissionError as e:
-            return e.winerror == 32  # in use by another process
+        return error_of_writing(path) == in_use
 
     def is_free(path):
-        try:
-            open(path, "r+b").close()
-            return True
-        except OSError:
-            return False
+        return error_of_writing(path) == 0
 
     with Host(vault) as host:
         with Host(vault, letter=spare, profile=profile) as other:
@@ -559,9 +565,9 @@ def check_devices():
             check("a file open for writing on one device is in use on the other",
                   took is not None, f"after {took or 0:.1f} s")
             check("it can still be read", read(mine) == b"two")
-            refused("deleting it", lambda: os.remove(mine))
+            refused("deleting it", lambda: os.remove(mine), in_use)
             refused("replacing it", lambda: (pathlib.Path(root + "both\\new.txt").write_bytes(b"x"),
-                                             os.replace(root + "both\\new.txt", mine)))
+                                             os.replace(root + "both\\new.txt", mine)), in_use)
             file.close()
             took = until(lambda: is_free(mine))
             check("and free when it is closed there", took is not None, f"after {took or 0:.1f} s")

@@ -40,7 +40,6 @@ impl OpenCryptoFile {
                 return Err(crate::fs::invalid_input("file was deleted or replaced"));
             }
         }
-        self.written = true;
         if times.modified.is_some() {
             self.time_baseline = self.time_on_disk();
             self.last_modified = times.modified;
@@ -81,18 +80,5 @@ impl OpenCryptoFile {
     pub(super) fn after_own_write(&mut self) {
         self.time_baseline = self.time_on_disk();
         self.own_changes = true;
-        self.written = true;
-    }
-
-    /// Whether anything of the file was changed on disk since [`take_written`](Self::take_written). A
-    /// new file without its real name does not count yet.
-    pub fn has_written(&self) -> bool {
-        self.written && !self.is_unpublished()
-    }
-
-    pub fn take_written(&mut self) -> bool {
-        let has_written = self.has_written();
-        self.written &= !has_written;
-        has_written
     }
 }
