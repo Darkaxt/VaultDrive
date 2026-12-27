@@ -24,6 +24,8 @@ pub const MAX_DIR_FILE_LENGTH: u64 = 1000;
 const USUAL_LENGTH: u64 = 36;
 /// More than anybody works in at the same time.
 const MAX_CONFIRMED: usize = 10_000;
+/// How often it is asked again because something changed meanwhile.
+const MAX_ATTEMPTS: usize = 20;
 
 /// Caches every directory id it has read. cryptofs caches these forever; a mount runs for days, so
 /// an entry here expires after [`DIR_CACHE_TTL`](super::DIR_CACHE_TTL) like the mapper's -- and
@@ -42,12 +44,28 @@ pub struct DirIdLoader {
     trust: Duration,
 }
 
-/// The ids that were read by [`DirIdLoader::is_still`], and when.
+/// The ids that were read by [`DirIdLoader::first_gone`], and when.
 #[derive(Default)]
 struct Confirmed {
     ids: HashMap<PathBuf, (String, Instant)>,
-    /// How often something was forgotten. What was read before that does not count any more.
-    forgotten: u64,
+    asking: Vec<Question>,
+    last_number: u64,
+}
+
+/// Somebody is finding out whether all of these are what they were.
+struct Question {
+    number: u64,
+    dir_files: Vec<PathBuf>,
+    /// One of them was forgotten since: what was read before does not count any more.
+    is_outdated: bool,
+}
+
+impl Confirmed {
+    fn is_current(&self, number: u64) -> bool {
+        self.asking
+            .iter()
+            .any(|q| q.number == number && !q.is_outdated)
+    }
 }
 
 /// How a question about the storage may be answered.
@@ -94,9 +112,11 @@ impl DirIdLoader {
 
     fn unconfirm(&self, dir_files: &[&Path]) {
         let mut confirmed = super::lock(&self.confirmed);
-        confirmed.forgotten += 1;
         for dir_file in dir_files {
             confirmed.ids.remove(*dir_file);
+            for question in &mut confirmed.asking {
+                question.is_outdated |= question.dir_files.iter().any(|d| d == dir_file);
+            }
         }
     }
 
@@ -142,35 +162,73 @@ impl DirIdLoader {
             .ok_or_else(|| super::not_found(dir_file.display()))
     }
 
-    /// Whether `id` is stored there, whatever is remembered. A broken file is one without it.
-    pub fn is_still(&self, dir_file: &Path, id: &str, asked: Asked) -> io::Result<bool> {
-        let forgotten = {
-            let confirmed = super::lock(&self.confirmed);
-            if let (Asked::Lately, Some((known, at))) = (asked, confirmed.ids.get(dir_file)) {
-                if known == id && at.elapsed() < self.trust {
-                    return Ok(true);
+    /// Which is the first of these folders that does not have its id any more, whatever is remembered. A
+    /// broken file is one without it. The answer is about all of them together: if one is reported to
+    /// have changed while the others are looked at, they are looked at again.
+    pub fn first_gone(
+        &self,
+        way: &[(&Path, &str)],
+        asked: impl Fn(usize) -> Asked,
+    ) -> io::Result<Option<usize>> {
+        for _ in 0..MAX_ATTEMPTS {
+            let number = {
+                let mut confirmed = super::lock(&self.confirmed);
+                confirmed.last_number += 1;
+                let number = confirmed.last_number;
+                confirmed.asking.push(Question {
+                    number,
+                    dir_files: way.iter().map(|(d, _)| d.to_path_buf()).collect(),
+                    is_outdated: false,
+                });
+                number
+            };
+            let answer = self.look_at(way, &asked, number);
+            let mut confirmed = super::lock(&self.confirmed);
+            let is_current = confirmed.is_current(number);
+            confirmed.asking.retain(|q| q.number != number);
+            if is_current {
+                return answer;
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "the folders on the way are being changed",
+        ))
+    }
+
+    fn look_at(
+        &self,
+        way: &[(&Path, &str)],
+        asked: impl Fn(usize) -> Asked,
+        number: u64,
+    ) -> io::Result<Option<usize>> {
+        for (i, (dir_file, id)) in way.iter().enumerate() {
+            if asked(i) == Asked::Lately {
+                let confirmed = super::lock(&self.confirmed);
+                let known = confirmed.ids.get(*dir_file);
+                if known.is_some_and(|(known, at)| known == id && at.elapsed() < self.trust) {
+                    continue;
                 }
             }
-            confirmed.forgotten
-        };
-        let since = Instant::now();
-        match self.read_id(dir_file) {
-            Ok(Some(now)) if now == id => {}
-            Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(e),
-            _ => {
-                self.unconfirm(&[dir_file]);
-                return Ok(false);
+            let since = Instant::now();
+            let now = match self.read_id(dir_file) {
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => None,
+                now => now?,
+            };
+            let mut confirmed = super::lock(&self.confirmed);
+            if now.as_deref() != Some(*id) {
+                confirmed.ids.remove(*dir_file);
+                return Ok(Some(i));
+            }
+            if !self.trust.is_zero() && confirmed.is_current(number) {
+                if confirmed.ids.len() >= MAX_CONFIRMED {
+                    confirmed.ids.clear();
+                }
+                let known = (id.to_string(), since);
+                confirmed.ids.insert(dir_file.to_path_buf(), known);
             }
         }
-        let mut confirmed = super::lock(&self.confirmed);
-        if !self.trust.is_zero() && confirmed.forgotten == forgotten {
-            if confirmed.ids.len() >= MAX_CONFIRMED {
-                confirmed.ids.clear();
-            }
-            let known = (id.to_string(), since);
-            confirmed.ids.insert(dir_file.to_path_buf(), known);
-        }
-        Ok(true)
+        Ok(None)
     }
 
     /// Reads again if everything is forgotten meanwhile, because the answer may be from before that.
@@ -261,8 +319,10 @@ impl DirIdLoader {
     pub fn forget_all_read(&self) {
         {
             let mut confirmed = super::lock(&self.confirmed);
-            confirmed.forgotten += 1;
             confirmed.ids.clear();
+            for question in &mut confirmed.asking {
+                question.is_outdated = true;
+            }
         }
         let mut cache = super::lock(&self.cache);
         self.purges.fetch_add(1, Ordering::SeqCst);
@@ -363,10 +423,57 @@ mod tests {
         (dir, loader.trust_for(trust), dir_file, reads)
     }
 
+    fn is_still(loader: &DirIdLoader, dir_file: &Path, id: &str, asked: Asked) -> bool {
+        let gone = loader.first_gone(&[(dir_file, id)], |_| asked).unwrap();
+        gone.is_none()
+    }
+
+    /// The storage answered with the old id, and before anybody acts on it the folder is replaced: the
+    /// one that was asked for, or the one above, which was asked for before.
+    #[test]
+    fn an_answer_does_not_count_if_a_folder_is_replaced_before_it_is_complete() {
+        type Report = fn(&DirIdLoader, &Path);
+        let reports: [Report; 2] = [
+            |l, path| {
+                l.forget_read(path);
+            },
+            |l, _| l.forget_all_read(),
+        ];
+        for report in reports {
+            for replaced in 0..2 {
+                use crate::storage::testing::{virtual_root, TestStorage};
+                let dir = tempfile::tempdir().unwrap();
+                let names = ["above", "own"];
+                for name in names {
+                    std::fs::write(dir.path().join(name), ID).unwrap();
+                }
+                let backend = TestStorage::new(dir.path());
+                let faults = backend.faults.clone();
+                let loader = DirIdLoader::new(Storage::new(backend), EventCollector::new().sink())
+                    .trust_for(Duration::from_secs(3600));
+                let paths = names.map(|name| virtual_root().join(name));
+                let way = [(paths[0].as_path(), ID), (paths[1].as_path(), ID)];
+                let asked = |i| [Asked::Lately, Asked::Now][i];
+                assert_eq!(loader.first_gone(&way, asked).unwrap(), None);
+                faults.hold_answers.store(true, Ordering::SeqCst);
+                std::thread::scope(|scope| {
+                    let answer = scope.spawn(|| loader.first_gone(&way, asked).unwrap());
+                    while faults.held_answers.load(Ordering::SeqCst) == 0 {
+                        std::thread::yield_now();
+                    }
+                    std::fs::write(dir.path().join(names[replaced]), "another").unwrap();
+                    report(&loader, &paths[replaced]);
+                    faults.hold_answers.store(false, Ordering::SeqCst);
+                    assert_eq!(answer.join().unwrap(), Some(replaced));
+                });
+            }
+        }
+    }
+
     #[test]
     fn an_answer_from_a_moment_ago_will_do_until_something_is_reported() {
         let (dir, loader, dir_file, reads) = counted(Duration::from_secs(3600));
-        let is_still = |asked| loader.is_still(&dir_file, ID, asked).unwrap();
+        let is_still = |asked| is_still(&loader, &dir_file, ID, asked);
         assert!(is_still(Asked::Lately));
         assert_eq!(reads(), 1, "an id takes one read");
         assert!(is_still(Asked::Lately));
@@ -397,18 +504,18 @@ mod tests {
     #[test]
     fn what_is_found_to_be_gone_is_not_relied_on() {
         let (dir, loader, dir_file, _) = counted(Duration::from_secs(3600));
-        assert!(loader.is_still(&dir_file, ID, Asked::Now).unwrap());
-        assert!(!loader.is_still(&dir_file, "other", Asked::Lately).unwrap());
+        assert!(is_still(&loader, &dir_file, ID, Asked::Now));
+        assert!(!is_still(&loader, &dir_file, "other", Asked::Lately));
         std::fs::write(dir.path().join("dir.c9r"), b"").unwrap(); // broken
-        assert!(!loader.is_still(&dir_file, ID, Asked::Now).unwrap());
-        assert!(!loader.is_still(&dir_file, ID, Asked::Lately).unwrap());
+        assert!(!is_still(&loader, &dir_file, ID, Asked::Now));
+        assert!(!is_still(&loader, &dir_file, ID, Asked::Lately));
     }
 
     #[test]
     fn unless_told_otherwise_every_question_is_asked() {
         let (_dir, loader, dir_file, reads) = counted(Duration::ZERO);
         for _ in 0..3 {
-            assert!(loader.is_still(&dir_file, ID, Asked::Lately).unwrap());
+            assert!(is_still(&loader, &dir_file, ID, Asked::Lately));
         }
         assert_eq!(reads(), 3);
     }

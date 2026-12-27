@@ -193,15 +193,19 @@ impl OpenCryptoFile {
     /// Asked before every read, also of what is in memory: nobody may take that for the contents of the
     /// file that has the name now. One that was only deleted can still be read. The last answer counts
     /// for the moments a program needs to read on. Old and new do not mix meanwhile: what is open stays
-    /// the old file, and in one that is rewritten in place no chunk fits the old header.
-    pub(super) fn refuse_to_read_if_replaced(&mut self) -> io::Result<()> {
+    /// the old file, and in one that is rewritten in place no chunk fits the old header. Its length says
+    /// nothing about the old one, though: it is returned as it was before the check, and one that is not
+    /// as expected ends the reliance.
+    pub(super) fn length_unless_replaced(&mut self) -> io::Result<u64> {
+        let length = self.file.metadata()?.len;
         let path = match self.disk_path() {
             Some(path) => path,
             None if self.replaced => &self.last_path,
-            None => return Ok(()), // deleted or overwritten by us
+            None => return Ok(length), // deleted or overwritten by us
         };
-        if !self.replaced && !self.conflicted && self.checked.is_recent() {
-            return Ok(());
+        let relies = !self.replaced && !self.conflicted && self.checked.is_recent();
+        if relies && length == self.expected_size {
+            return Ok(length);
         }
         let since = Instant::now();
         match self.who_has(path)? {
@@ -212,6 +216,6 @@ impl OpenCryptoFile {
             }
             Owner::Nobody => {}
         }
-        Ok(())
+        Ok(length)
     }
 }

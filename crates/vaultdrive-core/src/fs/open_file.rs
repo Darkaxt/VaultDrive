@@ -470,8 +470,8 @@ impl OpenCryptoFile {
     /// `CleartextFileChannel.readLocked`: returns 0 at or beyond EOF.
     pub fn read_at(&mut self, dst: &mut [u8], position: u64) -> io::Result<usize> {
         self.ensure_open()?;
-        self.refuse_to_read_if_replaced()?;
-        let readable = self.readable_size()?;
+        let actual = self.length_unless_replaced()?;
+        let readable = self.readable_size(actual);
         if position >= readable {
             return Ok(0);
         }
@@ -516,10 +516,9 @@ impl OpenCryptoFile {
 
     /// The end of what can be read (`readableSize`): normally the size, but less if somebody else
     /// cut the file short.
-    fn readable_size(&self) -> io::Result<u64> {
-        let actual = self.file.metadata()?.len;
+    fn readable_size(&self, actual: u64) -> u64 {
         if actual == self.expected_size && !self.conflicted {
-            return Ok(self.size);
+            return self.size;
         }
         let content = self.cryptor.file_content_cryptor();
         let cleartext_chunk = content.cleartext_chunk_size() as u64;
@@ -537,7 +536,7 @@ impl OpenCryptoFile {
                 .max()
                 .unwrap_or(0)
         };
-        Ok(self.size.min(on_disk.max(unsaved)))
+        self.size.min(on_disk.max(unsaved))
     }
 
     /// `CleartextFileChannel.writeLocked`: a position beyond EOF zero-fills the gap first.

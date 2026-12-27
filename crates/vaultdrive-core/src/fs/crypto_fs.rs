@@ -53,6 +53,8 @@ pub struct CryptoFsOptions {
     /// The same for folders on the way to a new file. The one it is in is always asked for right before
     /// the file gets its name.
     pub trust_folders_for: Duration,
+    /// How long a folder may be half there before that is reported.
+    pub arriving_takes: Duration,
 }
 
 impl Default for CryptoFsOptions {
@@ -64,6 +66,7 @@ impl Default for CryptoFsOptions {
             write_list: noop_write_list(),
             trust_checks_for: Duration::ZERO,
             trust_folders_for: Duration::ZERO,
+            arriving_takes: Duration::ZERO,
         }
     }
 }
@@ -129,7 +132,7 @@ impl CryptoFs {
         rng: Box<dyn Rng + Send>,
         rng_factory: RngFactory,
     ) -> Self {
-        let outstanding = Arc::new(Outstanding::default());
+        let outstanding = Arc::new(Outstanding::with_patience(options.arriving_takes));
         options.events = outstanding.filter(options.events);
         let OpenedVault {
             storage,

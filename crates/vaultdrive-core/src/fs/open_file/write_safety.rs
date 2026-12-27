@@ -176,8 +176,10 @@ impl OpenCryptoFile {
     }
 
     /// Closes the underlying OS ciphertext handle while keeping the `OpenCryptoFile` alive so a
-    /// rename or delete is not blocked by our own handle, and reopens lazily if needed later.
+    /// rename or delete is not blocked by our own handle, and reopens lazily if needed later. What was
+    /// read goes: until then others can change the file, and nobody looks.
     pub(crate) fn close_handle(&mut self) {
+        self.chunks.drop_clean();
         self.ahead = Default::default();
         self.file = Arc::new(Revoked);
         self.handle_closed = true;

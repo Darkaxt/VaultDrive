@@ -299,6 +299,56 @@ fn reads_rely_on_the_last_check_until_a_change_is_reported() {
     handle.read_exact_at(&mut buf, 0).unwrap_err();
 }
 
+/// The file is rewritten in place, shorter, while a part of the old one is in memory. Neither that part
+/// nor the end of the new one is taken for the old file.
+#[test]
+fn a_length_that_is_not_as_expected_ends_the_reliance_on_the_last_check() {
+    for rest in [Some(&b"xyz"[..]), None] {
+        let (dir, fs, _faults) = faulty_fs(CryptoFsOptions {
+            trust_checks_for: Duration::from_secs(3600),
+            ..Default::default()
+        });
+        fs.write_file(&path("/a.txt"), b"ABCDEF", true).unwrap();
+        let mut entry = fs.read_dir(&CleartextPath::root()).unwrap().remove(0);
+        let handle = fs.open_bound(&mut entry).unwrap();
+        handle.read_exact_at(&mut [0; 1], 0).unwrap();
+        let bytes = rest.map(|text| crate::encrypt_all(fs.cryptor_ref(), &mut OsRng, text));
+        let relative = entry.ciphertext_path.strip_prefix(virtual_root()).unwrap();
+        // `write` keeps the file and its id.
+        std::fs::write(
+            dir.path().join(relative),
+            bytes.map_or(Vec::new(), |b| b.unwrap()),
+        )
+        .unwrap();
+        for position in [1, 3, 6] {
+            assert!(handle.read_at(&mut [0; 2], position).is_err(), "{position}");
+        }
+    }
+}
+
+/// Another device changes both parts of a file in place after everybody was done with it here. Header,
+/// length and id stay the same.
+#[test]
+fn a_file_that_is_opened_again_shows_nothing_from_before() {
+    const PART: usize = 32 * 1024;
+    let (dir, fs) = test_fs(220, false);
+    let p = path("/a.bin");
+    fs.write_file(&p, &[b'o'; 2 * PART], true).unwrap();
+    let mut entry = fs.read_dir(&CleartextPath::root()).unwrap().remove(0);
+    let done = fs.open_bound(&mut entry).unwrap();
+    done.read_exact_at(&mut [0; 1], 0).unwrap();
+    done.cleanup().unwrap();
+    let other = reopen(dir.path());
+    let writer = other.open_file(&p, OpenOptions::read_write()).unwrap();
+    writer.write_all_at(&[b'n'; 2 * PART], 0).unwrap();
+    writer.close().unwrap();
+    let again = fs.open_bound(&mut entry).unwrap();
+    assert!(again.shares_file_with(&done), "the same file");
+    let mut both = vec![0; 2 * PART];
+    again.read_exact_at(&mut both, 0).unwrap();
+    assert!(both.iter().all(|b| *b == b'n'));
+}
+
 #[test]
 fn a_reported_change_ends_the_reliance_on_the_last_check() {
     type Report = fn(&CryptoFs, &Path);

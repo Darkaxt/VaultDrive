@@ -24,6 +24,9 @@ pub struct Faults {
     pub replaces_synced_draft: Mutex<Option<Vec<u8>>>,
     /// How often a file was read from.
     pub reads: AtomicUsize,
+    /// What was read is not returned while it is set, and how often that happened.
+    pub hold_answers: AtomicBool,
+    pub held_answers: AtomicUsize,
     /// How often something was asked by its path.
     pub lookups: AtomicUsize,
     pub hide_file_ids: AtomicBool,
@@ -55,6 +58,8 @@ impl Default for Faults {
             arrives_when_removed: Mutex::new(None),
             replaces_synced_draft: Mutex::new(None),
             reads: AtomicUsize::new(0),
+            hold_answers: AtomicBool::new(false),
+            held_answers: AtomicUsize::new(0),
             lookups: AtomicUsize::new(0),
             hide_file_ids: AtomicBool::new(false),
             arrives_with_removed_dir_id: Mutex::new(None),
@@ -167,7 +172,14 @@ impl StorageFile for TestFile {
         while position >= self.faults.hang_from.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        self.inner.read_at(buf, position)
+        let read = self.inner.read_at(buf, position);
+        if self.faults.hold_answers.load(Ordering::SeqCst) {
+            self.faults.held_answers.fetch_add(1, Ordering::SeqCst);
+            while self.faults.hold_answers.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        read
     }
     fn write_at(&self, buf: &[u8], position: u64) -> io::Result<usize> {
         let left = self.faults.writable_bytes.load(Ordering::SeqCst);

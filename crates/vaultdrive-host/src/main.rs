@@ -89,6 +89,7 @@ mod app {
     const TRUST_CHECKS_FOR: Duration = Duration::from_millis(20);
     /// Long enough for one file after the other to be copied into a folder.
     const TRUST_FOLDERS_FOR: Duration = Duration::from_secs(1);
+    const ARRIVING_TAKES: Duration = Duration::from_secs(60);
 
     // Not `println!`, which panics if nobody listens any more: the drive must still be taken down.
     fn say(line: &str) {
@@ -159,6 +160,7 @@ mod app {
             write_list,
             trust_checks_for: TRUST_CHECKS_FOR,
             trust_folders_for: TRUST_FOLDERS_FOR,
+            arriving_takes: ARRIVING_TAKES,
             ..CryptoFsOptions::default()
         };
         let view = VaultView::new(CryptoFs::open(opened, options), LISTING_TTL);

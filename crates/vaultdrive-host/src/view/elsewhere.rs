@@ -321,13 +321,12 @@ impl VaultView {
     /// Makes sure that `dir` still is where its path leads, before something is put into it. If not,
     /// the way there has to be looked for again.
     pub(super) fn is_reachable(&self, dir: &Directory, asked: Asked) -> io::Result<bool> {
-        for (i, node) in dir.nodes.iter().enumerate() {
-            if !self.fs.is_directory_at(node, &dir.trail[i + 1], asked)? {
-                self.invalidate_dir(&dir.trail[i].path);
-                return Ok(false);
-            }
+        let way: Vec<_> = dir.nodes.iter().zip(&dir.trail[1..]).collect();
+        let gone = self.fs.first_gone(&way, asked)?;
+        if let Some(i) = gone {
+            self.invalidate_dir(&dir.trail[i].path);
         }
-        Ok(true)
+        Ok(gone.is_none())
     }
 }
 

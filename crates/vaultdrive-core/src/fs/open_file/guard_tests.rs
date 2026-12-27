@@ -430,9 +430,9 @@ fn reads_stop_where_another_writer_cut_the_file() {
         "unsaved bytes are readable"
     );
     x.foreign_contents(&x.raw()[..HEADER + 28 + 30]);
-    assert_eq!(f.readable_size().unwrap(), 30);
+    assert_eq!(f.readable_size(f.file.metadata().unwrap().len), 30);
     assert!(is_conflict(f.flush()));
-    assert_eq!(f.readable_size().unwrap(), 30);
+    assert_eq!(f.readable_size(f.file.metadata().unwrap().len), 30);
 }
 
 /// cryptolib's whole-file writer (and so `encrypt_all`) ends a file whose size is a multiple of

@@ -71,20 +71,21 @@ impl CryptoFs {
         self.mapper.invalidate_path_mapping(&CleartextPath::root());
     }
 
-    /// Whether the directory stored at `node` still is `dir`, asked before something is put into it. If
-    /// not, the node is forgotten.
-    pub fn is_directory_at(
+    /// Which is the first of the directories on the way to something, each with the node it is stored at,
+    /// that is not there any more. Asked before something is put into the last. That node is forgotten.
+    pub fn first_gone(
         &self,
-        node: &Path,
-        dir: &CiphertextDirectory,
+        way: &[(&PathBuf, &CiphertextDirectory)],
         asked: Asked,
-    ) -> io::Result<bool> {
-        let dir_file = node.join(DIR_FILE_NAME);
-        let is_there = self.dir_ids.is_still(&dir_file, &dir.dir_id, asked)?;
-        if !is_there {
-            self.forget_node(node);
+    ) -> io::Result<Option<usize>> {
+        let dir_files: Vec<_> = way.iter().map(|(n, _)| n.join(DIR_FILE_NAME)).collect();
+        let ids = way.iter().map(|(_, dir)| dir.dir_id.as_str());
+        let asking: Vec<_> = dir_files.iter().map(PathBuf::as_path).zip(ids).collect();
+        let gone = self.dir_ids.first_gone(&asking, |_| asked)?;
+        if let Some(i) = gone {
+            self.forget_node(way[i].0);
         }
-        Ok(is_there)
+        Ok(gone)
     }
 
     /// Ties the open file of a node to the folders on its way, as `(node, directory)`. If it is new and

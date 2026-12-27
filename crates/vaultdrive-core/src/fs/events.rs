@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilesystemEvent {
@@ -207,32 +208,61 @@ impl fmt::Display for FilesystemEvent {
 pub type EventSink = Arc<dyn Fn(FilesystemEvent) + Send + Sync>;
 
 /// What listings found wrong and nobody has repaired yet, by content directory. Each of these is
-/// passed on once, and again if it comes back after a listing that did not find it.
+/// passed on once, and again if it comes back after a listing that did not find it. A folder that is
+/// only half there may just be arriving, or being made or deleted here at this moment, so that is only
+/// passed on if it is found again after some time.
 #[derive(Debug, Default)]
-pub struct Outstanding(Mutex<Found>);
+pub struct Outstanding {
+    found: Mutex<Found>,
+    patience: Duration,
+}
 
 #[derive(Debug, Default)]
 struct Found {
     /// How many listings were begun.
     passes: u64,
-    /// With the number of the last listing that was begun when it was found.
-    conditions: HashMap<PathBuf, HashMap<(&'static str, PathBuf), u64>>,
+    conditions: HashMap<PathBuf, HashMap<(&'static str, PathBuf), Condition>>,
+}
+
+#[derive(Debug)]
+struct Condition {
+    /// The number of the last listing that was begun when it was found.
+    pass: u64,
+    since: Instant,
+    is_told: bool,
 }
 
 impl Outstanding {
+    pub(crate) fn with_patience(patience: Duration) -> Self {
+        Self {
+            patience,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn filter(self: &Arc<Self>, events: EventSink) -> EventSink {
         let outstanding = self.clone();
         Arc::new(move |event| {
             if let Some((dir, path)) = event.found_by_listing() {
-                let mut found = super::lock(&outstanding.0);
+                let mut found = super::lock(&outstanding.found);
                 let pass = found.passes;
                 let conditions = found.conditions.entry(dir.to_path_buf()).or_default();
-                if conditions
-                    .insert((event.kind(), path.to_path_buf()), pass)
-                    .is_some()
-                {
+                let condition = conditions
+                    .entry((event.kind(), path.to_path_buf()))
+                    .or_insert_with(|| Condition {
+                        pass,
+                        since: Instant::now(),
+                        is_told: false,
+                    });
+                condition.pass = pass;
+                let is_early = matches!(
+                    event,
+                    FilesystemEvent::BrokenDirFile { .. } | FilesystemEvent::BrokenFileNode { .. }
+                ) && condition.since.elapsed() < outstanding.patience;
+                if condition.is_told || is_early {
                     return;
                 }
+                condition.is_told = true;
             }
             events(event);
         })
@@ -240,16 +270,16 @@ impl Outstanding {
 
     /// A listing begins. Its number is for [`end`](Self::end).
     pub(crate) fn begin(&self) -> u64 {
-        let mut found = super::lock(&self.0);
+        let mut found = super::lock(&self.found);
         found.passes += 1;
         found.passes
     }
 
     /// A listing of all of `dir` is complete: what it did not find is not there any more.
     pub(crate) fn end(&self, dir: &Path, pass: u64) {
-        let mut found = super::lock(&self.0);
+        let mut found = super::lock(&self.found);
         if let Some(conditions) = found.conditions.get_mut(dir) {
-            conditions.retain(|_, last| *last >= pass);
+            conditions.retain(|_, condition| condition.pass >= pass);
             if conditions.is_empty() {
                 found.conditions.remove(dir);
             }
@@ -285,6 +315,35 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_is_half_there_is_only_told_if_it_stays_like_that() {
+        let collected = EventCollector::new();
+        let patience = Duration::from_millis(200);
+        let outstanding = Arc::new(Outstanding::with_patience(patience));
+        let events = outstanding.filter(collected.sink());
+        let list = |is_broken: bool| {
+            let pass = outstanding.begin();
+            if is_broken {
+                events(FilesystemEvent::BrokenDirFile {
+                    ciphertext_path: "x/a/dir.c9r".into(),
+                });
+                events(FilesystemEvent::BrokenFileNode {
+                    cleartext_path: "b".into(),
+                    ciphertext_path: "x/b".into(),
+                });
+            }
+            outstanding.end(Path::new("x"), pass);
+            collected.take().len()
+        };
+        assert_eq!(list(true), 0);
+        std::thread::sleep(patience);
+        assert_eq!(list(false), 0, "it was only arriving");
+        assert_eq!(list(true), 0, "and this is another time");
+        std::thread::sleep(patience);
+        assert_eq!(list(true), 2);
+        assert_eq!(list(true), 0);
+    }
+
+    #[test]
     fn many_conditions_are_remembered_and_one_that_was_repaired_is_told_again() {
         let collected = EventCollector::new();
         let outstanding = Arc::new(Outstanding::default());
@@ -306,7 +365,7 @@ mod tests {
         assert_eq!(list(1..10_001), 0);
         assert_eq!(list(0..10_001), 1);
         assert_eq!(list(0..0), 0);
-        assert!(crate::fs::lock(&outstanding.0).conditions.is_empty());
+        assert!(crate::fs::lock(&outstanding.found).conditions.is_empty());
     }
 }
 

@@ -390,18 +390,16 @@ impl FileHandle {
     /// nobody finds it. That folder itself is asked for now; who copies a tree would wait longest for
     /// the ones above it, which seldom change.
     fn assert_way(ctx: &PublishContext, file: &OpenCryptoFile) -> io::Result<()> {
-        for (i, (dir_file, id)) in file.way().iter().enumerate() {
-            let is_its_own = i + 1 == file.way().len();
-            let asked = if is_its_own {
-                Asked::Now
-            } else {
-                Asked::Lately
-            };
-            if !ctx.mapper.dir_ids.is_still(dir_file, id, asked)? {
-                return Err(crate::fs::write_conflict("the folder of the new file"));
-            }
+        let way = file.way().iter();
+        let way: Vec<_> = way.map(|(d, id)| (d.as_path(), id.as_str())).collect();
+        let asked = |i| match i + 1 == way.len() {
+            true => Asked::Now,
+            false => Asked::Lately,
+        };
+        match ctx.mapper.dir_ids.first_gone(&way, asked)? {
+            Some(_) => Err(crate::fs::write_conflict("the folder of the new file")),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn emit_save_failed(&self, path: Option<&Path>, err: &io::Error) {
