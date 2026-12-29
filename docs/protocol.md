@@ -147,7 +147,7 @@ Opening a file is the tray's business and clears nothing.
 |---|---|
 | `in_use_elsewhere` | `vault`, `file` (for `edit_anyway`), `path`, `program`; at most once a minute for the same file and program |
 | `problem` | `vault`, `kind`, `path` or null: a conflict copy was made, a file could not be saved or deleted, contents failed to decrypt, a folder is broken |
-| `health` | `run`, `check`, `progress` (0 to 1), `results`: new ones with `item`, `severity` (`good`, `info`, `warn`, `critical`), `text`, `can_fix`; `done` at the end |
+| `health` | `run`, `check`, `progress` (0 to 1), `results`: new ones with `item`, `kind` (a fixed word for this sort of finding, the same for all of them and without a path, for "repair all of a kind"), `severity` (`good`, `info`, `warn`, `critical`), `text`, `can_fix`; `done` at the end |
 | `ending` | `why`: the host ends on purpose or because something hangs |
 
 `edit_anyway` lets programs on this device open the file for writing although another device says that it has it open. It holds for that file until the other device closes it or the vault is locked; the comparison before each save and the conflict copies go on protecting both versions.
