@@ -139,9 +139,17 @@ Opening a file is the tray's business and clears nothing.
 
 `HELLO_FIRST`, `PROTOCOL`, `BAD_REQUEST`, `UNKNOWN_COMMAND`, `NO_SUCH_VAULT`, `NO_SUCH_ITEM`, `BUSY` (with `holders`), `UNLOCKED`, `ANOTHER_VAULT_UNLOCKED`, `IN_USE_BY_ANOTHER_HOST`, `WRONG_PASSWORD`, `WRONG_RECOVERY_KEY`, `WEAK_PASSWORD`, `NOT_A_VAULT`, `NOT_SUPPORTED`, `FOLDER_NOT_EMPTY`, `DRIVE_IN_USE`, `NO_DRIVE_FREE`, `NO_WINFSP`, `STORAGE` (the vault folder does not answer or refuses), `INTERNAL`. `message` is English and for logs; a program that shows something to people words it by the code.
 
-## Unlocking from another program
+## The tray from another program
 
 `VaultDrive.exe --unlock "<vault folder>"` opens the tray's unlock window for that folder, in the tray that runs already or in a new one. The password never passes through the caller.
+
+`VaultDrive.exe --check "<vault folder>"` opens the window with the files to check and the leftovers of that vault; if it is locked, the unlock window first.
+
+The program is found under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\App Paths\VaultDrive.exe`, whose default value is its full path. The installer writes it, and the tray corrects it at its start if it is missing or leads to a program that is not there.
+
+## Recognising the drive
+
+The file system name of the volume is `VaultDrive`. This is a fixed value of this protocol; the label and the serial number are not.
 
 ## Size of a stored file
 

@@ -120,7 +120,7 @@ Owner's words for this part: "I need something like TrueCrypt but with a modern 
 - T10 Notifications when a vault was locked and why, when the storage went away and which files to check, and for conflict copies and failed saves, with a list of the latest events in the window. No notification repeats itself.
 - T11 For an unlocked vault: drive, folder, real and stored size, number of files, free space, whether read-only, speed of reading and writing now.
 - T12 Settings: start with Windows, lock rules (H2), offer to unlock again when the user comes back, open the drive after unlocking, notifications, light, dark or as Windows, and a shortcut key each to lock at once and to open the window. Kept in one file in local application data, without any secret.
-- T13 `--unlock "<folder>"` as in the protocol, and `--lock` to lock from a script or shortcut.
+- T13 `--unlock "<folder>"` and `--check "<folder>"` as in the protocol, `--lock` to lock from a script or shortcut, and the program's registration under App Paths, so that other programs find it.
 - T14 The password is never a `string`: the box hands its characters to a pinned buffer that is wiped after sending. Windows with a password or a recovery key are kept out of screenshots and screen sharing.
 - T15 Everything works with the keyboard and a screen reader, at 100 to 300 % scaling and in Windows' high contrast; every state has a word or a shape beside its colour.
 - T16 English texts, all in one resource file.
