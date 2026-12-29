@@ -71,7 +71,7 @@ Answers `{"ok": true}` and sends events from then on, first one `mounted` for ea
 | `changed` | a state other than the figures changed | `item` |
 | `figures` | the figures changed, at most once in 3 seconds | `vault`, `figures` |
 
-`why`: `asked`, `idle`, `sleep`, `workstation_locked`, `session_end`, `storage_lost`, `quit`.
+`why`: `asked`, `idle`, `sleep`, `workstation_locked`, `screen_saver`, `session_end`, `storage_lost`, `quit`.
 
 ### `lock`
 
@@ -96,13 +96,20 @@ The answer to a lock that happened comes when the drive is gone, with `check_fil
 | Command | Fields | Secrets in | Answer |
 |---|---|---|---|
 | `inspect` | `folder` | | `kind`: `vault`, `empty`, `not_a_vault`, `missing`, `not_supported` (with `reason`), `needs_restore` (a vault file is missing) |
-| `create` | `folder` (missing or empty), `write_readme` | password | secret: the recovery key, shown once |
-| `unlock` | `folder`, `drive` or `null` for the first free one from the end of the alphabet, `read_only` | password | `item` when the drive is there |
+| `create` | `folder` (missing or empty), `write_readme`, `max_name` (36 to 220, default 220) | password | secret: the recovery key, shown once |
+| `unlock` | `folder`, `drive` or `null` for the first free one from the end of the alphabet, `read_only`, `remember` | password, or none with `"remembered": true` | `item` when the drive is there |
 | `change_password` | `folder` | old, new | |
 | `show_recovery_key` | `folder` | password | secret: the recovery key |
 | `reset_password` | `folder` | recovery key, new password | |
 | `restore_files` | `folder` | recovery key, new password | rebuilds missing `masterkey.cryptomator` / `vault.cryptomator` |
-| `lock_rules` | `idle_minutes` (0 is never, else 1 to 1440), `on_sleep`, `on_workstation_lock` | | |
+| `remembered` | | | `vaults`: `folder` of each vault whose key is kept |
+| `forget` | `folder`, or none for all | | |
+| `health_start` | `folder`, `fix` (default false) | password | `run`; events follow |
+| `health_fix` | `run`, `items`: numbers from the results | | `fixed`, `failed`: numbers |
+| `health_end` | `run` | | stops a run that goes on, and forgets its key |
+| `stats` | `vault` | | since unlocking: `bytes_read`, `bytes_written`, `bytes_decrypted`, `bytes_encrypted`, `cache_accesses`, `cache_hits`; `cipher` |
+| `log` | `on` | | `path` of the log; off at each start |
+| `lock_rules` | `idle_minutes` (0 is never, else 1 to 1440), `on_sleep`, `on_workstation_lock`, `on_screen_saver`, `forget` (with every lock by these rules) | | |
 | `check_list` | `vault` | | `items`, below |
 | `check_done` | `vault`, `item`, `action` | | `path` where `action` made a file |
 | `edit_anyway` | `vault`, `file` | | |
@@ -111,7 +118,10 @@ The answer to a lock that happened comes when the drive is gone, with `check_fil
 
 - `create`, `change_password`, `show_recovery_key`, `reset_password` and `restore_files` need no unlocked vault. They are refused with `UNLOCKED` for a vault that is unlocked where they would write.
 - A password is taken as it is typed, normalised to NFC as Cryptomator does. A new password has at least 8 characters.
-- `lock_rules` holds until the host ends; the tray sends it again after each start. Until then the host uses its defaults: never when idle, on sleep, on workstation lock.
+- `lock_rules` holds until the host ends; the tray sends it again after each start. Until then the host uses its defaults: never when idle, on sleep, on workstation lock, not with the screen saver, forget nothing.
+- `remember` keeps the key of the vault, not the password, in the memory of the host after locking. It goes with `forget`, a changed or reset password, the end of the Windows session and the end of the host, also a forced one. `"remembered": true` without a key kept answers `NOT_REMEMBERED`.
+- `health_start` with `fix` needs a locked vault (`UNLOCKED`) and holds it: it cannot be unlocked until `health_end`. A run ends with the connection that started it.
+- The log has times, kinds, counts and error codes, no paths and no names; it is in local application data, at most 1 MiB and one older file.
 - A wrong password answers `WRONG_PASSWORD`, a wrong recovery key `WRONG_RECOVERY_KEY`.
 
 ### Files to check after an unclean stop
@@ -131,17 +141,18 @@ Opening a file is the tray's business and clears nothing.
 |---|---|
 | `in_use_elsewhere` | `vault`, `file` (for `edit_anyway`), `path`, `program`; at most once a minute for the same file and program |
 | `problem` | `vault`, `kind`, `path` or null: a conflict copy was made, a file could not be saved or deleted, contents failed to decrypt, a folder is broken |
+| `health` | `run`, `check`, `progress` (0 to 1), `results`: new ones with `item`, `severity` (`good`, `info`, `warn`, `critical`), `text`, `can_fix`; `done` at the end |
 | `ending` | `why`: the host ends on purpose or because something hangs |
 
 `edit_anyway` lets programs on this device open the file for writing although another device says that it has it open. It holds for that file until the other device closes it or the vault is locked; the comparison before each save and the conflict copies go on protecting both versions.
 
 ## Errors
 
-`HELLO_FIRST`, `PROTOCOL`, `BAD_REQUEST`, `UNKNOWN_COMMAND`, `NO_SUCH_VAULT`, `NO_SUCH_ITEM`, `BUSY` (with `holders`), `UNLOCKED`, `ANOTHER_VAULT_UNLOCKED`, `IN_USE_BY_ANOTHER_HOST`, `WRONG_PASSWORD`, `WRONG_RECOVERY_KEY`, `WEAK_PASSWORD`, `NOT_A_VAULT`, `NOT_SUPPORTED`, `FOLDER_NOT_EMPTY`, `DRIVE_IN_USE`, `NO_DRIVE_FREE`, `NO_WINFSP`, `STORAGE` (the vault folder does not answer or refuses), `INTERNAL`. `message` is English and for logs; a program that shows something to people words it by the code.
+`HELLO_FIRST`, `PROTOCOL`, `BAD_REQUEST`, `UNKNOWN_COMMAND`, `NO_SUCH_VAULT`, `NO_SUCH_ITEM`, `BUSY` (with `holders`), `UNLOCKED`, `ANOTHER_VAULT_UNLOCKED`, `IN_USE_BY_ANOTHER_HOST`, `WRONG_PASSWORD`, `WRONG_RECOVERY_KEY`, `NOT_REMEMBERED`, `WEAK_PASSWORD`, `NOT_A_VAULT`, `NOT_SUPPORTED`, `FOLDER_NOT_EMPTY`, `DRIVE_IN_USE`, `NO_DRIVE_FREE`, `NO_WINFSP`, `STORAGE` (the vault folder does not answer or refuses), `INTERNAL`. `message` is English and for logs; a program that shows something to people words it by the code.
 
 ## The tray from another program
 
-`VaultDrive.exe --unlock "<vault folder>"` opens the tray's unlock window for that folder, in the tray that runs already or in a new one. The password never passes through the caller.
+`VaultDrive.exe --unlock "<vault folder>"` (optionally `--drive V:`, `--read-only`, `--open`) opens the tray's unlock window for that folder, in the tray that runs already or in a new one. The password never passes through the caller.
 
 `VaultDrive.exe --check "<vault folder>"` opens the window with the files to check and the leftovers of that vault; if it is locked, the unlock window first.
 

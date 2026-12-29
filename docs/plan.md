@@ -32,3 +32,15 @@ Design audit: AUTHORIZE at 7424000 (request vaultdrive-1797882572506); remaining
 - A crash during a large write (media) and what the owner sees after.
 - A source folder whose git state cannot be read during migration.
 - Running the helper twice (resume after interruption) without duplicating or losing entries.
+
+## Parts of Stage 6
+
+Each part is written from a few files, merged, then built, checked and audited together.
+
+| Part | Requirements | Depends on |
+|---|---|---|
+| Host service: engine, lock rules, pipes, health runs, remembered keys | H1–H3, protocol, the host side of T7, T17, T19 | — |
+| Drive facts: size, counting, paths, holders, files to check, edit anyway | H4–H6, F1–F3, F5 | — |
+| Tray: windows, icon, notifications, settings | T1–T20, H5, F5 | protocol |
+| Cache trimmer (outside this repository) | S4 | name of the object |
+| Checks with the real programs: `tools/host-e2e.py`, `tools/tray-e2e` (UI Automation), comparison with `docs/originals.md` | all | all |
