@@ -99,7 +99,7 @@ The answer to a lock that happened comes when the drive is gone, with `check_fil
 | Command | Fields | Secrets in | Answer |
 |---|---|---|---|
 | `inspect` | `folder` | | `kind`: `vault`, `empty`, `not_a_vault`, `missing`, `not_supported` (with `reason`), `needs_restore` (a vault file is missing) |
-| `create` | `folder` (missing or empty), `write_readme`, `max_name` (36 to 220, default 220) | password | secret: the recovery key, shown once |
+| `create` | `folder` (missing or empty), `write_readme`, `max_name` (36 to 220, default 220) | password | secret: the recovery key, shown once; a folder whose name starts with a dot is marked as hidden, here and again at each `unlock` |
 | `unlock` | `folder`, `drive` or `null` for the first free one from the end of the alphabet, `read_only`, `remember` | password, or none with `"remembered": true` | `item` when the drive is there |
 | `change_password` | `folder` | old, new | |
 | `show_recovery_key` | `folder` | password | secret: the recovery key |
