@@ -41,6 +41,9 @@ Each part is written from a few files, merged, then built, checked and audited t
 |---|---|---|
 | Host service: engine, lock rules, pipes, health runs, remembered keys | H1–H3, protocol, the host side of T7, T17, T19 | — |
 | Drive facts: size, counting, paths, holders, files to check, edit anyway | H4–H6, F1–F3, F5 | — |
-| Tray: windows, icon, notifications, settings | T1–T20, H5, F5 | protocol |
+| Host, second round: quiet locking, files that stay open, careful repair, news for a tray that comes later | H2, H3, H7, T17, T19 | first round |
+| Tray 1, skeleton and proofs: one instance, icon, `hello` on both pipes with the check of the other end, one window, a control that draws secrets, UI Automation driving icon and window | T1, T2, T14 | protocol |
+| Tray 2, every day: vaults, unlock, lock, facts, notifications, settings, command line, remembered keys | T3, T5, T6, T10–T13, T15, T16, T19 | tray 1 |
+| Tray 3, now and then: create, passwords and recovery key, files to check, edit anyway, check a vault, find a file, help | T4, T7–T9, T17, T18, T20 | tray 1 |
 | Cache trimmer (outside this repository) | S4 | name of the object |
 | Checks with the real programs: `tools/host-e2e.py`, `tools/tray-e2e` (UI Automation), comparison with `docs/originals.md` | all | all |
