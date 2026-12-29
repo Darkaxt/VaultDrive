@@ -95,6 +95,36 @@ Danger case: the sync client replaces a file that is open on the PC.
 - **It replaces nothing.** A beacon travels through the cloud and takes seconds, and the Cryptomator apps neither write nor read one. The guard of open files, the comparison before each save and the conflict copies keep working without it.
 - The in-use markers of Cryptomator (`.c9u`) need its paid Hub and say only that a file is open. Times and limits are taken from there; the files themselves are ignored, as before.
 
+## Tray and host service (Stage 6)
+
+Owner's words for this part: "I need something like TrueCrypt but with a modern take", "For day to day on Windows I just need a responsive mapped unit drive." and, on the first version, create, unlock, lock, change password and recovery key in a tray program. What TrueCrypt and Cryptomator offer is listed row by row in [`docs/originals.md`](../../originals.md), each row with its requirement here or the reason it is left out. How programs talk to the host is in [`docs/protocol.md`](../../protocol.md).
+
+**Host**
+- H1 `vaultdrive-host serve` offers the two pipes of the protocol; `mount` stays for tests and scripts and goes the same way inside.
+- H2 Locking by itself: when nothing used the drive for the chosen minutes (default never), when the computer goes to sleep, when the workstation is locked and at the end of the Windows session. Open windows and files that are only read do not hold it up. If something is being written it locks as soon as that is done; when the computer sleeps it writes out what it can first, and locks on waking if there was no time. The user is told in both cases.
+- H3 While a vault is unlocked the named object of S4 exists; it goes when the keys are gone.
+- H4 The drive's size: total is the real size of the vault plus the free space of the drive below, free is that free space. Until the vault is counted for the first time, the drive below is reported. Counting only lists folders, runs in the background with low priority, never delays a program, and follows changes without counting everything again.
+- H5 Files that were open for writing at an unclean stop, and temporary files left behind, are given with their real names where these can still be found. For this the write list keeps the encrypted path of the file, the place it was going to have, and the folders above it: still nothing in clear.
+- H6 The user may edit a file that another device has open anyway (see the beacons).
+
+**Tray**
+- T1 One instance per Windows session, starting with Windows if the user wants (default on, asked at the first start). It starts the host, connects again if it finds one, and starts it anew if it ended. If the tray ends while a vault is unlocked it asks whether to lock; the drive never goes without the user having chosen that.
+- T2 The tray icon shows locked, unlocked and "look here" by shape, not only by colour. Its menu has: open the drive, unlock or lock per vault, lock now, open the window, settings, quit. A double click opens the drive, or the unlock window when locked.
+- T3 Vaults it knows are remembered with folder, name, drive letter, read-only and whether to offer unlocking at the start; the list can be changed and entries removed, which never touches the vault. Dropping a vault folder or its `vault.cryptomator` on the window adds it.
+- T4 Create: choose the parent folder and a name (the vault gets a new folder of its own, nothing that exists is encrypted or changed); password twice with a hint of its strength and at least 8 characters; then the recovery key, which can be copied or printed and must be confirmed as saved before the window closes.
+- T5 Unlock with the password, a drive letter or the first free one, and read-only if wanted. A wrong password says so and lets the user try again. While it works the window stays usable. Afterwards the drive opens in Explorer if the user wants (default on).
+- T6 Lock: at once if nothing is being written; otherwise it names the programs and offers to lock when they are done, to wait, or to lock now with a warning that changes may be lost.
+- T7 Change the password, with the note that older versions of the key file in the cloud still open with the old one; show the recovery key again after asking for the password; set a new password with the recovery key; rebuild missing vault files with it.
+- T8 After an unclean stop: the files to check and what was left behind, each with open, keep, and for leftovers delete (asked again, as it cannot be undone).
+- T9 A program refused because another device has the file open: a notification that names the file, with "edit anyway" and what that means.
+- T10 Notifications when a vault was locked and why, when the storage went away and which files to check, and for conflict copies and failed saves, with a list of the latest events in the window. No notification repeats itself.
+- T11 For an unlocked vault: drive, folder, real and stored size, number of files, free space, whether read-only, speed of reading and writing now.
+- T12 Settings: start with Windows, lock rules (H2), offer to unlock again when the user comes back, open the drive after unlocking, notifications, light, dark or as Windows, and a shortcut key each to lock at once and to open the window. Kept in one file in local application data, without any secret.
+- T13 `--unlock "<folder>"` as in the protocol, and `--lock` to lock from a script or shortcut.
+- T14 The password is never a `string`: the box hands its characters to a pinned buffer that is wiped after sending. Windows with a password or a recovery key are kept out of screenshots and screen sharing.
+- T15 Everything works with the keyboard and a screen reader, at 100 to 300 % scaling and in Windows' high contrast; every state has a word or a shape beside its colour.
+- T16 English texts, all in one resource file.
+
 ## Locking (#12)
 
 - Only open **write** handles or unflushed data block a lock. Read handles and Explorer windows do not.
@@ -156,7 +186,7 @@ Rules that follow (replace the earlier mirror-mode assumptions):
 - **S1 Location.** The vault is a folder inside My Drive on the streaming drive. No local mirror; no VaultDrive disk cache.
 - **S2 Unlock guard.** The "fully local" guard is dropped (cache state is not observable through file attributes). At unlock the host checks that the vault root files (`vault.cryptomator`, `masterkey.cryptomator`, root `d/` folder) are readable and refuses otherwise.
 - **S3 Storage can vanish.** The host survives the streaming drive disappearing at any time (trimmer, Drive restart, sign-out): any I/O failure of the backing store triggers a forced lock — keys zeroized, all ciphertext handles closed, the open-for-writing list kept — and the tray tells the owner which files to check. No crash, no retry storm.
-- **S4 Coexistence with the trimmer.** While a vault is unlocked, the host holds a session-local named object `Local\VaultDrive.VaultUnlocked`. The trimmer is extended (Stage 6, in the trimmer's own folder) to skip its run while that object exists, logging the skip. On workstation lock the host locks the vault as soon as no write is pending, which releases the object so a later trimmer run can proceed.
+- **S4 Coexistence with the trimmer.** While a vault is unlocked, the host holds a session-local named object `Local\VaultDrive.VaultUnlocked`. The trimmer is extended (Stage 6, in the trimmer's own folder) to wait up to 5 minutes for that object to go, because both start with the workstation being locked, and to skip its run if it is still there, logging the skip. On workstation lock the host locks the vault as soon as no write is pending, which releases the object so a later trimmer run can proceed.
 - **S5 Responsiveness baseline.** The thresholds in "Responsiveness" are measured against a plain folder on the same streaming drive with warm cache, not local NTFS. First-open downloads are measured and reported separately, not held to those thresholds.
 - **S6 Keep offline.** Folders the owner must have without a connection (e.g. travel documents) can be pinned "available offline" in Drive for Desktop, which the trimmer never evicts. v1 documents how to find the ciphertext folder for a cleartext folder; a tray action for it is a later feature.
 - **S7 Migration and the cache disk.** Uploads are staged in Drive's cache until sent. The migration helper pauses when free space on the cache disk falls below a reserve (default 50 GB) or pending uploads exceed a ceiling, and resumes when both recover; it never fills the disk.
