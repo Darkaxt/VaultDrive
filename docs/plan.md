@@ -45,7 +45,23 @@ Each part is written from a few files, merged, then built, checked and audited t
 | Tray 1, skeleton and proofs: one instance, icon, `hello` on both pipes with the check of the other end, one window, a control that draws secrets, UI Automation driving icon and window | T1, T2, T14 | protocol |
 | Tray 2, every day: vaults, unlock, lock, facts, notifications, settings, command line | T3, T5, T6, T10–T13, T15, T16 | tray 1 |
 | Tray 3, now and then: create, files to check, edit anyway, check a vault, help | T4, T8, T9, T15, T17, T20 | tray 1 |
-| Host, third round: the key made and kept, vault files put back, commands that go | H8, the host side of T5, T7, T19 | second round, the audit of the documents |
-| Tray 4, simpler: the menu, create in one step, opening by itself, save the key; the windows for passwords, recovery, finding a file and the shortcuts removed | T2, T4, T5, T7, T12, T13, T17, T19 | tray 1 to 3, the protocol of the third round |
+| Host, third round: the key made, kept and proved, version 2 of the control pipe, `news` and `heard`, the trimmer's minute, script mounts by the same rules; the commands that go | H1, H2, H7, H8, S4, the host side of T5, T7, T19 | second round, the audit of the documents |
+| Tray 4, simpler: the menu, create in one step, save and prove the key, opening by itself; the windows for passwords, recovery and finding a file removed | T2, T4, T5, T7, T8, T12, T13, T16, T17, T19 | tray 1 to 3, the third round |
 | Cache trimmer (outside this repository) | S4 | name of the object |
 | Checks with the real programs: `tools/host-e2e.py`, `tools/tray-e2e` (UI Automation), comparison with `docs/originals.md` | all | all |
+
+The third round proves on throwaway data, before the tray is wired to it: an entry survives a new start and is read back; the store switched off, and a password too long for it; a failure before and after the vault is made leaves no entry behind and touches no other; two vaults made at the same path, and one that moved; a vault opened in a clean Windows profile with the saved copy alone, and with a vault file missing (official app); the trimmer's object set before, while and after a vault opens, during a copy, and by a program that is killed.
+
+Every way in and its check with the joined programs:
+
+| What the user does | Ways in | Seen |
+|---|---|---|
+| create | menu, `--create`, offer for an empty folder | nothing asked but place and name; not open before the copy is proved, also after a new start; then open |
+| add, on a new computer, relocate, a folder that had another vault | menu, drop, path on the command line, "new place" | asked once at most; the right key for the right vault; the other vault's entry untouched |
+| open | sign-in, cloud drive back, menu, double click, shortcut, `--unlock` | without a question; not after the user's own lock; key missing or refused asks, in the background only as a notification |
+| lock | menu, shortcut, `--lock`, status pipe, end of the session, trimmer, the rules if chosen | a copy of 2000 files and an open document are not cut; locking Windows changes nothing by default |
+| scripts | `vaultdrive-host mount` | the trimmer's minute and the end of the session as in the service |
+| files to check | notification, menu, `--check` | open, recover, delete; told once per incident, also after a new connection |
+| check and repair | window, offer after a problem | ends with a lock; repairs only what is found again |
+| forget a key | removing a vault | only with a proved copy |
+| another version | new tray with an old host and the other way round, drive open | the drive stays until the user agrees |

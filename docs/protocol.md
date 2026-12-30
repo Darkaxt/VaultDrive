@@ -38,7 +38,7 @@ The first request on a connection must be `hello`; anything else is refused with
 
 The tray adds `"role": "tray"` on the control pipe, and sends `bye` before it ends on purpose (H7).
 
-A client asking for a version the host does not speak gets `PROTOCOL` with `"supported": [1]`.
+A client asking for a version the host does not speak gets `PROTOCOL` with `"supported"`, the list for that pipe. The status pipe speaks version 1 and stays compatible. The control pipe speaks version 2 only: its commands changed on 30 December 2026. A tray asks for 2 first of all; from a host that answers with 1 alone it uses nothing but `list` and `lock` on the status pipe and `quit`, says that another version is running, and replaces it as in T1.
 
 ## Commands on both pipes
 
@@ -74,7 +74,7 @@ Answers `{"ok": true}` and sends events from then on, first one `mounted` for ea
 | `changed` | a state other than the figures changed | `item` |
 | `figures` | the figures changed, at most once in 3 seconds | `vault`, `figures` |
 
-`why`: `asked`, `idle`, `sleep`, `workstation_locked`, `screen_saver`, `session_end`, `storage_lost`, `quit`.
+`why`: `asked`, `idle`, `sleep`, `workstation_locked`, `screen_saver`, `session_end`, `storage_lost`, `storage_busy` (the trimmer's minute, S4), `quit`.
 
 ### `lock`
 
@@ -99,14 +99,15 @@ The answer to a lock that happened comes when the drive is gone, with `check_fil
 | Command | Fields | Secrets in | Answer |
 |---|---|---|---|
 | `inspect` | `folder` | | `kind`: `vault`, `empty`, `not_a_vault`, `missing`, `not_supported` (with `reason`), `needs_restore` (a vault file is missing) |
-| `create` | `folder` (missing or empty), `write_readme`, `max_name` (36 to 220, default 220) | none: the host makes the password and keeps it (H8) | `KEY_STORE` if Windows does not keep it, and nothing is made; a folder whose name starts with a dot is marked as hidden, here and again at each `unlock` |
-| `unlock` | `folder`, `drive` or `null` for the first free one from the end of the alphabet, `read_only` | none: the kept password is used; or a password, which is kept if it was right | `item` when the drive is there, `restored`: vault files that were put back; without a kept password `NO_KEY`, for a kept one that is refused `WRONG_PASSWORD` |
-| `show_key` | `folder` | | secrets: the password, the recovery key |
-| `kept_keys` | `folders` | | `folders`: those of them whose password is kept |
-| `forget_key` | `folder` | | removes the kept password; `UNLOCKED` while the vault is open |
-| `health_start` | `folder`, `fix` (default false) | none, or a password where none is kept | `run`; events follow |
+| `create` | `folder` (missing or empty), `write_readme` | none: the host makes the password and keeps it (H8) | `KEY_STORE` if Windows does not keep it, and nothing is made; the vault is `unproved` until `prove_copy`; a folder whose name starts with a dot is marked as hidden, here and again at each `unlock` |
+| `unlock` | `folder`, `drive` or `null` for the first free one from the end of the alphabet, `read_only`, `by_itself` (T5) | none: the kept password is used; or a password or saved copy, which is kept if it was right | `item` when the drive is there; `kept` false if Windows did not keep it. `NO_KEY`, `WRONG_PASSWORD` (typed), `KEY_REFUSED` (kept), `COPY_NOT_PROVED`, `FILE_MISSING` with `file`, `STORAGE_BUSY`, and with `by_itself` also `NOT_NOW` |
+| `show_key` | `folder` | | secret: the saved copy; `NO_KEY` |
+| `prove_copy` | `folder` | what the user pasted | `WRONG_COPY` with `missing`: `key`, `recovery_key` |
+| `kept_keys` | `folders` | | for each: `kept`, `proved` |
+| `forget_key` | `folder` | the saved copy or the password | removes the kept password; `UNLOCKED` while the vault is open, `COPY_NOT_PROVED`, `WRONG_COPY` |
+| `health_start` | `folder`, `fix` (default false) | none, or a password where none is kept | `run`; events follow. Errors as for `unlock`. Without `fix` it ends with every lock |
 | `health_fix` | `run`, `items`: numbers from the results | | `fixed`, `failed`, `skipped`: numbers; skipped is what a new look no longer finds or what changed in the last 10 minutes or since the run began |
-| `health_end` | `run` | | stops a run that goes on, and forgets its key |
+| `health_end` | `run` | | stops a run that goes on, and wipes its key |
 | `stats` | `vault` | | since unlocking: `bytes_read`, `bytes_written`, `bytes_decrypted`, `bytes_encrypted`, `cache_accesses`, `cache_hits`; `cipher` |
 | `log` | `on` | | `path` of the log; off at each start |
 | `lock_rules` | `idle_minutes` (0 is never, else 1 to 1440), `on_sleep`, `on_workstation_lock`, `on_screen_saver`, `still_open_minutes` (0 is never) | | |
@@ -114,15 +115,16 @@ The answer to a lock that happened comes when the drive is gone, with `check_fil
 | `check_done` | `vault`, `item`, `action` | | `path` where `action` made a file |
 | `edit_anyway` | `vault`, `file` | | |
 | `problems` | `vault` | | `items`: what `problem` events said since unlocking, at most 200, with their time `at` |
-| `news` | | | `last_lock`: the last `locked` event as on this pipe, with `at`, or null; `problems`: the oldest first; both only while not `heard`, with `more` if there are further ones |
-| `heard` | `seq` | | the tray has told all up to this number. On the control pipe each `locked` and `problem` event, and each of them in `news`, has a `seq` that only grows while the host runs; the tray asks for `news` again until there is no `more` |
+| `news` | | | `last_lock`: the last `locked` event as on this pipe, with `at`, or null; `problems`: the oldest first; only what is not `heard`, ordered by `seq`; `more` if there is further, `through`: the last `seq` up to which this answer is complete |
+| `heard` | `seq` | | the tray has told all up to this number, which is a `through` or a live event with nothing open before it |
 | `bye` | | | the tray ends on purpose |
 | `quit` | `mode` as in `lock` | | ends the host after locking |
 
-- `create` and `show_key` need no unlocked vault.
+- `create`, `prove_copy` and `show_key` need no unlocked vault.
+- `locked` and `problem` events and what `news` has carry a `seq` that only grows; `hello` on the control pipe gives `run`, an id of this life of the host. The tray first fetches `news` until there is no `more` and holds live events back until then; it tells each pair of `run` and `seq` once, and says `heard` after telling. If it crashes in between, the host has it still.
 - A password is taken as it is typed, normalised to NFC as Cryptomator does.
-- `lock_rules` holds until the host ends; the tray sends it again after each start. Until then the host uses its defaults: never when idle, on sleep, on workstation lock, not with the screen saver, never while files are open for writing.
-- The entry in the Credential Manager is a generic one of this user on this computer, named `VaultDrive/<id of the vault>`. The host writes and reads it; the tray never does.
+- `lock_rules` holds until the host ends; the tray sends it again after each start. Until then the host locks by none of them.
+- The entry in the Credential Manager is a generic one of this user on this computer, named `VaultDrive/<jti of the vault>`. The host writes and reads it; the tray never does. The `vault` of `list` names a folder while the host runs and is not that id.
 - A folder that is not there answers `STORAGE`.
 - `health_start` with `fix` needs a locked vault (`UNLOCKED`) and holds it: it cannot be unlocked (`BUSY`) until `health_end`. A run ends with the connection that started it.
 - The log has times, kinds, counts and error codes, no paths and no names; it is in local application data, at most 1 MiB and one older file.
@@ -152,11 +154,11 @@ Opening a file is the tray's business and clears nothing.
 
 ## Errors
 
-`HELLO_FIRST`, `PROTOCOL`, `BAD_REQUEST`, `UNKNOWN_COMMAND`, `NO_SUCH_VAULT`, `NO_SUCH_ITEM`, `BUSY` (with `holders`), `UNLOCKED`, `ANOTHER_VAULT_UNLOCKED`, `IN_USE_BY_ANOTHER_HOST`, `WRONG_PASSWORD`, `WRONG_RECOVERY_KEY`, `NOT_REMEMBERED`, `MAX_NAME_NEEDED`, `WEAK_PASSWORD`, `NOT_A_VAULT`, `NOT_SUPPORTED`, `FOLDER_NOT_EMPTY`, `DRIVE_IN_USE`, `NO_DRIVE_FREE`, `NO_WINFSP`, `STORAGE` (the vault folder does not answer or refuses), `INTERNAL`. `message` is English and for logs; a program that shows something to people words it by the code.
+`HELLO_FIRST`, `PROTOCOL`, `BAD_REQUEST`, `UNKNOWN_COMMAND`, `NO_SUCH_VAULT`, `NO_SUCH_ITEM`, `BUSY` (with `holders`), `UNLOCKED`, `ANOTHER_VAULT_UNLOCKED`, `IN_USE_BY_ANOTHER_HOST`, `WRONG_PASSWORD`, `NO_KEY`, `KEY_REFUSED`, `KEY_STORE`, `COPY_NOT_PROVED`, `WRONG_COPY`, `FILE_MISSING`, `STORAGE_BUSY`, `NOT_NOW`, `NOT_A_VAULT`, `NOT_SUPPORTED`, `FOLDER_NOT_EMPTY`, `DRIVE_IN_USE`, `NO_DRIVE_FREE`, `NO_WINFSP`, `STORAGE` (the vault folder does not answer or refuses), `INTERNAL`. `message` is English and for logs; a program that shows something to people words it by the code.
 
 ## The tray from another program
 
-`VaultDrive.exe --unlock "<vault folder>"` (optionally `--drive V:`, `--read-only`, `--open`) opens that vault, asking for its password only if none is kept, in the tray that runs already or in a new one. The password never passes through the caller.
+`VaultDrive.exe --unlock "<vault folder>"` (optionally `--drive V:`, `--read-only`, `--open`) opens that vault, asking for its password only if none is kept or the kept one is refused, in the tray that runs already or in a new one. The password never passes through the caller.
 
 `VaultDrive.exe --check "<vault folder>"` opens the window with the files to check and the leftovers of that vault; if it is locked, the unlock window first.
 
