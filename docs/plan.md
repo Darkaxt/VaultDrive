@@ -56,12 +56,12 @@ Every way in and its check with the joined programs:
 
 | What the user does | Ways in | Seen |
 |---|---|---|
-| create | menu, `--create`, offer for an empty folder | nothing asked but place and name; not open before the copy is proved, also after a new start; then open |
+| create | menu, `--create`, offer for an empty folder | Windows' save dialog and nothing else; not open before the key was copied and confirmed, also after a new start; then open |
 | add, on a new computer, relocate, a folder that had another vault | menu, drop, path on the command line, "new place" | asked once at most; the right key for the right vault; the other vault's entry untouched |
 | open | sign-in, cloud drive back, menu, double click, shortcut, `--unlock` | without a question; after the trimmer the one that was open, read-only and with its letter, also if another is marked; not after the user's own lock or quitting in between; key missing or refused asks, in the background only as a notification |
 | lock | menu, shortcut, `--lock`, status pipe, end of the session, trimmer, the rules if chosen | a copy of 2000 files and an open document are not cut; locking Windows changes nothing by default |
 | scripts | `vaultdrive-host mount` | the trimmer's minute and the end of the session as in the service |
 | files to check | notification, menu, `--check` | open, recover, delete; told once per incident, also after a new connection |
 | check and repair | window, offer after a problem | ends with a lock; repairs only what is chosen from the new look, also when its results come in another order |
-| forget a key | removing a vault | only with a proved copy |
+| forget a key | removing a vault | only with a confirmed copy, and after the saved copy or password was given |
 | another version | new tray with an old host and the other way round, drive open | the drive stays until the user agrees |
