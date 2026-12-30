@@ -50,7 +50,7 @@ Each part is written from a few files, merged, then built, checked and audited t
 | Cache trimmer (outside this repository) | S4 | name of the object |
 | Checks with the real programs: `tools/host-e2e.py`, `tools/tray-e2e` (UI Automation), comparison with `docs/originals.md` | all | all |
 
-The third round proves on throwaway data, before the tray is wired to it: an entry survives a new start and is read back; the store switched off, and a password too long for it; a failure before and after the vault is made leaves no entry behind and touches no other; two vaults made at the same path, and one that moved; a vault opened in a clean Windows profile with the saved copy alone, and with a vault file missing (official app); the trimmer's object set before, while and after a vault opens, during a copy, and by a program that is killed.
+The third round proves on throwaway data, before the tray is wired to it: an entry survives a new start and is read back; the store switched off, and a password too long for it; a failure before the vault is made leaves no entry behind, one after it or an answer that got lost leaves a vault to be finished, and no other entry is touched; the host killed at each step of creating; two vaults made at the same path, and one that moved; a vault opened in a clean Windows profile with the saved copy alone, and with a vault file missing (official app); the trimmer's object set before, while and after a vault opens, during a copy, and by a program that is killed.
 
 Every way in and its check with the joined programs:
 
@@ -58,10 +58,10 @@ Every way in and its check with the joined programs:
 |---|---|---|
 | create | menu, `--create`, offer for an empty folder | nothing asked but place and name; not open before the copy is proved, also after a new start; then open |
 | add, on a new computer, relocate, a folder that had another vault | menu, drop, path on the command line, "new place" | asked once at most; the right key for the right vault; the other vault's entry untouched |
-| open | sign-in, cloud drive back, menu, double click, shortcut, `--unlock` | without a question; not after the user's own lock; key missing or refused asks, in the background only as a notification |
+| open | sign-in, cloud drive back, menu, double click, shortcut, `--unlock` | without a question; after the trimmer the one that was open, read-only and with its letter, also if another is marked; not after the user's own lock or quitting in between; key missing or refused asks, in the background only as a notification |
 | lock | menu, shortcut, `--lock`, status pipe, end of the session, trimmer, the rules if chosen | a copy of 2000 files and an open document are not cut; locking Windows changes nothing by default |
 | scripts | `vaultdrive-host mount` | the trimmer's minute and the end of the session as in the service |
 | files to check | notification, menu, `--check` | open, recover, delete; told once per incident, also after a new connection |
-| check and repair | window, offer after a problem | ends with a lock; repairs only what is found again |
+| check and repair | window, offer after a problem | ends with a lock; repairs only what is chosen from the new look, also when its results come in another order |
 | forget a key | removing a vault | only with a proved copy |
 | another version | new tray with an old host and the other way round, drive open | the drive stays until the user agrees |

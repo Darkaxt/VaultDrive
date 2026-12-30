@@ -106,7 +106,7 @@ The answer to a lock that happened comes when the drive is gone, with `check_fil
 | `kept_keys` | `folders` | | for each: `kept`, `proved` |
 | `forget_key` | `folder` | the saved copy or the password | removes the kept password; `UNLOCKED` while the vault is open, `COPY_NOT_PROVED`, `WRONG_COPY` |
 | `health_start` | `folder`, `fix` (default false) | none, or a password where none is kept | `run`; events follow. Errors as for `unlock`. Without `fix` it ends with every lock |
-| `health_fix` | `run`, `items`: numbers from the results | | `fixed`, `failed`, `skipped`: numbers; skipped is what a new look no longer finds or what changed in the last 10 minutes or since the run began |
+| `health_fix` | `run`, `items`: numbers from the results of this same run, which began with `fix` | | `fixed`, `failed`, `skipped`: numbers; skipped is what a new look no longer finds or what changed in the last 10 minutes or since the run began |
 | `health_end` | `run` | | stops a run that goes on, and wipes its key |
 | `stats` | `vault` | | since unlocking: `bytes_read`, `bytes_written`, `bytes_decrypted`, `bytes_encrypted`, `cache_accesses`, `cache_hits`; `cipher` |
 | `log` | `on` | | `path` of the log; off at each start |
