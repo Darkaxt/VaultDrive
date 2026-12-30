@@ -84,7 +84,7 @@ Answers `{"ok": true}` and sends events from then on, first one `mounted` for ea
 - `when_free`: as `if_free`; if refused, the vault becomes `waiting_to_lock` (quiet: nothing open for writing or unsaved, nothing written for 30 seconds; reading counts too when the lock rules asked, not when a program did) and the answer is `{"ok": true, "waiting": true, "holders": [...]}`. `{"cmd": "stay_unlocked", "vault": "..."}` takes it back.
 - `force`: saves what can be saved, then locks. Only on the user's own decision.
 
-`holders` lists what is known: `[{"pid": 1234, "program": "WINWORD.EXE", "files": 2}]`. It may be empty.
+`holders` lists what is known of the programs that have files open for writing or wrote in the last 10 seconds (30 for `when_free`), also if they have ended since: `[{"pid": 1234, "program": "WINWORD.EXE", "files": 2}]`. It may be empty.
 
 The answer to a lock that happened comes when the drive is gone, with `check_files` and `unsaved` as in the event.
 
