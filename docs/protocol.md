@@ -17,7 +17,7 @@ The host serves two named pipes, `<session>` being the number of the Windows ses
 - P2. Before the tray sends a secret it checks that the process at the other end (`GetNamedPipeServerProcessId`) runs the host program that belongs to this tray.
   A client of the status pipe should make sure in the same way that it talks to the host program found beside `VaultDrive.exe` ("The tray from another program").
 - P3. Any number of clients may be connected. A client that does not read, sends nonsense or hangs holds up neither the drive nor another client: each has a queue of its own of at most 256 messages; when it is full the connection is closed.
-- P4. No name from inside a vault, no password and no key goes to a log, to standard output or to a file. Error texts carry no names from the vault.
+- P4. No name from inside a vault, no password and no key goes to a log, to standard output or to a file; the one place for a vault's password is the Windows Credential Manager (H8). Error texts carry no names from the vault.
 
 ## Messages
 
@@ -99,20 +99,17 @@ The answer to a lock that happened comes when the drive is gone, with `check_fil
 | Command | Fields | Secrets in | Answer |
 |---|---|---|---|
 | `inspect` | `folder` | | `kind`: `vault`, `empty`, `not_a_vault`, `missing`, `not_supported` (with `reason`), `needs_restore` (a vault file is missing) |
-| `create` | `folder` (missing or empty), `write_readme`, `max_name` (36 to 220, default 220) | password | secret: the recovery key, shown once; a folder whose name starts with a dot is marked as hidden, here and again at each `unlock` |
-| `unlock` | `folder`, `drive` or `null` for the first free one from the end of the alphabet, `read_only`, `remember` | password, or none with `"remembered": true` | `item` when the drive is there |
-| `change_password` | `folder` | old, new | |
-| `show_recovery_key` | `folder` | password | secret: the recovery key |
-| `reset_password` | `folder` | recovery key, new password | |
-| `restore_files` | `folder`, `with`: `password` or `recovery_key`, `max_name` | password, or recovery key and new password | rebuilds a missing `vault.cryptomator` (either way) or `masterkey.cryptomator` (recovery key); `MAX_NAME_NEEDED` if no copy tells it and it was not given |
-| `remembered` | | | `vaults`: `folder` of each vault whose key is kept |
-| `forget` | `folder`, or none for all | | |
-| `health_start` | `folder`, `fix` (default false) | password | `run`; events follow |
+| `create` | `folder` (missing or empty), `write_readme`, `max_name` (36 to 220, default 220) | none: the host makes the password and keeps it (H8) | `KEY_STORE` if Windows does not keep it, and nothing is made; a folder whose name starts with a dot is marked as hidden, here and again at each `unlock` |
+| `unlock` | `folder`, `drive` or `null` for the first free one from the end of the alphabet, `read_only` | none: the kept password is used; or a password, which is kept if it was right | `item` when the drive is there, `restored`: vault files that were put back; without a kept password `NO_KEY`, for a kept one that is refused `WRONG_PASSWORD` |
+| `show_key` | `folder` | | secrets: the password, the recovery key |
+| `kept_keys` | `folders` | | `folders`: those of them whose password is kept |
+| `forget_key` | `folder` | | removes the kept password; `UNLOCKED` while the vault is open |
+| `health_start` | `folder`, `fix` (default false) | none, or a password where none is kept | `run`; events follow |
 | `health_fix` | `run`, `items`: numbers from the results | | `fixed`, `failed`, `skipped`: numbers; skipped is what a new look no longer finds or what changed in the last 10 minutes or since the run began |
 | `health_end` | `run` | | stops a run that goes on, and forgets its key |
 | `stats` | `vault` | | since unlocking: `bytes_read`, `bytes_written`, `bytes_decrypted`, `bytes_encrypted`, `cache_accesses`, `cache_hits`; `cipher` |
 | `log` | `on` | | `path` of the log; off at each start |
-| `lock_rules` | `idle_minutes` (0 is never, else 1 to 1440), `on_sleep`, `on_workstation_lock`, `on_screen_saver`, `still_open_minutes` (0 is never), `forget_on_sleep`, `forget` (with every other lock by these rules) | | |
+| `lock_rules` | `idle_minutes` (0 is never, else 1 to 1440), `on_sleep`, `on_workstation_lock`, `on_screen_saver`, `still_open_minutes` (0 is never) | | |
 | `check_list` | `vault` | | `items`, below |
 | `check_done` | `vault`, `item`, `action` | | `path` where `action` made a file |
 | `edit_anyway` | `vault`, `file` | | |
@@ -121,14 +118,14 @@ The answer to a lock that happened comes when the drive is gone, with `check_fil
 | `bye` | | | the tray ends on purpose |
 | `quit` | `mode` as in `lock` | | ends the host after locking |
 
-- `create`, `change_password`, `show_recovery_key`, `reset_password` and `restore_files` need no unlocked vault. They are refused with `UNLOCKED` for a vault that is unlocked where they would write.
-- A password is taken as it is typed, normalised to NFC as Cryptomator does. A new password has at least 8 characters.
-- `lock_rules` holds until the host ends; the tray sends it again after each start. Until then the host uses its defaults: never when idle, on sleep, on workstation lock, not with the screen saver, never while files are open for writing, forget on sleep only.
-- `remember` keeps the key of the vault, not the password, in the memory of the host after locking. It goes with `forget`, a changed or reset password, the end of the Windows session and the end of the host, also a forced one. `"remembered": true` without a key kept answers `NOT_REMEMBERED`.
-- A new password by recovery key is refused with `WRONG_RECOVERY_KEY` unless the key belongs to this vault. A folder that is not there answers `STORAGE`.
+- `create` and `show_key` need no unlocked vault.
+- A password is taken as it is typed, normalised to NFC as Cryptomator does.
+- `lock_rules` holds until the host ends; the tray sends it again after each start. Until then the host uses its defaults: never when idle, on sleep, on workstation lock, not with the screen saver, never while files are open for writing.
+- The entry in the Credential Manager is a generic one of this user on this computer, named `VaultDrive/<id of the vault>`. The host writes and reads it; the tray never does.
+- A folder that is not there answers `STORAGE`.
 - `health_start` with `fix` needs a locked vault (`UNLOCKED`) and holds it: it cannot be unlocked (`BUSY`) until `health_end`. A run ends with the connection that started it.
 - The log has times, kinds, counts and error codes, no paths and no names; it is in local application data, at most 1 MiB and one older file.
-- A wrong password answers `WRONG_PASSWORD`, a wrong recovery key `WRONG_RECOVERY_KEY`.
+- A wrong password answers `WRONG_PASSWORD`.
 
 ### Files to check after an unclean stop
 
@@ -158,7 +155,7 @@ Opening a file is the tray's business and clears nothing.
 
 ## The tray from another program
 
-`VaultDrive.exe --unlock "<vault folder>"` (optionally `--drive V:`, `--read-only`, `--remember`, `--open`) opens the tray's unlock window for that folder, in the tray that runs already or in a new one. The password never passes through the caller.
+`VaultDrive.exe --unlock "<vault folder>"` (optionally `--drive V:`, `--read-only`, `--open`) opens that vault, asking for its password only if none is kept, in the tray that runs already or in a new one. The password never passes through the caller.
 
 `VaultDrive.exe --check "<vault folder>"` opens the window with the files to check and the leftovers of that vault; if it is locked, the unlock window first.
 

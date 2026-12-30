@@ -39,11 +39,13 @@ Each part is written from a few files, merged, then built, checked and audited t
 
 | Part | Requirements | Depends on |
 |---|---|---|
-| Host service: engine, lock rules, pipes, health runs, remembered keys | H1–H3, protocol, the host side of T7, T17, T19 | — |
+| Host service: engine, lock rules, pipes, health runs | H1–H3, protocol, the host side of T17 | — |
 | Drive facts: size, counting, paths, holders, files to check, edit anyway | H4–H6, F1–F3, F5 | — |
-| Host, second round: quiet locking, files that stay open, careful repair, news for a tray that comes later | H2, H3, H7, T17, T19 | first round |
+| Host, second round: quiet locking, files that stay open, careful repair, news for a tray that comes later | H2, H3, H7, T17 | first round |
 | Tray 1, skeleton and proofs: one instance, icon, `hello` on both pipes with the check of the other end, one window, a control that draws secrets, UI Automation driving icon and window | T1, T2, T14 | protocol |
-| Tray 2, every day: vaults, unlock, lock, facts, notifications, settings, command line, remembered keys | T3, T5, T6, T10–T13, T15, T16, T19 | tray 1 |
-| Tray 3, now and then: create, passwords and recovery key, files to check, edit anyway, check a vault, find a file, help | T4, T7–T9, T15, T17, T18, T20 | tray 1 |
+| Tray 2, every day: vaults, unlock, lock, facts, notifications, settings, command line | T3, T5, T6, T10–T13, T15, T16 | tray 1 |
+| Tray 3, now and then: create, files to check, edit anyway, check a vault, help | T4, T8, T9, T15, T17, T20 | tray 1 |
+| Host, third round: the key made and kept, vault files put back, commands that go | H8, the host side of T5, T7, T19 | second round, the audit of the documents |
+| Tray 4, simpler: the menu, create in one step, opening by itself, save the key; the windows for passwords, recovery, finding a file and the shortcuts removed | T2, T4, T5, T7, T12, T13, T17, T19 | tray 1 to 3, the protocol of the third round |
 | Cache trimmer (outside this repository) | S4 | name of the object |
 | Checks with the real programs: `tools/host-e2e.py`, `tools/tray-e2e` (UI Automation), comparison with `docs/originals.md` | all | all |
