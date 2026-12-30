@@ -114,7 +114,8 @@ The answer to a lock that happened comes when the drive is gone, with `check_fil
 | `check_done` | `vault`, `item`, `action` | | `path` where `action` made a file |
 | `edit_anyway` | `vault`, `file` | | |
 | `problems` | `vault` | | `items`: what `problem` events said since unlocking, at most 200, with their time `at` |
-| `news` | | | `last_lock`: the last `locked` event as on this pipe, with `at`, or null; `problems`: those nobody fetched. Fetched once, then forgotten |
+| `news` | | | `last_lock`: the last `locked` event as on this pipe, with `at`, or null; `problems`: the oldest first; both only while not `heard`, with `more` if there are further ones |
+| `heard` | `seq` | | the tray has told all up to this number. On the control pipe each `locked` and `problem` event, and each of them in `news`, has a `seq` that only grows while the host runs; the tray asks for `news` again until there is no `more` |
 | `bye` | | | the tray ends on purpose |
 | `quit` | `mode` as in `lock` | | ends the host after locking |
 
