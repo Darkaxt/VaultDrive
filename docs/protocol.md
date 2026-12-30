@@ -146,7 +146,7 @@ Opening a file is the tray's business and clears nothing.
 | Event | Fields |
 |---|---|
 | `in_use_elsewhere` | `vault`, `file` (for `edit_anyway`), `path`, `program`; at most once a minute for the same file and program |
-| `problem` | `vault`, `kind`, `path` or null: a conflict copy was made, a file could not be saved or deleted, contents failed to decrypt, a folder is broken |
+| `problem` | `vault`, `kind`, `path` or null: a conflict copy was made, a file could not be saved or deleted, contents failed to decrypt, a folder is broken. `kind` is one of `conflict_resolved` (both versions kept, one renamed), `conflict_resolution_failed`, `file_write_conflict` (another device changed a file that is open here with changes: the changes made here were refused, what the other device stored stays), `save_failed`, `delete_failed`, `decryption_failed`, `broken_dir_file`, `broken_file_node`, `hidden_entries_kept` (a folder was not deleted because it still holds stored entries that cannot be shown) |
 | `health` | `run`, `check`, `progress` (0 to 1), `results`: new ones with `item`, `kind` (a fixed word for this sort of finding, the same for all of them and without a path, for "repair all of a kind"), `severity` (`good`, `info`, `warn`, `critical`), `text`, `can_fix`; `done` at the end |
 | `ending` | `why`: the host ends on purpose or because something hangs |
 
